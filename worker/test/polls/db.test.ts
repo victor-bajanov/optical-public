@@ -217,6 +217,10 @@ describe("insertInvitee ip_hash/created_at (0033)", () => {
   });
 });
 
+/** A cap no test here reaches, for the cases about counting rather than
+ *  capping (the cap itself is tested in sr-30-join-caps.test.ts). */
+const NO_CAP = { max: 1000, sinceIso: "2000-01-01T00:00:00Z" };
+
 describe("recordJoinAttempt / countRecentJoinAttempts (0034)", () => {
   // R1-F1/R4-H2 fix: the old countRecentJoinsByIp counted poll_invitees rows
   // carrying ip_hash, but the already-invited and dropped-invitee join arms
@@ -228,10 +232,10 @@ describe("recordJoinAttempt / countRecentJoinAttempts (0034)", () => {
   it("counts only this poll's ATTEMPT rows for this ip_hash at or after the window start", async () => {
     const poll = await createPoll(env.DB, pollInput());
     const otherPoll = await createPoll(env.DB, pollInput({ subject: "someone-else@org" }));
-    await recordJoinAttempt(env.DB, poll.id, "ip-a", "2026-08-14T12:00:00Z");
-    await recordJoinAttempt(env.DB, poll.id, "ip-a", "2026-08-13T00:00:00Z"); // before window
-    await recordJoinAttempt(env.DB, poll.id, "ip-b", "2026-08-14T12:00:00Z"); // other ip
-    await recordJoinAttempt(env.DB, otherPoll.id, "ip-a", "2026-08-14T12:00:00Z"); // other poll
+    await recordJoinAttempt(env.DB, poll.id, "ip-a", "2026-08-14T12:00:00Z", NO_CAP);
+    await recordJoinAttempt(env.DB, poll.id, "ip-a", "2026-08-13T00:00:00Z", NO_CAP); // before window
+    await recordJoinAttempt(env.DB, poll.id, "ip-b", "2026-08-14T12:00:00Z", NO_CAP); // other ip
+    await recordJoinAttempt(env.DB, otherPoll.id, "ip-a", "2026-08-14T12:00:00Z", NO_CAP); // other poll
 
     const count = await countRecentJoinAttempts(env.DB, poll.id, "ip-a", "2026-08-14T00:00:00Z");
     expect(count).toBe(1);
@@ -247,11 +251,24 @@ describe("recordJoinAttempt / countRecentJoinAttempts (0034)", () => {
     // all — recordJoinAttempt is the only trace, and it must still count.
     const poll = await createPoll(env.DB, pollInput());
     for (let i = 0; i < 3; i++) {
-      await recordJoinAttempt(env.DB, poll.id, "attacker-ip", "2026-08-14T12:00:00Z");
+      await recordJoinAttempt(env.DB, poll.id, "attacker-ip", "2026-08-14T12:00:00Z", NO_CAP);
     }
     expect(await countRecentJoinAttempts(env.DB, poll.id, "attacker-ip", "2026-08-14T00:00:00Z")).toBe(3);
     const invitees = await listInvitees(env.DB, poll.id);
     expect(invitees).toHaveLength(0);
+  });
+
+  it("records and reports true under the cap; at the cap records nothing and reports false (SR-30)", async () => {
+    const poll = await createPoll(env.DB, pollInput());
+    const cap = { max: 2, sinceIso: "2026-08-14T00:00:00Z" };
+    // An attempt before the window does not count toward it.
+    expect(await recordJoinAttempt(env.DB, poll.id, "ip-a", "2026-08-13T00:00:00Z", cap)).toBe(true);
+    expect(await recordJoinAttempt(env.DB, poll.id, "ip-a", "2026-08-14T12:00:00Z", cap)).toBe(true);
+    expect(await recordJoinAttempt(env.DB, poll.id, "ip-a", "2026-08-14T12:01:00Z", cap)).toBe(true);
+    expect(await recordJoinAttempt(env.DB, poll.id, "ip-a", "2026-08-14T12:02:00Z", cap)).toBe(false);
+    expect(await countRecentJoinAttempts(env.DB, poll.id, "ip-a", cap.sinceIso)).toBe(2);
+    // Another IP has its own budget.
+    expect(await recordJoinAttempt(env.DB, poll.id, "ip-b", "2026-08-14T12:02:00Z", cap)).toBe(true);
   });
 });
 

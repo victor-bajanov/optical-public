@@ -14,6 +14,8 @@
     "resolveJsonModule": true,
     "outDir": "dist"
   },
-  "include": ["src/**/*.ts", "test/**/*.ts"],
-  "exclude": ["node_modules", "dist"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "local/**/*.ts"],
+  // test/local-fake has its own tsconfig (the typed view of calendar-mocks);
+  // `npm run typecheck` checks it as a second project.
+  "exclude": ["node_modules", "dist", "test/local-fake"]
 }

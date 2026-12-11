@@ -2,10 +2,12 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { runWebhookReplan } from "../../src/webhooks/google-calendar";
 import { MockCalendarProvider } from "../../src/providers/mock-calendar-provider";
+import { MicrosoftCalendarProvider } from "../../src/providers/microsoft-calendar-provider";
 import { MockNotificationProvider } from "../../src/providers/mock-notification-provider";
-import { SCHEDULER_CHUNK_ID_KEY } from "../../src/providers/types";
+import { SCHEDULER_CHUNK_ID_KEY, type CalendarEvent } from "../../src/providers/types";
 import { localWeekWindow } from "../../src/planning/datetime";
 import { seedMissingDefaultContexts } from "../fixtures/seed-contexts";
+import { DELEGATION_TEST_ALLOWLIST } from "../fixtures/delegation-env";
 
 const stubOkSolver = {
   fetch: async () =>
@@ -177,6 +179,52 @@ describe("runWebhookReplan", () => {
     await seedDb();
     const m2 = await run(own);
     expect(m2.trigger).toEqual({ kind: "webhook", inviteTitle: "My dentist", inviteOrganizedBySelf: true });
+  });
+
+  // Delegated access, decision 37 (card T13): the stored snapshot records
+  // what is private (a private trigger, private external events, tasks
+  // imported from a private event), so a delegate's copy can say "Busy".
+  it("marks a private trigger, private external events and private tasks in the model (decision 37)", async () => {
+    await env.DB.prepare("UPDATE tasks SET body = json_set(body, '$.source', json(?)) WHERE id = 't1'")
+      .bind(JSON.stringify({ kind: "meeting", external_id: "m-evt", private: true })).run();
+    const priv = {
+      id: "ext-3", summary: "Oncologist", start: "2026-05-19T13:00:00Z", end: "2026-05-19T14:00:00Z",
+      extendedProperties: {}, organizer: { email: "me@example.com", self: true }, private: true,
+    };
+    const cal = new MockCalendarProvider({ events: [priv] });
+    cal.fetchIncrementalChanges = async () => ({
+      changes: [{ kind: "upsert", event: priv }], nextSyncToken: "tok-new", syncTokenInvalidated: false,
+    });
+    const result = await runWebhookReplan({
+      env: { ...makeEnv(), DELEGATION_ENABLED: "true", MEMBERSHIP_ALLOWLIST: DELEGATION_TEST_ALLOWLIST }, calendar: cal, notify: new MockNotificationProvider(), accountEmail: "primary",
+      oauthIssuer: "https://scheduler.example.com", dryRun: true,
+    });
+    if (result.kind !== "replanned") throw new Error(`expected replanned, got ${result.kind}`);
+    const m = result.model;
+    expect(m.trigger).toEqual({ kind: "webhook", inviteTitle: "Oncologist", inviteOrganizedBySelf: true, invitePrivate: true });
+    expect(m.privacyTagged).toBe(true);
+    const flags = Object.fromEntries(m.days.flatMap((d) => d.after).map((e) => [e.title, e.private]));
+    expect(flags["Oncologist"]).toBe(true);
+    expect(flags["Deep work"]).toBe(true);
+  });
+
+  it("flag off: the same replan's model carries no privacy markers (fix list 1c)", async () => {
+    await env.DB.prepare("UPDATE tasks SET body = json_set(body, '$.source', json(?)) WHERE id = 't1'")
+      .bind(JSON.stringify({ kind: "meeting", external_id: "m-evt", private: true })).run();
+    const priv = {
+      id: "ext-3", summary: "Oncologist", start: "2026-05-19T13:00:00Z", end: "2026-05-19T14:00:00Z",
+      extendedProperties: {}, organizer: { email: "me@example.com", self: true }, private: true,
+    };
+    const cal = new MockCalendarProvider({ events: [priv] });
+    cal.fetchIncrementalChanges = async () => ({
+      changes: [{ kind: "upsert", event: priv }], nextSyncToken: "tok-new", syncTokenInvalidated: false,
+    });
+    const result = await runWebhookReplan({
+      env: makeEnv(), calendar: cal, notify: new MockNotificationProvider(), accountEmail: "primary",
+      oauthIssuer: "https://scheduler.example.com", dryRun: true,
+    });
+    if (result.kind !== "replanned") throw new Error(`expected replanned, got ${result.kind}`);
+    expect(JSON.stringify(result.model)).not.toMatch(/privacyTagged|"private"|privateWarnings|invitePrivate/);
   });
 
   it("forceResolve: resolves and sends even when there are no incremental changes", async () => {
@@ -1781,5 +1829,352 @@ describe("runWebhookReplan", () => {
     expect(JSON.parse(body!.body).schedule[0].start).toBe("2026-05-19T13:00:00.000Z"); // baseline follows calendar
     const row = await env.DB.prepare("SELECT scheduled_for FROM tasks WHERE id = 't1'").first<{ scheduled_for: string | null }>();
     expect(row?.scheduled_for).toBe("2026-05-19T09:00:00.000Z"); // done row untouched
+  });
+});
+
+// A full fetch (token invalidated, or no token yet) is the only way the replan
+// learns of changes, so its detection window must reach every week Optical
+// holds a live plan for, not just now+7d (delegation-smoke P37, dev
+// 2026-11-03: a delegate's role change invalidated the token, a week-2 move was
+// fetched as raw=2 week-1 events, and week 2's plan went stale).
+describe("runWebhookReplan full-fetch detection window", () => {
+  const NOW_MS = Date.parse("2026-05-18T00:00:00.000Z"); // Mon 10:00 Sydney
+  const DAY = 86_400_000;
+  // The Sydney week of Mon 2026-06-01, two weeks out.
+  const WEEK2 = { start: "2026-05-31T14:00:00.000Z", end: "2026-06-07T14:00:00.000Z" };
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(NOW_MS));
+    await seedDb();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function insertPlan(
+    hash: string,
+    window: { start: string; end: string },
+    opts: { committed?: boolean; expiresAt?: string; subject?: string } = {},
+  ): Promise<void> {
+    await env.DB.prepare(
+      "INSERT INTO proposed_plans (plan_hash, body, created_at, expires_at, committed_at, subject, window_start, window_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+      .bind(
+        hash,
+        JSON.stringify({ schedule: [], dropped: [], window }),
+        "2026-05-17T00:00:00Z",
+        opts.expiresAt ?? "2026-05-21T00:00:00Z",
+        opts.committed ? "2026-05-17T01:00:00Z" : null,
+        opts.subject ?? "primary",
+        window.start,
+        window.end,
+      )
+      .run();
+  }
+
+  /** A mock whose fetchEventsInWindow records each [start, end) it is asked
+   *  for; the first call is the replan's detection fetch. */
+  function recordingCalendar(opts: { invalidated: boolean; events?: CalendarEvent[] }) {
+    const cal = new MockCalendarProvider({
+      events: opts.events ?? [
+        {
+          id: "moved-1",
+          summary: "Moved by the delegate",
+          start: "2026-06-02T01:30:00.000Z", // Tue 11:30 Sydney, week 2
+          end: "2026-06-02T02:30:00.000Z",
+          extendedProperties: {},
+        },
+      ],
+    });
+    const calls: Array<{ start: string; end: string }> = [];
+    const orig = cal.fetchEventsInWindow.bind(cal);
+    cal.fetchEventsInWindow = async (start: string, end: string, o?: { syncToken?: boolean }) => {
+      calls.push({ start, end });
+      return orig(start, end, o);
+    };
+    if (opts.invalidated) {
+      cal.fetchIncrementalChanges = async () => ({ changes: [], nextSyncToken: "tok-x", syncTokenInvalidated: true });
+    }
+    return { cal, calls };
+  }
+
+  async function run(cal: MockCalendarProvider, windowDays?: number) {
+    return runWebhookReplan({
+      env: makeEnv(),
+      calendar: cal,
+      notify: new MockNotificationProvider(),
+      accountEmail: "primary",
+      oauthIssuer: "https://scheduler.example.com",
+      ...(windowDays !== undefined ? { windowDays } : {}),
+    });
+  }
+
+  it("invalidated token: a change in a week-2 live plan's week is detected and that week replanned", async () => {
+    await insertPlan("w2", WEEK2);
+    const { cal, calls } = recordingCalendar({ invalidated: true });
+
+    const result = await run(cal);
+
+    expect(Date.parse(calls[0]!.end)).toBe(Date.parse(WEEK2.end));
+    expect(result.kind).toBe("replanned");
+    if (result.kind !== "replanned") return;
+    expect(result.model.window).toEqual(WEEK2);
+  });
+
+  it("no stored token (full_notoken): the detection window also reaches the live plan's week", async () => {
+    await env.DB.prepare(
+      "UPDATE calendar_sync SET next_sync_token = NULL WHERE owner_subject = 'primary' AND calendar_id = 'primary'",
+    ).run();
+    await insertPlan("w2", WEEK2);
+    const { cal, calls } = recordingCalendar({ invalidated: false });
+
+    const result = await run(cal);
+
+    expect(Date.parse(calls[0]!.end)).toBe(Date.parse(WEEK2.end));
+    expect(result.kind).toBe("replanned");
+    if (result.kind !== "replanned") return;
+    expect(result.model.window).toEqual(WEEK2);
+  });
+
+  it("a committed plan's week counts as live too", async () => {
+    await insertPlan("c2", WEEK2, { committed: true });
+    const { cal, calls } = recordingCalendar({ invalidated: true });
+
+    const result = await run(cal);
+
+    expect(Date.parse(calls[0]!.end)).toBe(Date.parse(WEEK2.end));
+    expect(result.kind).toBe("replanned");
+  });
+
+  it("caps the detection window at now + 56 days", async () => {
+    await insertPlan("far", { start: "2026-08-23T14:00:00.000Z", end: "2026-08-30T14:00:00.000Z" });
+    const { cal, calls } = recordingCalendar({ invalidated: true });
+
+    await run(cal);
+
+    expect(Date.parse(calls[0]!.start)).toBe(NOW_MS);
+    expect(Date.parse(calls[0]!.end)).toBe(NOW_MS + 56 * DAY);
+  });
+
+  it("a subject with no plans keeps the 7-day window, and the week-2 change is not seen", async () => {
+    const { cal, calls } = recordingCalendar({ invalidated: true });
+
+    const result = await run(cal);
+
+    expect(Date.parse(calls[0]!.end)).toBe(NOW_MS + 7 * DAY);
+    expect(result.kind).toBe("no_changes");
+  });
+
+  it("ignores a plan whose window has ended, an expired pending plan, and another subject's plan", async () => {
+    await insertPlan("ended", { start: "2026-05-10T14:00:00.000Z", end: "2026-05-17T14:00:00.000Z" }, { committed: true });
+    await insertPlan("expired", WEEK2, { expiresAt: "2026-05-17T00:00:00Z" });
+    await insertPlan("other", WEEK2, { subject: "someone-else" });
+    const { cal, calls } = recordingCalendar({ invalidated: true });
+
+    const result = await run(cal);
+
+    expect(Date.parse(calls[0]!.end)).toBe(NOW_MS + 7 * DAY);
+    expect(result.kind).toBe("no_changes");
+  });
+
+  // Sydney weeks: CUR holds now; WK3 is the WEEK2 const above (Mon 1 Jun); WK4 follows it.
+  const CUR = { start: "2026-05-17T14:00:00.000Z", end: "2026-05-24T14:00:00.000Z" };
+  const WK4 = { start: "2026-06-07T14:00:00.000Z", end: "2026-06-14T14:00:00.000Z" };
+  const ext = (id: string, start: string, end: string): CalendarEvent => ({ id, summary: id, start, end, extendedProperties: {} });
+
+  it("beyond the floor, a full resync replans only weeks a live plan covers, never a gap week", async () => {
+    // Live plans for the current week and week 4. The fetch reaches week 4, so
+    // it also returns week 3's event; week 3 has no plan and must not get a
+    // brand-new proposal the user never asked for.
+    await insertPlan("cur", CUR);
+    await insertPlan("w4", WK4);
+    const { cal, calls } = recordingCalendar({
+      invalidated: true,
+      events: [
+        ext("gap-3", "2026-06-02T01:30:00.000Z", "2026-06-02T02:30:00.000Z"),
+        ext("moved-4", "2026-06-09T01:30:00.000Z", "2026-06-09T02:30:00.000Z"),
+      ],
+    });
+
+    const result = await run(cal);
+
+    expect(Date.parse(calls[0]!.end)).toBe(Date.parse(WK4.end));
+    expect(result.kind).toBe("replanned");
+    if (result.kind !== "replanned") return;
+    expect(result.model.window).toEqual(WK4);
+    const resolved = calls.slice(1).map((c) => Date.parse(c.start));
+    expect(resolved).toContain(Date.parse(WK4.start));
+    expect(resolved).not.toContain(Date.parse(WEEK2.start));
+    const gap = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM proposed_plans WHERE subject = 'primary' AND plan_hash NOT IN ('cur', 'w4')",
+    ).first<{ n: number }>();
+    expect(gap?.n).toBe(1); // only week 4's new proposal
+  });
+
+  it("a full resync whose only change is in an unplanned gap week is no_changes, and still stores the new token", async () => {
+    await insertPlan("cur", CUR);
+    await insertPlan("w4", WK4);
+    const { cal, calls } = recordingCalendar({
+      invalidated: true,
+      events: [ext("gap-3", "2026-06-02T01:30:00.000Z", "2026-06-02T02:30:00.000Z")],
+    });
+
+    const result = await run(cal);
+
+    expect(result.kind).toBe("no_changes");
+    expect(calls).toHaveLength(1); // the detection fetch only, no resolve
+    const sync = await env.DB.prepare(
+      "SELECT next_sync_token FROM calendar_sync WHERE owner_subject = 'primary' AND calendar_id = 'primary'",
+    ).first<{ next_sync_token: string }>();
+    expect(sync?.next_sync_token).not.toBe("tok-old");
+    expect(sync?.next_sync_token).toMatch(/^mock-/);
+  });
+
+  it("a change inside the floor still replans its week with no live plan (today's behaviour)", async () => {
+    await insertPlan("w4", WK4);
+    const { cal } = recordingCalendar({
+      invalidated: true,
+      events: [ext("near", "2026-05-26T01:30:00.000Z", "2026-05-26T02:30:00.000Z")], // week 2, < now + 7d
+    });
+
+    const result = await run(cal);
+
+    expect(result.kind).toBe("replanned");
+    if (result.kind !== "replanned") return;
+    expect(result.model.window).toEqual({ start: "2026-05-24T14:00:00.000Z", end: "2026-05-31T14:00:00.000Z" });
+  });
+
+  it("windowDays stays the floor: a wider windowDays wins over a nearer live plan", async () => {
+    await insertPlan("w2", WEEK2);
+    const { cal, calls } = recordingCalendar({ invalidated: true });
+
+    await run(cal, 30);
+
+    expect(Date.parse(calls[0]!.end)).toBe(NOW_MS + 30 * DAY);
+  });
+
+  it("the incremental path never widens: it reads no fetch window at all", async () => {
+    await insertPlan("w2", WEEK2);
+    const { cal, calls } = recordingCalendar({ invalidated: false });
+    cal.fetchIncrementalChanges = async () => ({ changes: [], nextSyncToken: "tok-n", syncTokenInvalidated: false });
+
+    const result = await run(cal);
+
+    expect(result.kind).toBe("no_changes");
+    expect(calls).toHaveLength(0);
+  });
+});
+
+// Delegated Microsoft sync (live probe, 2026-11-03): Graph refuses a
+// delegate's RESUME of a /users/{oid} deltaLink (403 ErrorAccessDenied), so
+// a delegated Microsoft principal's webhook replan and poll pass failed every
+// time. The delegated provider's token is now a modified-since marker; this
+// drives the real provider through runWebhookReplan.
+describe("runWebhookReplan: delegated Microsoft principal (modified-since sync)", () => {
+  const GRAPH = "https://graph.microsoft.com/v1.0";
+  const P = "/users/0000-principal-oid";
+  const MARKER = "modified-since:2026-05-17T12:00:00.000Z";
+  // The Sydney week of Tue 2026-05-19 (Mon 05-18 local).
+  const WEEK_OF_CHANGE = { start: "2026-05-17T14:00:00.000Z", end: "2026-05-24T14:00:00.000Z" };
+  const graphEv = (id: string, start: string, end: string, lastModifiedDateTime: string) => ({
+    id, subject: `ev-${id}`, showAs: "busy", isCancelled: false, isAllDay: false,
+    start: { dateTime: start, timeZone: "UTC" }, end: { dateTime: end, timeZone: "UTC" },
+    lastModifiedDateTime,
+  });
+  const EVENTS = [
+    // Changed after the marker, in the week of 05-19.
+    graphEv("changed", "2026-05-19T01:00:00.0000000", "2026-05-19T02:00:00.0000000", "2026-05-17T20:00:00.0000000Z"),
+    // Untouched since well before the marker, in the NEXT week: must not replan it.
+    graphEv("untouched", "2026-05-26T01:00:00.0000000", "2026-05-26T02:00:00.0000000", "2026-05-01T00:00:00.0000000Z"),
+  ];
+
+  /** A Graph fake for the principal's calendar: calendarView honours its
+   *  window (overlap); a delta URL of any kind is a 403, as live. */
+  function graphFake() {
+    return vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes("/delta")) {
+        return new Response(JSON.stringify({ error: { code: "ErrorAccessDenied" } }), { status: 403 });
+      }
+      if (url.pathname.endsWith("/calendarView")) {
+        const s = Date.parse(url.searchParams.get("startDateTime")!);
+        const e = Date.parse(url.searchParams.get("endDateTime")!);
+        const value = EVENTS.filter((g) => Date.parse(`${g.start.dateTime}Z`) < e && Date.parse(`${g.end.dateTime}Z`) > s);
+        return new Response(JSON.stringify({ value }), { status: 200 });
+      }
+      if (url.pathname.endsWith("/getSchedule")) return new Response(JSON.stringify({ value: [] }), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+  }
+
+  function delegatedCalendar(fetchFn: ReturnType<typeof vi.fn>) {
+    return new MicrosoftCalendarProvider({
+      getAccessToken: async () => "delegate-token",
+      fetch: fetchFn as unknown as typeof fetch,
+      userPath: P,
+      delegated: { principal: "primary", delegate: "delegate@example.com" },
+    });
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-05-18T00:00:00.000Z"));
+    await seedDb();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function storedToken(): Promise<string | null> {
+    const row = await env.DB.prepare("SELECT next_sync_token FROM calendar_sync WHERE owner_subject = 'primary'")
+      .first<{ next_sync_token: string | null }>();
+    return row?.next_sync_token ?? null;
+  }
+
+  it("a stored marker and an event changed after it replans that event's week, never touching delta", async () => {
+    await env.DB.prepare("UPDATE calendar_sync SET next_sync_token = ? WHERE owner_subject = 'primary'").bind(MARKER).run();
+    const fetchFn = graphFake();
+    const notify = new MockNotificationProvider();
+
+    const result = await runWebhookReplan({
+      env: makeEnv(),
+      calendar: delegatedCalendar(fetchFn),
+      notify,
+      accountEmail: "primary",
+      oauthIssuer: "https://scheduler.example.com",
+    });
+
+    expect(result.kind).toBe("replanned");
+    if (result.kind !== "replanned") return;
+    expect(result.model.window).toEqual(WEEK_OF_CHANGE);
+    expect(notify.sent).toHaveLength(1); // the untouched next-week event replanned nothing
+    for (const call of fetchFn.mock.calls) expect(String(call[0])).not.toContain("/delta");
+    const token = await storedToken();
+    expect(token).toMatch(/^modified-since:/);
+    expect(token).not.toBe(MARKER);
+  });
+
+  it("a legacy deltaLink stored before the fix re-baselines once through the full fetch", async () => {
+    await env.DB.prepare("UPDATE calendar_sync SET next_sync_token = ? WHERE owner_subject = 'primary'")
+      .bind(`${GRAPH}${P}/calendarView/delta?$deltatoken=legacy`)
+      .run();
+    const fetchFn = graphFake();
+
+    const result = await runWebhookReplan({
+      env: makeEnv(),
+      calendar: delegatedCalendar(fetchFn),
+      notify: new MockNotificationProvider(),
+      accountEmail: "primary",
+      oauthIssuer: "https://scheduler.example.com",
+    });
+
+    expect(result.kind).toBe("replanned");
+    if (result.kind !== "replanned") return;
+    expect(result.model.window).toEqual(WEEK_OF_CHANGE);
+    for (const call of fetchFn.mock.calls) expect(String(call[0])).not.toContain("/delta");
+    expect(await storedToken()).toMatch(/^modified-since:/);
   });
 });

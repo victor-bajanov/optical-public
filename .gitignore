@@ -24,3 +24,5 @@ __pycache__/
 analysis/corpus/
 
 **/.DS_Store
+# Spike reports (bin/spikes/*.py write here; never committed)
+bin/spikes/out/

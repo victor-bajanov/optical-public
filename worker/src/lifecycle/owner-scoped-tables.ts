@@ -26,7 +26,14 @@ export const OWNER_SCOPED_TABLES: readonly OwnerScopedTable[] = [
   { table: "identity_tokens", column: "account_email", policy: "delete" },
   { table: "oauth_tokens", column: "subject", policy: "delete" },
   { table: "oauth_codes", column: "subject", policy: "delete" },
-  { table: "calendar_feed_tokens", column: "owner_subject", policy: "delete" }, // OS2
+  // OS2. A feed a delegate issued under act-as (0051, decision 37) names them
+  // as actor_subject and its URL went to them: offboarding them deletes it.
+  {
+    table: "calendar_feed_tokens",
+    column: "owner_subject",
+    policy: "delete",
+    extraDeletes: ["DELETE FROM calendar_feed_tokens WHERE actor_subject = ?"],
+  },
   { table: "calendar_feed_reveals", column: "owner_subject", policy: "delete" },
   { table: "config_weights", column: "owner_subject", policy: "delete" }, // L9
   { table: "config_contexts", column: "owner_subject", policy: "delete" }, // L9
@@ -41,8 +48,24 @@ export const OWNER_SCOPED_TABLES: readonly OwnerScopedTable[] = [
   { table: "outbound_mail_counts", column: "subject", policy: "delete" },
   // O9.1 agent-confirm deferrals (0042). Deleting them on offboard also kills
   // every emailed confirm link the leaver still holds: the confirm route finds
-  // no row and replays nothing.
-  { table: "pending_actions", column: "owner_subject", policy: "delete" },
+  // no row and replays nothing. Under act-as (0050) a row is owned by the
+  // principal but names the delegate who asked as actor_subject, and its
+  // confirm link went to that delegate: offboarding the delegate deletes those
+  // rows too.
+  {
+    table: "pending_actions",
+    column: "owner_subject",
+    policy: "delete",
+    extraDeletes: ["DELETE FROM pending_actions WHERE actor_subject = ?"],
+  },
+  // Delegated access (0048): a row names a principal (owner_subject) and a
+  // delegate, and offboarding either one deletes it.
+  {
+    table: "delegations",
+    column: "owner_subject",
+    policy: "delete",
+    extraDeletes: ["DELETE FROM delegations WHERE delegate_subject = ?"],
+  },
   {
     table: "polls",
     column: "subject",

@@ -226,55 +226,6 @@ def test_gmail_sent_query_pins_the_search_syntax():
     assert query == 'in:sent to:booker@example.com subject:"Cancelled: your" after:1700000000'
 
 
-# --- wait_for_sent_email: calls reader.find_sent(...), provider-agnostic ---
-# (2026-09-17: generalised from a direct GmailClient.list_messages call so
-# the decline mode's D10a/D10b checks work identically against a
-# GmailSentReader or a GraphSentReader — see bin/test_booking_smoke_guard.py
-# for the reader classes themselves.)
-
-
-def test_wait_for_sent_email_returns_as_soon_as_find_sent_is_true():
-    calls: list[tuple] = []
-
-    class FakeReader:
-        def find_sent(self, to_email, subject_substring, after_epoch):
-            calls.append((to_email, subject_substring, after_epoch))
-            return True
-
-    booking_smoke.wait_for_sent_email(
-        FakeReader(), "bob@example.com", "Cancelled: your", 1700000000, "booker cancellation",
-    )
-    assert calls == [("bob@example.com", "Cancelled: your", 1700000000)]
-
-
-def test_wait_for_sent_email_polls_before_succeeding(monkeypatch):
-    slept: list[float] = []
-    monkeypatch.setattr(booking_smoke.time, "sleep", slept.append)
-    results = iter([False, False, True])
-
-    class FakeReader:
-        def find_sent(self, *a, **k):
-            return next(results)
-
-    booking_smoke.wait_for_sent_email(
-        FakeReader(), "bob@example.com", "Cancelled", 0, "label", timeout=60.0, interval=1.0,
-    )
-    assert slept == [1.0, 1.0]
-
-
-def test_wait_for_sent_email_raises_after_timeout_naming_the_label():
-    class AlwaysFalseReader:
-        def find_sent(self, *a, **k):
-            return False
-
-    with pytest.raises(AssertionError) as exc:
-        booking_smoke.wait_for_sent_email(
-            AlwaysFalseReader(), "bob@example.com", "Cancelled", 0, "booker cancellation",
-            timeout=0.05, interval=0.01,
-        )
-    assert "booker cancellation" in str(exc.value)
-
-
 # The sweep applies the grace cutoff ITSELF (listCancelPendingDue only returns
 # rows with cancel_pending_at <= now - grace) — force-firing the cron does not
 # bypass it. The harness must therefore wait out the grace before firing; this
@@ -340,6 +291,17 @@ class _FakeSchedClient:
         pass
 
 
+def _port_free(monkeypatch):
+    """Nothing listens on the port: stub the lib's listener precheck so these
+    tests don't depend on what holds 127.0.0.1:8787 on the machine running
+    them (the operator's machine has a permanent service there)."""
+    def refused(addr, timeout=None):
+        raise ConnectionRefusedError(61, "Connection refused")
+
+    monkeypatch.setattr(booking_smoke._smoke_lib.socket, "create_connection", refused)
+    monkeypatch.delenv("SMOKE_WRANGLER_DEV_PORT", raising=False)
+
+
 def test_force_scheduled_cron_passes_wrangler_env_through_to_the_argv(monkeypatch):
     captured: dict = {}
 
@@ -347,13 +309,15 @@ def test_force_scheduled_cron_passes_wrangler_env_through_to_the_argv(monkeypatc
         captured["cmd"] = cmd
         return _FakeSchedProc()
 
-    monkeypatch.setattr(booking_smoke.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(booking_smoke.httpx, "Client", _FakeSchedClient)
+    monkeypatch.setattr(booking_smoke._smoke_lib.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(booking_smoke._smoke_lib.httpx, "Client", _FakeSchedClient)
+    _port_free(monkeypatch)
 
     env = "dev"
-    resp = booking_smoke.force_scheduled_cron(
+    resp, log_path = booking_smoke.force_scheduled_cron(
         pathlib.Path("/repo"), "*/5 * * * *", wrangler_env=env,
     )
+    log_path.unlink()
 
     assert resp.status_code == 200
     cmd = captured["cmd"]
@@ -389,13 +353,138 @@ def test_force_scheduled_cron_default_wrangler_env_is_dev(monkeypatch):
         captured["cmd"] = cmd
         return _FakeSchedProc()
 
-    monkeypatch.setattr(booking_smoke.subprocess, "Popen", fake_popen)
-    monkeypatch.setattr(booking_smoke.httpx, "Client", _FakeSchedClient)
+    monkeypatch.setattr(booking_smoke._smoke_lib.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(booking_smoke._smoke_lib.httpx, "Client", _FakeSchedClient)
+    _port_free(monkeypatch)
 
-    booking_smoke.force_scheduled_cron(pathlib.Path("/repo"), "*/5 * * * *")
+    _resp, log_path = booking_smoke.force_scheduled_cron(pathlib.Path("/repo"), "*/5 * * * *")
+    log_path.unlink()
 
     cmd = captured["cmd"]
     assert cmd[cmd.index("--env") + 1] == "dev"
+
+
+def test_force_scheduled_cron_is_the_shared_lib_function():
+    # Wave 2 (T-LIB H2): the local copy moved to _smoke_lib, which also hands
+    # back the wrangler log so D7 can read the sweep's own summary line.
+    assert booking_smoke.force_scheduled_cron is booking_smoke._smoke_lib.force_scheduled_cron
+    src = (pathlib.Path(__file__).parent / "booking-smoke.py").read_text()
+    assert "def force_scheduled_cron" not in src
+
+
+# --- A1: the restore is VERIFIED, not trusted on wrangler's exit code ---
+
+
+def test_wait_for_turnstile_restore_returns_once_the_probe_is_refused():
+    codes = iter([400, 400, 403])
+    slept: list[float] = []
+    waited = booking_smoke.wait_for_turnstile_restore(
+        probe=lambda: next(codes), sleep=slept.append, deadline_s=60,
+    )
+    assert len(slept) == 2 and waited == sum(slept)
+
+
+def test_wait_for_turnstile_restore_times_out_naming_the_risk():
+    slept: list[float] = []
+    with pytest.raises(RuntimeError) as exc:
+        booking_smoke.wait_for_turnstile_restore(probe=lambda: 400, sleep=slept.append, deadline_s=4)
+    assert "challenge_failed" in str(exc.value)
+    assert slept
+
+
+@pytest.mark.parametrize("status,body,expected", [
+    (403, {"error": "challenge_failed"}, 403),
+    (403, {"error": "feature_disabled"}, -1),
+    (400, {"error": "location_unavailable"}, 400),
+    (404, None, 404),
+])
+def test_challenge_status_only_reports_403_for_challenge_failed(status, body, expected):
+    assert booking_smoke.challenge_status(status, body) == expected
+
+
+def _recorder():
+    calls: list[str] = []
+
+    def step(name, ok=True, msg=None, exc=None):
+        def fn():
+            calls.append(name)
+            if exc:
+                raise exc
+            return ok, msg or f"{name} done"
+        return fn
+    return calls, step
+
+
+def test_run_cleanup_orders_restore_verify_then_the_rest():
+    calls, step = _recorder()
+    cleaned: list[str] = []
+    not_cleaned: list[str] = []
+
+    def restore():
+        calls.append("restore")
+        cleaned.append("restored")
+        return True
+
+    booking_smoke.run_cleanup(
+        restore=restore,
+        verify_restore=lambda: calls.append("verify"),
+        steps=[step("event"), step("row"), step("disable"), step("page-404"), step("residue")],
+        cleaned=cleaned, not_cleaned=not_cleaned,
+    )
+    assert calls == ["restore", "verify", "event", "row", "disable", "page-404", "residue"]
+    assert not_cleaned == []
+    assert any("verified" in c for c in cleaned)
+
+
+def test_run_cleanup_a_failed_verify_is_critical_and_the_rest_still_runs():
+    calls, step = _recorder()
+    not_cleaned: list[str] = []
+
+    def verify():
+        calls.append("verify")
+        raise RuntimeError("still answers 400")
+
+    booking_smoke.run_cleanup(
+        restore=lambda: True, verify_restore=verify,
+        steps=[step("event"), step("row", ok=False, msg="row left"), step("disable", exc=RuntimeError("boom"))],
+        cleaned=[], not_cleaned=not_cleaned,
+    )
+    assert calls == ["verify", "event", "row", "disable"]
+    assert not_cleaned[0].startswith("CRITICAL:") and "still answers 400" in not_cleaned[0]
+    assert "row left" in not_cleaned
+    assert any("boom" in n for n in not_cleaned)
+
+
+def test_run_cleanup_skips_verify_when_the_restore_itself_failed_or_cannot_be_probed():
+    calls, step = _recorder()
+    booking_smoke.run_cleanup(
+        restore=lambda: False, verify_restore=lambda: calls.append("verify"),
+        steps=[step("event")], cleaned=[], not_cleaned=[],
+    )
+    assert calls == ["event"]
+    cleaned: list[str] = []
+    booking_smoke.run_cleanup(
+        restore=lambda: True, verify_restore=None, steps=[], cleaned=cleaned, not_cleaned=[],
+    )
+    assert any("not verified" in c for c in cleaned)
+
+
+def test_run_cleanup_lets_an_interrupt_in_the_restore_escape():
+    def restore():
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        booking_smoke.run_cleanup(restore=restore, verify_restore=None, steps=[], cleaned=[], not_cleaned=[])
+
+
+def test_restore_turnstile_secret_reports_success_as_a_bool(monkeypatch):
+    monkeypatch.setattr(booking_smoke, "install_turnstile_secret", lambda *a, **k: None)
+    assert booking_smoke.restore_turnstile_secret(REPO_ROOT, SECRET, [], [], "dev") is True
+
+    def boom(*a, **k):
+        raise RuntimeError("exit 1")
+    monkeypatch.setattr(booking_smoke, "install_turnstile_secret", boom)
+    assert booking_smoke.restore_turnstile_secret(REPO_ROOT, SECRET, [], [], "dev") is False
 
 
 if __name__ == "__main__":

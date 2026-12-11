@@ -392,8 +392,11 @@ def test_list_users_dev_command_shape():
     code, out, _ = _run_main(["list-users", "--env", "dev"], run=run, environ={})
     assert code == 0
     call = run.calls[0]
+    # Built by the shared bin/_d1_cmd.py builder (local e2e H1): the same
+    # flags as before, with --remote ahead of --env as every smoke harness
+    # has always sent it.
     assert call["cmd"] == [
-        "npx", "wrangler", "d1", "execute", "DB", "--env", "dev", "--remote", "--json",
+        "npx", "wrangler", "d1", "execute", "DB", "--remote", "--env", "dev", "--json",
         "--command",
         admin.USERS_SQL_TIERS[0],
     ]
@@ -404,6 +407,7 @@ def test_list_users_dev_command_shape():
 def test_list_users_prod_has_no_env_flag():
     run = FakeRun([_ok(ROWS)])
     _run_main(["list-users", "--env", "prod"], run=run, environ={})
+    assert run.calls[0]["cmd"][:7] == ["npx", "wrangler", "d1", "execute", "DB", "--remote", "--json"]
     assert "--env" not in run.calls[0]["cmd"]
 
 
@@ -415,16 +419,16 @@ def test_list_users_query_is_read_only_select():
 
 
 def test_list_users_falls_back_without_retention_column():
-    # A pre-0041 env also lacks 0043's deactivated_at and 0046's login_email:
-    # three misses, then legacy.
+    # A pre-0041 env also lacks 0043's deactivated_at, 0046's login_email and
+    # 0048's delegations: four misses, then legacy.
     missing = subprocess.CompletedProcess(
         [], 1, stdout='{"error":{"text":"no such column: retention_warned_at"}}', stderr="")
     rows = [{k: v for k, v in ROWS[0].items() if k != "retention_warned_at"}]
-    run = FakeRun([missing, missing, missing, _ok(rows)])
+    run = FakeRun([missing, missing, missing, missing, _ok(rows)])
     code, out, _ = _run_main(["list-users", "--env", "dev"], run=run, environ={})
     assert code == 0
-    assert len(run.calls) == 4
-    assert run.calls[3]["cmd"][-1] == "SELECT subject, role, is_active, last_seen FROM users"
+    assert len(run.calls) == 5
+    assert run.calls[4]["cmd"][-1] == "SELECT subject, role, is_active, last_seen FROM users"
     assert "a@x.example" in out
 
 
@@ -565,10 +569,10 @@ def test_list_users_selects_deactivated_at():
 def test_list_users_falls_back_without_deactivated_at_column():
     missing = subprocess.CompletedProcess(
         [], 1, stdout='{"error":{"text":"no such column: deactivated_at"}}', stderr="")
-    run = FakeRun([missing, missing, _ok(ROWS)])
+    run = FakeRun([missing, missing, missing, _ok(ROWS)])
     code, out, _ = _run_main(["list-users", "--env", "dev"], run=run, environ={})
     assert code == 0
-    assert run.calls[2]["cmd"][-1] == (
+    assert run.calls[3]["cmd"][-1] == (
         "SELECT subject, role, is_active, last_seen, retention_warned_at FROM users")
     assert "a@x.example" in out
 
@@ -598,13 +602,64 @@ def test_list_users_reports_login_email():
 def test_list_users_falls_back_without_login_email_column():
     missing = subprocess.CompletedProcess(
         [], 1, stdout='{"error":{"text":"no such column: i.login_email"}}', stderr="")
-    run = FakeRun([missing, _ok(ROWS)])
+    run = FakeRun([missing, missing, _ok(ROWS)])
     code, out, err = _run_main(["list-users", "--env", "dev"], run=run, environ={})
     assert code == 0
-    assert run.calls[1]["cmd"][-1] == (
+    assert run.calls[2]["cmd"][-1] == (
         "SELECT subject, role, is_active, last_seen, retention_warned_at, deactivated_at FROM users")
     assert "a@x.example" in out
     assert "older schema" in err
+
+
+# =============================================================================
+# list-users: no_route (delegated access, plan 2026-11-01 §4.8, decision 12)
+#
+# Nothing offboards a principal automatically. A principal delegation created
+# who never signed in (no identity_tokens row) and whom no active delegation
+# reaches (every assistant lost access, or the last one was offboarded and
+# only the act_as_discovered audit row is left) is flagged so an operator can
+# decide. An account an admin rebind wiped keeps its identity_tokens row and
+# is awaiting its owner's sign-in: never flagged (card T8 carry-forward 6).
+# =============================================================================
+
+def test_list_users_top_tier_computes_no_route_from_delegations():
+    sql = admin.USERS_SQL_TIERS[0]
+    assert sql.startswith("SELECT ") and ";" not in sql
+    assert "AS no_route" in sql
+    assert "FROM delegations" in sql and "status = 'active'" in sql
+    assert "act_as_discovered" in sql
+    # Never-signed-in only: no identity_tokens row at all, so a rebind-wiped
+    # row (which keeps its row with an empty credential) is not flagged.
+    assert "i.account_email IS NULL" in sql
+    assert "refresh_token_encrypted" not in sql
+    # The tier below is the login_email tier, without no_route.
+    assert "no_route" not in admin.USERS_SQL_TIERS[1]
+    assert "login_email" in admin.USERS_SQL_TIERS[1]
+
+
+def test_list_users_reports_no_route_as_bool_and_counts_it(tmp_path):
+    rows = [dict(_row("orphan@x.example"), login_email=None, no_route=1),
+            dict(_row("fine@x.example"), login_email=None, no_route=0)]
+    code, out, err = _list(["list-users", "--env", "dev"], rows, tmp_path)
+    assert code == 0
+    assert {r["subject"]: r["no_route"] for r in json.loads(out)} == {
+        "orphan@x.example": True, "fine@x.example": False}
+    assert "no-route: 1" in err
+
+
+def test_list_users_falls_back_without_delegations_table(tmp_path):
+    missing = subprocess.CompletedProcess(
+        [], 1, stdout='{"error":{"text":"no such table: delegations"}}', stderr="")
+    out, err = io.StringIO(), io.StringIO()
+    run = FakeRun([missing, _ok([dict(_row("a@x.example"), login_email=None)])])
+    code = admin.main(["list-users", "--env", "dev"], http=FakeHttp(), run=run, environ={},
+                      stdout=out, stderr=err, now=NOW, wrangler_toml=_toml(tmp_path))
+    assert code == 0
+    assert run.calls[1]["cmd"][-1] == admin.USERS_SQL_TIERS[1]
+    # Pre-0048: can't tell, like overdue_unwarned before 0041.
+    assert json.loads(out.getvalue())[0]["no_route"] is None
+    assert "older schema" in err.getvalue()
+    assert "no-route" not in err.getvalue()
 
 
 # =============================================================================

@@ -4,6 +4,10 @@ import { runCleanupExpiredPlans } from "./cleanup-proposed-plans";
 import { runRenewSubscriptions } from "./renew-subscriptions";
 import { runPollSweep } from "./poll-sweep";
 import { runBookingDeclineSweep } from "./booking-decline-sweep";
+import { runDelegatedPollPass } from "./delegated-poll-pass";
+import { runDelegationMaintenance } from "./delegation-maintenance";
+import { handleDelegatedDenial } from "../delegations/access-denied";
+import { delegationEnabled } from "../auth/credential-route";
 import { sweepInactiveUsers } from "../lifecycle/sweep-inactive";
 import { defaultProviders } from "../index-providers";
 import { IdentityCredentialMissingError, listSubjects, logCredentialMissingSkip } from "../auth/identity-store";
@@ -17,6 +21,8 @@ interface Handlers {
   renew?: (...args: unknown[]) => Promise<unknown>;
   pollSweep?: (...args: unknown[]) => Promise<unknown>;
   bookingDeclineSweep?: (...args: unknown[]) => Promise<unknown>;
+  delegatedPoll?: (...args: unknown[]) => Promise<unknown>;
+  delegationMaintenance?: (...args: unknown[]) => Promise<unknown>;
 }
 
 let injected: Handlers | null = null;
@@ -64,6 +70,12 @@ export async function dispatchScheduled(
             // An admin rebind wiped the credential: the account is idle until
             // its next sign-in, which is not a failure.
             if (e instanceof IdentityCredentialMissingError) logCredentialMissingSkip("monday_resolve");
+            // Delegated access (plan §4.3, invariant 4): a provider refusal
+            // under a delegate's credential re-verifies the pair the provider
+            // was built for, and a pair whose access is gone releases the
+            // channel it armed. Logged by the handler (reasons only); the
+            // next route retries next week.
+            else if ((await handleDelegatedDenial(env, e)) !== null) continue;
             else console.error("monday-resolve failed", { subject, error: String(e) });
           }
         }
@@ -75,6 +87,7 @@ export async function dispatchScheduled(
     if (injected) {
       ctx.waitUntil(injected.cleanup());
       if (injected.renew) ctx.waitUntil(injected.renew());
+      if (injected.delegationMaintenance && delegationEnabled(env)) ctx.waitUntil(injected.delegationMaintenance());
       return;
     }
     ctx.waitUntil(
@@ -98,6 +111,16 @@ export async function dispatchScheduled(
         console.error("inactive-user sweep failed", e),
       ),
     );
+    // Delegated access daily maintenance (plan §4.8): re-verify every
+    // delegation, re-probe mail routes, release channels of delegates whose
+    // access is gone. DELEGATION_ENABLED only; never offboards or deletes.
+    if (delegationEnabled(env)) {
+      ctx.waitUntil(
+        runDelegationMaintenance(env, new Date()).catch((e: unknown) =>
+          console.error("delegation-maintenance failed", { error: e instanceof Error ? e.name : "unknown" }),
+        ),
+      );
+    }
     // Expired agent-confirm actions: blank payload/summary at expiry, delete a
     // week later. Deferral also runs this, but an idle deployment never
     // defers. Not membership-gated, like the retention sweep above.
@@ -131,6 +154,20 @@ export async function dispatchScheduled(
     return;
   }
   if (event.cron === BOOKING_DECLINE_CRON) {
+    // Delegated access poll mode (plan §4.6): rides this trigger under
+    // DELEGATION_ENABLED, independently of the booking page flag below. The
+    // pass itself reads DELEGATION_POLL_MINUTES ("0" = off).
+    if (delegationEnabled(env)) {
+      if (injected) {
+        if (injected.delegatedPoll) ctx.waitUntil(injected.delegatedPoll());
+      } else {
+        ctx.waitUntil(
+          runDelegatedPollPass(env, new Date()).catch((e: unknown) =>
+            console.error("delegated-poll-pass failed", { error: e instanceof Error ? e.name : "unknown" }),
+          ),
+        );
+      }
+    }
     // Rides BOOKING_PAGE_ENABLED — no separate flag (plan decision 4). Any
     // value other than exactly "true" leaves the 5-minute sweep inert.
     if (env.BOOKING_PAGE_ENABLED !== "true") {

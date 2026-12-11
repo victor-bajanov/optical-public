@@ -5,8 +5,9 @@ import { requireBearer } from "../middleware/auth-bearer";
 import { requireAdminSubject } from "../middleware/admin-subject";
 import { requireScope } from "../middleware/require-scope";
 import { getCalendarSyncByChannelId } from "../db/calendar-sync";
-import { defaultCalendarProvider } from "../index-providers";
+import { calendarProviderViaCredential, defaultCalendarProvider } from "../index-providers";
 import { getSubjectProvider } from "../auth/identity-store";
+import type { CalendarProvider } from "../providers/calendar-provider";
 
 /**
  * Admin one-shot to stop a specific push channel/subscription that is still
@@ -26,9 +27,15 @@ import { getSubjectProvider } from "../auth/identity-store";
  * is present but empty — falling through to "" there would send Google a
  * stop call with an empty resourceId, which 500s. That case 400s instead,
  * asking the caller to pass resource_id explicitly.
+ *
+ * Delegated access (plan §4.6, invariant 6): a channel a delegate armed
+ * (calendar_sync.credential_subject set) is stopped with THAT credential
+ * (calendarProviderViaCredential), and its provider for the resource-id check
+ * is the credential's. A NULL credential_subject is the owner, as today.
  */
 export function mountStopChannelRoute(
   app: Hono<{ Bindings: Env; Variables: AppVariables }>,
+  opts: { viaCredential?: (owner: string, credentialSubject: string) => Promise<CalendarProvider> } = {},
 ) {
   app.post("/admin/stop-channel", requireBearer, requireAdminSubject, requireScope("admin"), async (c) => {
     const channelId = c.req.query("channel_id");
@@ -48,8 +55,9 @@ export function mountStopChannelRoute(
     // no resourceId concept), so the provider check below is what actually
     // discriminates a broken Google row from a normal Microsoft one.
     const explicitResourceId = c.req.query("resource_id");
+    const credential = row.credential_subject ?? null;
     if (!explicitResourceId && !row.channel_resource_id) {
-      const providerName = await getSubjectProvider(c.env, row.owner_subject);
+      const providerName = await getSubjectProvider(c.env, credential ?? row.owner_subject);
       if (providerName !== "microsoft") {
         return c.json(
           {
@@ -62,7 +70,9 @@ export function mountStopChannelRoute(
       }
     }
     const resourceId = explicitResourceId || row.channel_resource_id || "";
-    const calendar = c.var.calendarProvider ?? await defaultCalendarProvider(c.env, row.owner_subject);
+    const viaCredential = opts.viaCredential ?? ((o: string, cs: string) => calendarProviderViaCredential(c.env, o, cs));
+    const calendar = c.var.calendarProvider
+      ?? (credential ? await viaCredential(row.owner_subject, credential) : await defaultCalendarProvider(c.env, row.owner_subject));
     // Intentionally NOT wrapped in try/catch: stopChannel throws on hard
     // (non-404/410) errors, and for this operator one-shot a visible 500 is
     // better than a silent failure. (Task 7's rotation path swallows the same

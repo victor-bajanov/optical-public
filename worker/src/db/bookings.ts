@@ -1,3 +1,9 @@
+export interface ClaimCaps {
+  perIp: number;
+  perOwner: number;
+  windowHours: number;
+}
+
 export interface ClaimRequest {
   ownerSubject: string;
   slug: string;
@@ -21,6 +27,14 @@ export interface ClaimRequest {
    *  table's existing uniqueness domain (one claim guard across both claimants)
    *  unchanged for booking-page callers — they simply never set it. */
   pollId?: string | null;
+  /** The booking page's anti-abuse caps (SR-30), enforced INSIDE the claim's
+   *  INSERT so that claims in flight together cannot all pass a count read
+   *  beforehand (D1 has no interactive transactions; a single statement is
+   *  the only atomic unit). Counts the same rows countRecentByIp and
+   *  countTodayByOwner do: created in the last `windowHours`, any status but
+   *  'failed' (a cancelled row still counts). Set only by the booking-page
+   *  claim; the poll path passes none and is unchanged. */
+  caps?: ClaimCaps;
   /** Buffer-expanded bounds used ONLY for the overlap guard, so a booking also
    *  reserves its padding against the next claimant. */
   guardStartUtc: string;
@@ -80,11 +94,11 @@ export interface CancelPendingRow {
  *  builds bounds with `new Date(ms).toISOString()`, which emits milliseconds —
  *  so normalising one side of the guard is not enough. Every instant is
  *  canonicalised here, both the values written into a row and the bounds
- *  compared against them; this module is the table's only writer, so rows are
- *  canonical by construction. Slot bounds are minute-aligned, so dropping
+ *  compared against them; this module (and db/booking-release.ts, which reuses
+ *  this) is the table's only writer, so rows are canonical by construction. Slot bounds are minute-aligned, so dropping
  *  sub-second precision loses nothing. Throws on an unparseable instant, which
  *  is the right outcome at a write boundary. */
-function canonicalIso(iso: string): string {
+export function canonicalIso(iso: string): string {
   return new Date(iso).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
@@ -118,6 +132,21 @@ export async function claimSlot(db: D1Database, r: ClaimRequest): Promise<{ id: 
   const bufferAfter = (Date.parse(r.guardEndUtc) - Date.parse(r.endUtc)) / 60_000;
   const probeEnd = shiftIso(r.guardEndUtc, bufferBefore);
   const probeStart = shiftIso(r.guardStartUtc, -bufferAfter);
+  // SR-30: the caps ride in the same statement as the overlap guard, so the
+  // counts and the insert are one atomic step. `bookings_ip (ip_hash,
+  // created_at)` serves the first subquery; the owner one scans at most a
+  // day's worth of that owner's rows.
+  let capsSql = "";
+  let capsBinds: (string | number)[] = [];
+  if (r.caps) {
+    const since = canonicalIso(new Date(r.now.getTime() - r.caps.windowHours * 3600_000).toISOString());
+    capsSql = `
+       AND (SELECT COUNT(*) FROM bookings
+            WHERE ip_hash = ? AND created_at >= ? AND status != 'failed') < ?
+       AND (SELECT COUNT(*) FROM bookings
+            WHERE owner_subject = ? AND created_at >= ? AND status != 'failed') < ?`;
+    capsBinds = [r.ipHash, since, r.caps.perIp, r.ownerSubject, since, r.caps.perOwner];
+  }
   const res = await db
     .prepare(
       `INSERT INTO bookings (id, owner_subject, slug, start_utc, end_utc, duration_minutes,
@@ -145,13 +174,14 @@ export async function claimSlot(db: D1Database, r: ClaimRequest): Promise<{ id: 
          SELECT 1 FROM bookings
          WHERE poll_id IS NOT NULL AND poll_id = ?
            AND status IN ('reserving', 'confirmed')
-       )`,
+       )${capsSql}`,
     )
     .bind(
       id, r.ownerSubject, r.slug, canonicalIso(r.startUtc), canonicalIso(r.endUtc), r.durationMinutes,
       r.bookerName, r.bookerEmail, r.bookerNote, r.locationKind, r.locationDetail,
       r.ipHash, iso, iso, r.pollId ?? null,
       r.ownerSubject, probeEnd, probeStart, r.pollId ?? null,
+      ...capsBinds,
     )
     .run();
   return res.meta.changes === 1 ? { id } : null;

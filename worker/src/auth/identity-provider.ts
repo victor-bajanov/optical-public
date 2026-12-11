@@ -40,6 +40,33 @@ export interface IdentityProvider {
   revokeGrant(token: string): Promise<void>;
 }
 
+/** refreshAccessToken's typed failure for a grant the IdP has refused for
+ *  good: revoked or expired (`invalid_grant`), or, on Entra, waiting on a
+ *  browser step such as MFA or Conditional Access (`interaction_required`).
+ *  The stored grant can't serve until the user signs in again. Each provider
+ *  decides which OAuth error codes mean this; core code checks the type,
+ *  never the message. The message stays `<idp> refresh failed: <body>`, the
+ *  shape a plain refresh failure has. Any other refresh failure is a plain
+ *  Error. */
+export class RefreshGrantRejectedError extends Error {
+  constructor(readonly oauthError: string, message: string) {
+    super(message);
+    this.name = "RefreshGrantRejectedError";
+  }
+}
+
+/** The OAuth `error` code of a token-endpoint error body, or null when the
+ *  body isn't a JSON object carrying one. */
+export function oauthErrorCode(body: string): string | null {
+  try {
+    const j = JSON.parse(body) as unknown;
+    if (j && typeof j === "object" && typeof (j as { error?: unknown }).error === "string") {
+      return (j as { error: string }).error;
+    }
+  } catch { /* not JSON */ }
+  return null;
+}
+
 // Test seam: lets tests swap in a MockIdentityProvider (mirrors
 // auth-access.ts __setVerifierForTests).
 let injected: IdentityProvider | null = null;

@@ -7,7 +7,7 @@ import { untrusted } from "./untrusted";
 
 const TimelineEntry = z.object({
   title: untrusted(z.string().describe(
-    "Entry title. \"Busy\" for a calendar event someone else organises (redacted, never the invite's real title). Otherwise the user's own task or event title — which can still hold third-party text, e.g. a booking-page event named after the booker.",
+    "Entry title. \"Busy\" for a calendar event someone else organises (redacted, never the invite's real title). Otherwise the user's own task or event title — which can still hold third-party text, e.g. a booking-page event named after the booker. Under Optical-On-Behalf-Of, also \"Busy\" for the owner's private events and meetings imported from them, unless the owner's sharing lets you see private event details.",
   )),
   start: z.string().describe("Entry start (ISO 8601, UTC)."),
   end: z.string().describe("Entry end (ISO 8601, UTC)."),
@@ -27,7 +27,7 @@ const Trigger = z.union([
   z.object({
     kind: z.literal("webhook").describe("A calendar change (or a manual replan) produced this plan."),
     inviteTitle: untrusted(z.string().describe(
-      "Title of the calendar change that triggered the replan; \"Busy\" unless the user organises that event or supplied the title themselves.",
+      "Title of the calendar change that triggered the replan; \"Busy\" unless the user organises that event or supplied the title themselves (and, under Optical-On-Behalf-Of, \"Busy\" for the owner's private event unless their sharing lets you see private event details).",
     )),
     inviteOrganizedBySelf: z.boolean().optional().describe("Whether inviteTitle is the user's own text. Absent on older snapshots (treated as false)."),
   }),
@@ -53,7 +53,7 @@ export const RenderSnapshotSchema = z.object({
   }).describe("One dropped task.")).describe("Tasks the plan does not place."),
   warnings: untrusted(z.array(z.string()).optional().describe("Resolve warnings as '<meeting title>: <code>' strings. Absent on older snapshots.")),
 }).describe(
-  "Cached render of the plan's diff. Titles of calendar events the user does not organise are replaced with \"Busy\"; the user's own email and accept page show the real titles.",
+  "Cached render of the plan's diff. Titles of calendar events the user does not organise are replaced with \"Busy\"; the user's own email and accept page show the real titles. Under Optical-On-Behalf-Of, the owner's private events (and meetings imported from them) are \"Busy\" too unless the owner's sharing lets you see private event details.",
 );
 
 export type RenderSnapshot = z.infer<typeof RenderSnapshotSchema>;

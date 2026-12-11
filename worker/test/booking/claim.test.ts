@@ -141,6 +141,64 @@ describe("claimSlot", () => {
   });
 });
 
+/** SR-30: the claim caps are counted inside the INSERT's own statement, so
+ *  claims in flight together cannot all pass a count read beforehand. */
+describe("claimSlot caps (SR-30)", () => {
+  /** A distinct, non-overlapping hour slot per index, so only the caps (never
+   *  the overlap guard) can refuse it. */
+  function slot(i: number, over: Partial<Parameters<typeof claimSlot>[1]> = {}) {
+    const start = new Date(Date.parse("2026-08-04T00:00:00Z") + i * 3600_000).toISOString();
+    const end = new Date(Date.parse(start) + 30 * 60_000).toISOString();
+    return req({ startUtc: start, endUtc: end, guardStartUtc: start, guardEndUtc: end, ...over });
+  }
+  const CAPS = { perIp: 2, perOwner: 3, windowHours: 24 };
+
+  it("refuses the claim past the per-IP cap, and only for that IP", async () => {
+    expect(await claimSlot(env.DB, slot(0, { caps: CAPS }))).not.toBeNull();
+    expect(await claimSlot(env.DB, slot(1, { caps: CAPS }))).not.toBeNull();
+    expect(await claimSlot(env.DB, slot(2, { caps: CAPS }))).toBeNull();
+    expect(await claimSlot(env.DB, slot(3, { caps: CAPS, ipHash: "other-ip" }))).not.toBeNull();
+    expect(await countRecentByIp(env.DB, "iphash", new Date("2026-08-01T00:00:00Z"), 24)).toBe(2);
+  });
+
+  it("refuses the claim past the per-owner cap whatever the IP", async () => {
+    for (let i = 0; i < 3; i++) {
+      expect(await claimSlot(env.DB, slot(i, { caps: CAPS, ipHash: `ip-${i}` }))).not.toBeNull();
+    }
+    expect(await claimSlot(env.DB, slot(3, { caps: CAPS, ipHash: "ip-3" }))).toBeNull();
+    expect(await countTodayByOwner(env.DB, OWNER, new Date("2026-08-01T00:00:00Z"))).toBe(3);
+  });
+
+  it("counts the same rows the pre-check counters do: failed rows and rows outside the window are free", async () => {
+    const a = await claimSlot(env.DB, slot(0, { caps: CAPS }));
+    await failBooking(env.DB, a!.id, new Date("2026-08-01T00:01:00Z"));
+    // Created 25 h before "now": outside the 24 h window.
+    expect(await claimSlot(env.DB, slot(1, { now: new Date("2026-07-30T23:00:00Z") }))).not.toBeNull();
+    expect(await claimSlot(env.DB, slot(2, { caps: CAPS }))).not.toBeNull();
+    expect(await claimSlot(env.DB, slot(3, { caps: CAPS }))).not.toBeNull();
+    expect(await claimSlot(env.DB, slot(4, { caps: CAPS }))).toBeNull();
+  });
+
+  it("keeps counting a cancelled row (a cancelled booker has spent their budget)", async () => {
+    const a = await claimSlot(env.DB, slot(0, { caps: CAPS }));
+    await env.DB.prepare("UPDATE bookings SET status = 'cancelled' WHERE id = ?").bind(a!.id).run();
+    expect(await claimSlot(env.DB, slot(1, { caps: CAPS }))).not.toBeNull();
+    expect(await claimSlot(env.DB, slot(2, { caps: CAPS }))).toBeNull();
+  });
+
+  it("holds under concurrency: parallel claims from one IP insert exactly the cap", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 6 }, (_, i) => claimSlot(env.DB, slot(i, { caps: { ...CAPS, perOwner: 100 } }))),
+    );
+    expect(results.filter(Boolean)).toHaveLength(2);
+    expect(await countRecentByIp(env.DB, "iphash", new Date("2026-08-01T00:00:00Z"), 24)).toBe(2);
+  });
+
+  it("without caps, claims are unlimited (the poll path passes none)", async () => {
+    for (let i = 0; i < 4; i++) expect(await claimSlot(env.DB, slot(i))).not.toBeNull();
+  });
+});
+
 describe("confirmBooking", () => {
   it("stores the google event id and flips status", async () => {
     const claim = await claimSlot(env.DB, req());

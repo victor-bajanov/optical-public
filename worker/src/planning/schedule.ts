@@ -5,6 +5,8 @@ import { requireOwner } from "../middleware/owner-gate";
 import { PlanBodySchema } from "../schema/plan-response";
 import { getExistingTaskIds } from "../db/tasks";
 import { getLatestCommittedPlanForSubject } from "./proposed-plans";
+import { hidePrivateTaskTitles, hidesPrivate } from "../delegations/private-access";
+import { loadPrivateTaskIds } from "../diff/load-titles";
 
 export function mountScheduleRoute(
   v1: OpenAPIHono<{ Bindings: Env; Variables: AppVariables }>,
@@ -53,10 +55,16 @@ export function mountScheduleRoute(
       ...body.schedule.map((e) => e.task_id),
       ...body.dropped.map((e) => e.task_id),
     ]);
+    let dropped = body.dropped.filter((e) => existing.has(e.task_id));
+    // Decision 37: a delegate without private-event access reads a private
+    // task's dropped title as "Busy".
+    if (hidesPrivate(c.var)) {
+      dropped = hidePrivateTaskTitles(dropped, await loadPrivateTaskIds(c.env.DB, owner));
+    }
     return c.json({
       ...body,
       schedule: body.schedule.filter((e) => existing.has(e.task_id)),
-      dropped: body.dropped.filter((e) => existing.has(e.task_id)),
+      dropped,
     });
   });
 }

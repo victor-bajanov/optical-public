@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 import { env } from "cloudflare:test";
 import { describe, it, expect, beforeEach, vi, afterEach } from "vitest";
-import { isMember, isActiveMember, csv } from "../../src/auth/membership";
+import { isMember, isActiveMember, csv, allowListConfigured, activeParty, isActiveParty } from "../../src/auth/membership";
 import { upsertUser, deactivateUser } from "../../src/db/users";
 
 beforeEach(async () => { await env.DB.prepare("DELETE FROM users").run(); });
@@ -149,6 +149,49 @@ describe("isActiveMember (delisted-user skip, card C)", () => {
       expect(await isActiveMember(e, "never-seen@org.com", "monday_resolve")).toBe(true);
     }
     expect(info).not.toHaveBeenCalledWith("delisted_skip", expect.anything());
+  });
+});
+
+describe("allowListConfigured", () => {
+  it("is true only when MEMBERSHIP_ALLOWLIST names at least one entry", () => {
+    expect(allowListConfigured(withEnv({ MEMBERSHIP_ALLOWLIST: "a@org.com" }))).toBe(true);
+    expect(allowListConfigured(withEnv({ MEMBERSHIP_ALLOWLIST: "*@org.com, " }))).toBe(true);
+    for (const list of [undefined, "", " , "]) {
+      expect(allowListConfigured(withEnv({ MEMBERSHIP_ALLOWLIST: list }))).toBe(false);
+    }
+  });
+});
+
+// Delegated access: a party (owner or actor) Optical may act for or as right
+// now: a member under the allow-list (isActiveMember, which logs
+// delisted_skip {path}) AND an active users row (a missing row is not active).
+describe("activeParty / isActiveParty", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("an active users row with no allow-list: the row / true", async () => {
+    await upsertUser(env.DB, "p@org.com");
+    const e = withEnv({ MEMBERSHIP_ALLOWLIST: "", OPERATOR_EMAIL: "" });
+    expect((await activeParty(e, "p@org.com", "confirm_action"))?.subject).toBe("p@org.com");
+    expect(await isActiveParty(e, "p@org.com", "confirm_action")).toBe(true);
+  });
+
+  it("no users row, or a deactivated one: null / false, even when listed", async () => {
+    await upsertUser(env.DB, "gone@org.com");
+    await deactivateUser(env.DB, "gone@org.com");
+    for (const list of ["", "gone@org.com,none@org.com"]) {
+      const e = withEnv({ MEMBERSHIP_ALLOWLIST: list, OPERATOR_EMAIL: "" });
+      expect(await activeParty(e, "gone@org.com", "accept_link")).toBeNull();
+      expect(await isActiveParty(e, "gone@org.com", "accept_link")).toBe(false);
+      expect(await isActiveParty(e, "none@org.com", "accept_link")).toBe(false);
+    }
+  });
+
+  it("delisted (active row, off the allow-list): false, logging delisted_skip {path} and nothing else", async () => {
+    await upsertUser(env.DB, "delisted@org.com");
+    const info = vi.spyOn(console, "info");
+    const e = withEnv({ MEMBERSHIP_ALLOWLIST: "alice@org.com", OPERATOR_EMAIL: "" });
+    expect(await isActiveParty(e, "delisted@org.com", "delegated_transport")).toBe(false);
+    expect(info.mock.calls).toEqual([["delisted_skip", { path: "delegated_transport" }]]);
   });
 });
 

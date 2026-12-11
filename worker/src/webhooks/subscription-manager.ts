@@ -1,6 +1,7 @@
 import type { CalendarProvider } from "../providers/calendar-provider";
 import { getCalendarSync, casCalendarSyncChannel, casCalendarSyncChannelExpiry, PRIMARY_CALENDAR_ID } from "../db/calendar-sync";
 import { requireOwner } from "../db/d1";
+import { IdentityCredentialMissingError } from "../auth/identity-store";
 
 // 48h, not 24h: the renewal cron runs daily, so a 24h threshold gives exactly
 // one shot at renewing before expiry — a single failed run goes dark. 48h means
@@ -23,6 +24,20 @@ export interface EnsureSubscriptionArgs {
   // renew failure (the path subscriptionRemoved takes, since renewing a
   // subscription Graph has already deleted 404s).
   force?: boolean;
+  /** The subject whose credential `calendar` was built for (delegated access
+   *  §4.6; default: the owner). A stored channel armed by another credential
+   *  (calendar_sync.credential_subject, NULL ≡ owner) is rotated however
+   *  fresh it is, and the CAS records this one. */
+  credentialSubject?: string;
+  /** The owner's calendar through ONE named earlier credential, to stop a
+   *  channel that credential armed (only it can stop it). Absent, such a
+   *  channel is left to expire (logged). In production the credential-
+   *  pinning factory of index-providers (webhooks/principal-subscription.ts). */
+  calendarForCredential?: (credentialSubject: string) => Promise<CalendarProvider>;
+  /** Rotate even a fresh channel, never renewing in place, and null the sync
+   *  token: the delegation's calendar_target moved, so the channel and the
+   *  token belong to the old address. */
+  rotate?: boolean;
 }
 
 export interface EnsureSubscriptionResult {
@@ -53,15 +68,49 @@ async function stopBestEffort(calendar: CalendarProvider, channelId: string, res
   }
 }
 
+/** Stop the channel the row stored before this rotation, with the credential
+ *  that armed it. Same credential: `calendar`. Another credential: through
+ *  `calendarForCredential`; when that credential has no grant left (or no
+ *  factory was given) the stop is skipped and logged with the ids, and the
+ *  channel dies at expiry (its pushes then hit a row whose channel_id moved
+ *  on: 404 unknown_channel / a dropped Graph notification). Never throws. */
+async function stopPrior(
+  args: EnsureSubscriptionArgs, priorCredential: string, credential: string, channelId: string, resourceId: string,
+): Promise<void> {
+  if (priorCredential === credential) {
+    await stopBestEffort(args.calendar, channelId, resourceId);
+    return;
+  }
+  if (!args.calendarForCredential) {
+    console.warn("channel_stop_skipped", { reason: "no_prior_credential_provider", channelId, resourceId });
+    return;
+  }
+  let prior: CalendarProvider;
+  try {
+    prior = await args.calendarForCredential(priorCredential);
+  } catch (e) {
+    console.warn("channel_stop_skipped", {
+      reason: e instanceof IdentityCredentialMissingError ? "credential_missing" : "provider_unavailable", channelId, resourceId,
+    });
+    return;
+  }
+  await stopBestEffort(prior, channelId, resourceId);
+}
+
 export async function ensureSubscription(args: EnsureSubscriptionArgs): Promise<EnsureSubscriptionResult> {
   const { db, calendar, callbackUrl } = args;
   const owner = requireOwner(args.ownerSubject);
+  const credential = requireOwner(args.credentialSubject ?? owner);
   const now = args.now ?? new Date();
   const existing = await getCalendarSync(db, owner, PRIMARY_CALENDAR_ID);
+  const priorCredential = existing?.credential_subject ?? owner;
+  const credentialChanged = !!existing?.channel_id && priorCredential !== credential;
 
   const expiresAt = existing?.channel_expires_at ? Date.parse(existing.channel_expires_at) : 0;
   const needSubscribe =
     args.force === true ||
+    args.rotate === true ||
+    credentialChanged ||
     !existing ||
     !existing.channel_id ||
     !existing.channel_expires_at ||
@@ -79,9 +128,14 @@ export async function ensureSubscription(args: EnsureSubscriptionArgs): Promise<
   // renewal would otherwise succeed: an in-place renew keeps the same
   // channel_token/clientState forever, so without this the webhook secret
   // would never rotate.
+  //
+  // Never across a credential change or a forced rotate: the subscription
+  // belongs to the prior credential or watches the old calendar_target.
   const forceWeeklyRotate = now.getUTCDay() === 0;
   if (
     !forceWeeklyRotate &&
+    !credentialChanged &&
+    args.rotate !== true &&
     existing?.channel_id &&
     existing.channel_callback_url === callbackUrl &&
     typeof calendar.renewSubscription === "function"
@@ -113,6 +167,12 @@ export async function ensureSubscription(args: EnsureSubscriptionArgs): Promise<
 
   const priorChannelId = existing?.channel_id ?? null;
   const priorResourceId = existing?.channel_resource_id ?? null;
+  if (credentialChanged) {
+    console.info("subscription_credential_changed", {
+      from: priorCredential === owner ? "own" : "delegate",
+      to: credential === owner ? "own" : "delegate",
+    });
+  }
 
   const token = generateChannelToken();
   const sub = await calendar.subscribeToChanges(callbackUrl, token);
@@ -128,15 +188,17 @@ export async function ensureSubscription(args: EnsureSubscriptionArgs): Promise<
   // no row referencing it, and leaves the prior channel to the winner. The
   // write is also refused when the subject no longer holds a stored grant
   // (offboarded while this subscribe was in flight, e.g. by the retention
-  // sweep that the cron runs alongside renewal): that is handled exactly like
-  // a lost race, so no calendar_sync row is recreated for a gone subject.
+  // sweep that the cron runs alongside renewal), or when a delegate
+  // credential's delegation is no longer active: that is handled exactly like
+  // a lost race, so no calendar_sync row is recreated for a gone subject and
+  // no channel is recorded under a credential that may not hold it.
   const won = await casCalendarSyncChannel(db, owner, PRIMARY_CALENDAR_ID, priorChannelId, {
     channel_id: sub.channelId,
     channel_token: sub.channelToken,
     channel_expires_at: sub.expiresAt,
     channel_resource_id: sub.resourceId,
     channel_callback_url: callbackUrl,
-  });
+  }, { credentialSubject: credential, resetSyncToken: args.rotate === true });
   if (!won) {
     console.warn("ensureSubscription: lost a concurrent write, stopping own channel", { channelId: sub.channelId });
     await stopBestEffort(calendar, sub.channelId, sub.resourceId);
@@ -152,17 +214,9 @@ export async function ensureSubscription(args: EnsureSubscriptionArgs): Promise<
   // the resource id, since Microsoft legitimately stores "" there (Graph has
   // no analogue of Google's resourceId) and that must still be passed through.
   if (priorChannelId && priorResourceId != null) {
-    try {
-      await calendar.stopChannel(priorChannelId, priorResourceId);
-    } catch (e) {
-      // Log the IDs so a failed stop leaves an actionable trail for the
-      // /admin/stop-channel one-shot (Task 8), which needs both.
-      console.warn("ensureSubscription: stopChannel failed (continuing)", {
-        channelId: priorChannelId,
-        resourceId: priorResourceId,
-        error: String(e),
-      });
-    }
+    // Log the IDs on a failed stop so it leaves an actionable trail for the
+    // /admin/stop-channel one-shot (Task 8), which needs both.
+    await stopPrior(args, priorCredential, credential, priorChannelId, priorResourceId);
   }
 
   return { subscribed: true };

@@ -24,7 +24,7 @@ const body = {
 async function seedBearer(token: string, subject: string) {
   const hashed = await hashToken(token, env.TOKEN_HASH_PEPPER);
   await env.DB.prepare(
-    "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler.write', NULL, NULL, NULL, ?)",
+    "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler:read scheduler:write', NULL, NULL, NULL, ?)",
   )
     .bind(hashed, subject)
     .run();
@@ -159,7 +159,7 @@ describe("/v1/plans/:hash", () => {
   it("403s a subject-less token", async () => {
     const hashed = await hashToken("nosub", env.TOKEN_HASH_PEPPER);
     await env.DB.prepare(
-      "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler.write', NULL, NULL, NULL, NULL)",
+      "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler:read scheduler:write', NULL, NULL, NULL, NULL)",
     ).bind(hashed).run();
     const res = await makeApp().request("/v1/plans/hash-1", { headers: { Authorization: "Bearer nosub" } }, env);
     expect(res.status).toBe(403);
@@ -244,7 +244,7 @@ describe("GET /v1/plans (pending list)", () => {
   it("403s a subject-less token", async () => {
     const hashed = await hashToken("nosub2", env.TOKEN_HASH_PEPPER);
     await env.DB.prepare(
-      "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler.write', NULL, NULL, NULL, NULL)",
+      "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler:read scheduler:write', NULL, NULL, NULL, NULL)",
     ).bind(hashed).run();
     const res = await makeApp().request("/v1/plans", { headers: { Authorization: "Bearer nosub2" } }, env);
     expect(res.status).toBe(403);

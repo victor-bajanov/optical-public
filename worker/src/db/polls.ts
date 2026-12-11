@@ -3,6 +3,8 @@
  *  db/bookings.ts. Every timestamp column is a UTC ISO string; times are
  *  never manipulated here, only stored and compared as strings. */
 
+import { POLLS_ROW_QUOTA, quotaWindowStart } from "./quotas";
+
 export type PollStatus = "open" | "booked" | "cancelled" | "needs_attention";
 export type InviteeKind = "invited" | "guest";
 export type ResponseState = "free" | "if_needed";
@@ -147,21 +149,47 @@ export interface CreatePollInput {
   now: string;
 }
 
-export async function createPoll(db: D1Database, input: CreatePollInput): Promise<Poll> {
+/** SR-02: insert a new open poll unless its subject already created `quota`
+ *  polls in the last 365 days (every status counted: booked and cancelled
+ *  rows are kept and polls can't be deleted, so the window is what lets a
+ *  long-lived user keep creating). The count is evaluated inside the INSERT,
+ *  so a concurrent burst at the boundary admits exactly one. Null when refused. */
+export async function createPollWithinQuota(db: D1Database, input: CreatePollInput, quota: number): Promise<Poll | null> {
   const id = `p_${crypto.randomUUID()}`;
-  await db
+  const r = await db
     .prepare(
       `INSERT INTO polls (id, subject, title, duration_min, range_start, range_end, deadline_utc,
          location, guest_token_hash, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?)`,
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?
+       WHERE (SELECT COUNT(*) FROM polls WHERE subject = ? AND created_at > ?) < ?`,
     )
     .bind(
       id, input.subject, input.title, input.durationMin, input.rangeStart, input.rangeEnd,
       input.deadlineUtc, JSON.stringify(input.location), input.guestTokenHash, input.now,
+      input.subject, quotaWindowStart(new Date(input.now)), quota,
     )
     .run();
+  if (r.meta.changes !== 1) return null;
   const poll = await getPoll(db, id);
   if (!poll) throw new Error("createPoll: row missing immediately after insert");
+  return poll;
+}
+
+/** Polls `subject` created in the quota window ending at `now`. */
+export async function countPollsInQuotaWindow(db: D1Database, subject: string, now: Date): Promise<number> {
+  const row = await db
+    .prepare("SELECT COUNT(*) AS n FROM polls WHERE subject = ? AND created_at > ?")
+    .bind(subject, quotaWindowStart(now))
+    .first<{ n: number }>();
+  return row?.n ?? 0;
+}
+
+/** createPollWithinQuota at POLLS_ROW_QUOTA, for callers that seed a poll
+ *  directly (tests, fixtures); a refusal throws. The API goes through
+ *  createPollWithinQuota so it can answer 409. */
+export async function createPoll(db: D1Database, input: CreatePollInput): Promise<Poll> {
+  const poll = await createPollWithinQuota(db, input, POLLS_ROW_QUOTA);
+  if (!poll) throw new Error("createPoll: poll quota reached");
   return poll;
 }
 
@@ -204,7 +232,7 @@ export interface InsertInviteeInput {
    *  route ever supplies this; the organiser-invite path leaves it undefined
    *  (stored NULL), since an organiser-added invitee was never "joined" from
    *  a browser at all. Purely a "which IP created this row" audit trail —
-   *  the actual per-IP rate limit is countRecentJoinAttempts (0034) below,
+   *  the actual per-IP rate limit is recordJoinAttempt's cap (0034) below,
    *  which counts every join ATTEMPT (not every inserted row). */
   ipHash?: string;
 }
@@ -232,6 +260,37 @@ export async function insertInvitee(db: D1Database, input: InsertInviteeInput): 
   };
 }
 
+/** insertInvitee for the guest-join route, under the per-poll guest cap
+ *  (SR-30): the same INSERT, written as INSERT ... SELECT ... WHERE the poll
+ *  holds fewer than `guestCap` live (non-dropped) guests, so the count and the
+ *  insert are one atomic statement. Returns null when the cap refused it.
+ *  Dropped guests are not counted (dropping an abusive guest must free a
+ *  place, not ratchet the poll toward a permanent block); organiser-invited
+ *  rows are not counted either. A duplicate address still rejects with the
+ *  UNIQUE(poll_id, email) violation, for the caller to catch. */
+export async function insertGuestInvitee(
+  db: D1Database, input: InsertInviteeInput & { guestCap: number },
+): Promise<PollInvitee | null> {
+  const res = await db
+    .prepare(
+      `INSERT INTO poll_invitees (id, poll_id, email, name, kind, token_hash, pseudonym, hide_name, responded_at, dropped, ip_hash, created_at)
+       SELECT ?, ?, ?, ?, ?, ?, ?, 0, NULL, 0, ?, ?
+       WHERE (SELECT COUNT(*) FROM poll_invitees
+              WHERE poll_id = ? AND kind = 'guest' AND dropped = 0) < ?`,
+    )
+    .bind(
+      input.id, input.pollId, input.email, input.name, input.kind, input.tokenHash, input.pseudonym,
+      input.ipHash ?? null, input.now,
+      input.pollId, input.guestCap,
+    )
+    .run();
+  if (res.meta.changes !== 1) return null;
+  return {
+    id: input.id, pollId: input.pollId, email: input.email, name: input.name, kind: input.kind,
+    tokenHash: input.tokenHash, pseudonym: input.pseudonym, hideName: false, respondedAt: null, dropped: false,
+  };
+}
+
 /** Records one join ATTEMPT against the (poll_id, ip_hash) budget (0034) —
  *  called once per POST /poll/:id/join that gets far enough to be rate-
  *  limited, BEFORE the route branches on new-guest / already-invited /
@@ -240,17 +299,32 @@ export async function insertInvitee(db: D1Database, input: InsertInviteeInput): 
  *  was inserted, so the already-invited and dropped-invitee arms — which
  *  never insert a row — were invisible to the limit and could be hammered
  *  unboundedly against any known invitee address. A dedicated attempts log
- *  makes every attempt count, regardless of what the route does with it. */
-export async function recordJoinAttempt(db: D1Database, pollId: string, ipHash: string, now: string): Promise<void> {
-  await db
-    .prepare("INSERT INTO poll_join_attempts (poll_id, ip_hash, created_at) VALUES (?, ?, ?)")
-    .bind(pollId, ipHash, now)
+ *  makes every attempt count, regardless of what the route does with it.
+ *
+ *  SR-30: the cap is counted INSIDE the INSERT (one statement, so atomic in
+ *  D1), never by a separate count read first — joins in flight together all
+ *  passed a read-then-insert. Returns true when the attempt was recorded,
+ *  false when (poll_id, ip_hash) already holds `cap.max` attempts at or after
+ *  `cap.sinceIso`; a capped attempt is not recorded, as before. */
+export async function recordJoinAttempt(
+  db: D1Database, pollId: string, ipHash: string, now: string,
+  cap: { max: number; sinceIso: string },
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `INSERT INTO poll_join_attempts (poll_id, ip_hash, created_at)
+       SELECT ?, ?, ?
+       WHERE (SELECT COUNT(*) FROM poll_join_attempts
+              WHERE poll_id = ? AND ip_hash = ? AND created_at >= ?) < ?`,
+    )
+    .bind(pollId, ipHash, now, pollId, ipHash, cap.sinceIso, cap.max)
     .run();
+  return res.meta.changes === 1;
 }
 
-/** Windowed per-IP join-ATTEMPT count for one poll (0034) — the guest-join
- *  route's real rate limit, shaped like db/bookings.ts's countRecentByIp:
- *  counts poll_join_attempts rows for this poll whose ip_hash matches and
+/** Windowed per-IP join-ATTEMPT count for one poll (0034) — a read helper;
+ *  the route's cap is enforced inside recordJoinAttempt's INSERT (SR-30).
+ *  Shaped like db/bookings.ts's countRecentByIp: counts poll_join_attempts rows for this poll whose ip_hash matches and
  *  whose created_at falls at or after `sinceIso`. Uses the (poll_id,
  *  ip_hash, created_at) index migration 0034 adds. */
 export async function countRecentJoinAttempts(

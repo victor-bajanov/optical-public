@@ -2,9 +2,27 @@ import type { NotificationProvider, PollEmail } from "./notification-provider";
 import type { DiffEmailRenderer, RenderOpts } from "../diff/diff-email-renderer";
 import { GmailDiffRenderer } from "../diff/gmail-diff-renderer";
 import type { ReplanEmailModel } from "../diff/email-model";
+import { escText } from "../util/html-escape";
 
 type TokenFetcher = (opts?: { forceRefresh?: boolean }) => Promise<string>;
 type FromResolver = () => Promise<string>;
+/** The one footer line on mail sent through a delegate's credential
+ *  (delegated access, plan §4.7); null/undefined = no footer. */
+export type FooterResolver = () => Promise<string | null | undefined>;
+
+/** Appends `footer` as the last paragraph of a message: a blank line then the
+ *  line in the text part, and an escaped small-print paragraph in the HTML
+ *  part (before </body> when the HTML is a whole document). Shared with the
+ *  Graph provider. */
+export function withFooter(text: string, html: string, footer: string | null | undefined): { text: string; html: string } {
+  if (!footer) return { text, html };
+  const para = `<p style="font-size:12px;color:#5f6368">${escText(footer)}</p>`;
+  const close = html.toLowerCase().lastIndexOf("</body>");
+  return {
+    text: `${text}\n\n${footer}`,
+    html: close >= 0 ? `${html.slice(0, close)}${para}${html.slice(close)}` : `${html}${para}`,
+  };
+}
 
 // Neutralize RFC822 header-injection: collapse CR/LF and other control chars
 // that can terminate or fold a header from any value spliced into a header line.
@@ -64,6 +82,37 @@ export interface GmailNotificationProviderOptions {
   getAccessToken: TokenFetcher;
   fetch?: typeof fetch;
   renderer?: DiffEmailRenderer;
+  /** Footer line resolved per send (delegated route only). */
+  footer?: FooterResolver;
+}
+
+export type GmailSendAsStatus = "accepted" | "not_accepted" | "scope_missing";
+
+/**
+ * The Google mail-route probe (delegated access, plan §4.7 step 3): is
+ * `address` a VERIFIED send-as alias of the token holder's Gmail account?
+ * users.settings.sendAs.list under gmail.settings.basic. "accepted" only for
+ * verificationStatus "accepted" (spike S2: Gmail keeps such a From; anything
+ * else it rewrites to the account). 403 = the grant lacks the scope. A 401
+ * refreshes once; any other failure throws (the caller leaves the stored
+ * route alone).
+ */
+export async function gmailSendAsStatus(
+  opts: { getAccessToken: TokenFetcher; fetch?: typeof fetch }, address: string,
+): Promise<GmailSendAsStatus> {
+  const fetchFn = opts.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
+  const url = "https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs";
+  const get = async (forceRefresh?: boolean) =>
+    fetchFn(url, { headers: { Authorization: `Bearer ${await opts.getAccessToken(forceRefresh ? { forceRefresh } : undefined)}` } });
+  let res = await get();
+  if (res.status === 401) res = await get(true);
+  if (res.status === 403) return "scope_missing";
+  if (!res.ok) throw new Error(`gmail_send_as_list_failed: ${res.status}`);
+  const body = await res.json() as { sendAs?: Array<{ sendAsEmail?: string; verificationStatus?: string }> };
+  const want = address.trim().toLowerCase();
+  const hit = (body.sendAs ?? []).some((a) =>
+    (a.sendAsEmail ?? "").trim().toLowerCase() === want && a.verificationStatus === "accepted");
+  return hit ? "accepted" : "not_accepted";
 }
 
 export class GmailNotificationProvider implements NotificationProvider {
@@ -71,6 +120,7 @@ export class GmailNotificationProvider implements NotificationProvider {
   private readonly getAccessToken: TokenFetcher;
   private readonly fetchFn: typeof fetch;
   private readonly renderer: DiffEmailRenderer;
+  private readonly footer?: FooterResolver;
 
   constructor(opts: GmailNotificationProviderOptions) {
     if (opts.getFrom) {
@@ -84,6 +134,7 @@ export class GmailNotificationProvider implements NotificationProvider {
     this.getAccessToken = opts.getAccessToken;
     this.fetchFn = opts.fetch ?? ((...args) => fetch(...args));
     this.renderer = opts.renderer ?? new GmailDiffRenderer();
+    this.footer = opts.footer;
   }
 
   async sendReplanNotification(to: string, model: ReplanEmailModel, opts: RenderOpts): Promise<void> {
@@ -103,6 +154,7 @@ export class GmailNotificationProvider implements NotificationProvider {
     attachments?: PollEmail["attachments"],
   ): Promise<void> {
     const from = await this.getFrom();
+    ({ text: plaintext, html } = withFooter(plaintext, html, await this.footer?.()));
     const altBoundary = `boundary_${crypto.randomUUID().replace(/-/g, "")}`;
     const alternativeLines = [
       `Content-Type: multipart/alternative; boundary="${altBoundary}"`,

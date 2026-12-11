@@ -29,6 +29,11 @@ export type MovableVerdictReason =
   | "imminent_notice"
   /** Committed-moved within MEETING_COMMIT_STABILITY_MINUTES — held in place. */
   | "commit_stability"
+  /** Its live start is off the 15-minute grid (10:05, e.g. Outlook's "start
+   *  meetings late"). The solver places on the grid, so it can't keep the
+   *  meeting at 10:05, and a stay at 10:00 would commit as a move that
+   *  notifies every attendee: held where it is (G20). */
+  | "off_grid_start"
   /** A constraining attendee's free/busy was unreadable, so no new slot can be
    *  confirmed free for the party. Persistent in practice (missing
    *  calendar.freebusy consent, a private attendee calendar). */
@@ -41,7 +46,12 @@ export type MovableVerdictReason =
    *  every responseStatus). An empty constraining set means nobody's
    *  availability is known — never that nobody's availability matters — so the
    *  meeting is held exactly as if their free/busy were unreadable. */
-  | "no_constraining_attendees";
+  | "no_constraining_attendees"
+  /** The meeting find booked it (optical_find in its private extended
+   *  properties): the group chose this slot, so the organiser's own resolves
+   *  never move it for fit alone. With GROUP_COST_MOVES_ENABLED a displaced
+   *  one moves at group cost (group-moves/), keeping this verdict. */
+  | "group_placed";
 
 /** How long a verdict may be trusted by the booking page.
  *

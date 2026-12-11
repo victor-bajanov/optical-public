@@ -1,0 +1,2 @@
+active account: a@example.com  home_tz: Australia/Sydney  provider: google  done colour: '11'
+feed-check SKIP: CALENDAR_FEED_ENABLED is OFF in this env (403 feature_disabled)

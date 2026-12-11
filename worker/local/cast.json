@@ -1,0 +1,42 @@
+{
+  "_comment": "The local e2e cast (plan internal design notes, card H4). One file, read by worker/local/fake-config.mjs (which seeds the fake's accounts) and bin/local-smoke.py (which mints them and exports their addresses). Reserved test domain only. The A accounts are OPERATOR_EMAIL in worker/local/overrides.mjs.",
+  "domain": "example.test",
+  "google": {
+    "a": "ga@example.test",
+    "b": "gb@example.test",
+    "c": "gc@example.test",
+    "invitees": ["gi1@example.test", "gi2@example.test"],
+    "direct_client": {
+      "_comment": "bin/google-direct-login.py --local's Desktop (installed) client: meeting-find-smoke's C signs in to Google directly with it. Fake-only values.",
+      "id": "local-e2e-direct-client",
+      "secret": "local-e2e-direct-secret"
+    }
+  },
+  "microsoft": {
+    "tenant": {
+      "id": "00000000-0000-4000-8000-0000000000e1",
+      "domain": "example.test",
+      "displayName": "Example (local e2e)"
+    },
+    "a": "ma@example.test",
+    "b": "mb@example.test",
+    "b_upn": "mb.upn@example.test",
+    "c": "mc@example.test",
+    "msa": "mmsa@example.test",
+    "invitees": ["mi1@example.test", "mi2@example.test"],
+    "direct_client": {
+      "_comment": "The harness's own Entra app (a public client: no secret). Where the raw-token route is off (the trial profile), _smoke_lib signs a cast account in through it headlessly for the harness's direct Graph calls (plan 'Harness changes' 13, card T12). Fake-only; loopback redirect, any port.",
+      "id": "00000000-0000-4000-8000-0000000d17ec",
+      "redirect_uri": "http://127.0.0.1/callback"
+    },
+    "other_tenant": {
+      "_comment": "A second, unrelated Entra tenant: its attendee is ms-smoke step 6's MS2_ATTENDEE_EMAIL, whose free/busy the first tenant can't read.",
+      "tenant": {
+        "id": "00000000-0000-4000-8000-0000000000e2",
+        "domain": "other.example.test",
+        "displayName": "Other (local e2e)"
+      },
+      "attendee": "mx@other.example.test"
+    }
+  }
+}

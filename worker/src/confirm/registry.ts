@@ -60,6 +60,9 @@ export type ReplayOutcome =
 
 export interface ReplayDeps {
   actionId: string;
+  /** Delegated access: the delegate who asked for this action for the owner
+   *  (pending_actions.actor_subject); absent for the owner's own. */
+  actorSubject?: string;
   calendarProvider?: CalendarProvider;
   notificationProvider?: NotificationProvider;
 }

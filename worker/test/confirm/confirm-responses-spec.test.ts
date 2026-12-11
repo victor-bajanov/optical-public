@@ -19,7 +19,7 @@ function gatedOps(): Array<{ id: string; responses: Record<string, any> }> {
 describe("gated ops in the published spec", () => {
   it("finds every gated op", () => {
     expect(gatedOps().map((o) => o.id).sort()).toEqual([
-      "acceptPlan", "cancelMeetingPoll", "commit", "createMeetingPoll", "deleteAccount",
+      "acceptPlan", "bookMeetingTime", "cancelBooking", "cancelMeeting", "cancelMeetingPoll", "commit", "createMeetingPoll", "deleteAccount",
       "nudgeMeetingPoll", "resolveMeetingPoll", "updateBookingPage", "updateMeetingPoll",
     ]);
   });

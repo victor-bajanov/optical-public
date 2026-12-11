@@ -1,0 +1,21 @@
+# The `baseline` fixture (plan internal design notes,
+# "Snapshots and instant reset"): the Google cast signed in, and A's calendar
+# reset to reset-smoke-env.py's own five-week pattern. Every mirrored ladder
+# starts here. `--fixture baseline --provider microsoft` runs baseline-ms.
+#
+# Building it runs the real reset path once: the cast is minted headlessly
+# (mint-token.py --local for A's single identity, mu-smoke-login.py --local
+# for the letters), then each [[seed]] step runs as a harness would, against
+# the stack, with the cast's tokens in its environment.
+description = "Google: A (admin), B, C and A_DLG signed in; A's calendar seeded with five weeks."
+provider = "google"
+profile = "dev"
+counterparts = { microsoft = "baseline-ms" }
+
+[cast]
+mint = "build"
+letters = ["A", "B", "C", "A_DLG"]
+
+[[seed]]
+run = "reset-smoke-env.py"
+args = ["--provider", "{provider}"]

@@ -7,10 +7,12 @@
 The worker stamps every event it creates with the private extended property
 optical_deployment = the origin of its OAUTH_ISSUER (worker/src/providers/
 deployment-scope.ts), so several deployments sharing one calendar never treat
-each other's chunks as their own. L7 checks the chunks it just committed carry
-the TARGET deployment's stamp. A deployment still on the pre-stamp code writes
-none, which must pass so the harness keeps working against it.
-_deployment_stamp_problem is the pure check; these tests pin its semantics.
+each other's chunks as their own. Every commit the harness makes checks each
+harness chunk it just committed carries the TARGET deployment's stamp. A
+missing stamp, or a target whose origin can't be worked out, is a failure;
+`--allow-unstamped` is the escape for a deployment still on the pre-stamp
+code. _deployment_stamp_problem is the pure check; these tests pin its
+semantics.
 Also pins that the Graph client reads the stamp back, so the check isn't
 vacuous on a Microsoft-provider run.
 """
@@ -68,9 +70,12 @@ def test_expected_origin_of_a_workers_dev_url_with_an_unknown_env_is_none():
     assert regsmoke._expected_issuer_origin("https://w.acct.workers.dev", "nope") is None
 
 
-def test_unknown_expected_origin_skips_the_equality_check():
+def test_unknown_expected_origin_is_a_problem_naming_smoke_wrangler_env():
+    # An unknown target origin used to skip the check silently; now it fails
+    # and says how to fix it (an env listed in bin/_env_hosts.py).
     ev = _chunk({"optical_deployment": "https://anything.example"})
-    assert regsmoke._deployment_stamp_problem(ev, None) is None
+    msg = regsmoke._deployment_stamp_problem(ev, None)
+    assert msg is not None and "SMOKE_WRANGLER_ENV" in msg
 
 
 def test_dev_workers_dev_run_accepts_the_dev_issuer_stamp():
@@ -79,8 +84,22 @@ def test_dev_workers_dev_run_accepts_the_dev_issuer_stamp():
     assert regsmoke._deployment_stamp_problem(ev, expected) is None
 
 
-def test_missing_stamp_passes_for_pre_stamp_deployments():
-    assert regsmoke._deployment_stamp_problem(_chunk({}), URL) is None
+def test_missing_stamp_is_a_problem():
+    # Every deployment stamps its chunks now; an unstamped chunk is a regression
+    # (or a commit that skipped the legacy-stamp patch), not a pass.
+    msg = regsmoke._deployment_stamp_problem(_chunk({}), URL)
+    assert msg is not None and "e1" in msg and "optical_deployment" in msg
+
+
+def test_allow_unstamped_lets_a_missing_stamp_through_but_not_a_foreign_one():
+    assert regsmoke._deployment_stamp_problem(_chunk({}), URL, allow_unstamped=True) is None
+    foreign = _chunk({"optical_deployment": "https://optical-b.example.com"})
+    assert regsmoke._deployment_stamp_problem(foreign, URL, allow_unstamped=True) is not None
+
+
+def test_allow_unstamped_flag_parses():
+    assert regsmoke.parse_args(["--allow-unstamped"]).allow_unstamped is True
+    assert regsmoke.parse_args([]).allow_unstamped is False
 
 
 def test_foreign_stamp_is_reported_with_both_values():

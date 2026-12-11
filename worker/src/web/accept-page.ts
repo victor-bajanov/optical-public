@@ -43,8 +43,12 @@ export function renderConfirmPage(opts: {
   weekTabs?: WeekTab[];
   windowStart: string;
   windowEnd: string;
+  /** Delegated access: the owner whose plan this is, on a link mailed to a
+   *  delegate acting for them. */
+  forOwner?: string;
 }): string {
-  const banner = opts.banner ? `<div class="banner">${escText(opts.banner)}</div>` : "";
+  const banner = (opts.forOwner ? `<p>This plan is for the calendar of <strong>${escText(opts.forOwner)}</strong>, which you manage.</p>` : "") +
+    (opts.banner ? `<div class="banner">${escText(opts.banner)}</div>` : "");
   const visual = opts.model ? renderDiffCalendarHtml(opts.model)
     : `<p>Your plan is ready to accept.</p>`;
   return SHELL_HEAD + `<h1>Review &amp; accept your plan</h1>` + tabsHtml(opts.weekTabs) + banner + visual +

@@ -10,8 +10,10 @@ describe("0042 pending_actions migration", () => {
     const cols = await env.DB.prepare("PRAGMA table_info(pending_actions)")
       .all<{ name: string; type: string; notnull: number; pk: number }>();
     const byName = Object.fromEntries(cols.results.map((c) => [c.name, c]));
-    // mail_channel arrives with 0045 (decision K); see its own test.
-    expect(Object.keys(byName).filter((c) => c !== "mail_channel").sort()).toEqual(
+    // mail_channel arrives with 0045 (decision K) and actor_subject with 0050
+    // (delegated access); see their own tests.
+    const later = ["mail_channel", "actor_subject"];
+    expect(Object.keys(byName).filter((c) => !later.includes(c)).sort()).toEqual(
       ["consumed_at", "created_at", "expires_at", "id", "op", "owner_subject", "payload", "summary"],
     );
     expect(byName.id).toMatchObject({ type: "TEXT", pk: 1 });

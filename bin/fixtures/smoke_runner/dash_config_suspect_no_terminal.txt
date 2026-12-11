@@ -1,7 +1,24 @@
-active account: a@example.com
+active account: a@example.com (home_tz Australia/Sydney)
+STARTUP OK — config reset; 0 leftover cfgsmoke task(s) removed
 C1 PASS — 5 contexts, all source:default (['deep', 'admin', 'physical', 'family', 'meeting'])
 C2 PASS — weights source:default (churn=8)
+R0 PASS — seeded deep hour placed at local 14:00 (Australia/Sydney, week of 2026-09-07); plan weights == baseline; fit=12.5
+C3 PASS — PATCH /v1/contexts/deep stored the extreme curve + caps over the default snapshot
+C3b PASS — partial PATCH admin {'max_minutes_per_day': 90} stored as a full snapshot
 C4 PASS — PATCH /v1/weights applied churn_per_15min_moved=400
+C5 PASS — deep and admin source:custom with their full snapshots; other 3 source:default with the C1 bodies
 C6 PASS — weights source:custom, churn set, other 5 weights untouched
-C7 PASS — resolve accepted the customised contexts/weights payload (week of 2026-09-07)
-C9 PASS — both resources back to source:default after DELETE
+NOTE — resolve 502 (cold solver?): {'_raw': '<empty>'} — retrying once
+C7 PASS — plan weights churn=400; curve took effect: the deep hour moved from 14:00 to 09:00
+C7b PASS — weights_override churn=600 beat the custom row in the plan body
+C7c PASS — DELETE /v1/weights echoed the default; the next plan body carries it
+C7d PASS — PATCH deep with the default values keeps source:custom
+N1 PASS — PATCH /v1/weights {'churn_per_15min_moved': 2.5} rejected 400 validation_failed
+N2 PASS — PATCH /v1/contexts/deep {'fit_curve': [[0, 1]]} rejected 400 validation_failed
+N3 PASS — PATCH /v1/contexts/deep {} rejected 400 empty_update
+N4 PASS — PATCH /v1/weights {} rejected 400 empty_update
+N5 PASS — PATCH /v1/weights {'not_a_weight': 1} rejected 400 validation_failed
+N6 PASS — PATCH /v1/contexts/deep {'not_a_field': 1} rejected 400 validation_failed
+N7 PASS — PATCH /v1/contexts/deep {'max_minutes_per_day': 0} rejected 400 validation_failed
+C8 PASS — DELETE /v1/contexts/* + DELETE /v1/weights echoed the defaults; 1 task(s) and 3 plan(s) removed and verified gone
+C9 PASS — all 5 contexts and the weights back to source:default with the baseline values

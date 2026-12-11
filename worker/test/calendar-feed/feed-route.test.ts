@@ -2,11 +2,12 @@ import { env } from "cloudflare:test";
 import { describe, it, expect, beforeEach } from "vitest";
 import { Hono } from "hono";
 import { mountCalendarFeedRoute } from "../../src/calendar-feed/feed-route";
-import { createFeed } from "../../src/db/calendar-feed-tokens";
+import { createFeed, regenerateFeed } from "../../src/db/calendar-feed-tokens";
 import { MockCalendarProvider } from "../../src/providers/mock-calendar-provider";
 import { SCHEDULER_CHUNK_ID_KEY } from "../../src/providers/types";
 import type { CalendarEvent } from "../../src/providers/types";
 import type { AppVariables } from "../../src/index-providers";
+import { DELEGATION_TEST_ALLOWLIST } from "../fixtures/delegation-env";
 
 const OWNER = "feed-owner@org";
 
@@ -109,6 +110,64 @@ describe("GET /cal/:token/busy.ics", () => {
     expect(icsA).toContain("SUMMARY:Northwinds hold - x");
     expect(icsB).not.toContain("Northwinds");
     expect(icsB).toContain("SUMMARY:Busy");
+  });
+});
+
+// Delegated access, decision 37 (card T13, fix list 2): a feed records who
+// issued its current secret (actor_subject, migration 0051; NULL = the owner).
+// A feed a delegate created or regenerated under act-as never reveals a
+// PRIVATE event's title unless that delegate's pairing is active and has
+// private-event access; the owner's own feeds are today's, with no extra read.
+describe("GET /cal/:token/busy.ics — private events (decision 37)", () => {
+  const ON = { ...env, DELEGATION_ENABLED: "true", MEMBERSHIP_ALLOWLIST: DELEGATION_TEST_ALLOWLIST };
+  const D = "asst@org";
+  beforeEach(async () => {
+    for (const t of ["calendar_feed_tokens", "tasks", "delegations"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+  });
+  const seedRow = (accessRole: string, status = "active") => env.DB.prepare(
+    "INSERT INTO delegations (owner_subject, delegate_subject, provider, calendar_target, status, access_role, created_at) VALUES (?,?,?,?,?,?,?)",
+  ).bind(OWNER, D, "google", OWNER, status, accessRole, "2026-11-01T00:00:00Z").run();
+  const provider = () => new MockCalendarProvider({ events: [
+    { ...ev("priv"), summary: "Northwinds hold - secret", private: true },
+    { ...ev("pub"), summary: "Northwinds hold - public" },
+  ] });
+  const fetchIcs = async (secret: string, e: typeof env = ON) =>
+    (await appWith(provider()).request(`/cal/${secret}/busy.ics`, {}, e)).text();
+  const newFeed = (actor?: string) => createFeed(env.DB, env, OWNER, `reveal-${Math.random()}`, ["Northwinds hold .*"], actor);
+
+  it("the owner's own feed reveals even while a delegate lacks private-event access", async () => {
+    await seedRow("writerWithoutPrivateAccess");
+    expect(await fetchIcs((await newFeed()).secret)).toContain("SUMMARY:Northwinds hold - secret");
+  });
+
+  it("a feed a delegate without private-event access issued keeps the private event Busy, the public one revealed", async () => {
+    await seedRow("writerWithoutPrivateAccess");
+    const ics = await fetchIcs((await newFeed(D)).secret);
+    expect(ics).not.toContain("secret");
+    expect(ics).toContain("SUMMARY:Northwinds hold - public");
+  });
+
+  it("a feed an active delegate WITH private-event access issued reveals", async () => {
+    await seedRow("writer");
+    expect(await fetchIcs((await newFeed(D)).secret)).toContain("SUMMARY:Northwinds hold - secret");
+  });
+
+  it("fail closed for a delegate-issued feed: flag off, the pairing deleted, or access_lost -> hidden", async () => {
+    await seedRow("writer", "access_lost");
+    expect(await fetchIcs((await newFeed(D)).secret)).not.toContain("secret");
+    await env.DB.prepare("UPDATE delegations SET status = 'active'").run();
+    expect(await fetchIcs((await newFeed(D)).secret, { ...env, DELEGATION_ENABLED: "false" })).not.toContain("secret");
+    await env.DB.prepare("DELETE FROM delegations").run();
+    expect(await fetchIcs((await newFeed(D)).secret)).not.toContain("secret");
+  });
+
+  it("the owner regenerating a delegate-issued feed makes it theirs again (reveals); a delegate regenerating the owner's makes it theirs", async () => {
+    await seedRow("writerWithoutPrivateAccess");
+    const { id } = await newFeed(D);
+    const own = await regenerateFeed(env.DB, env, OWNER, id);
+    expect(await fetchIcs(own!.secret)).toContain("SUMMARY:Northwinds hold - secret");
+    const theirs = await regenerateFeed(env.DB, env, OWNER, id, D);
+    expect(await fetchIcs(theirs!.secret)).not.toContain("secret");
   });
 });
 

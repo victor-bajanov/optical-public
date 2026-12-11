@@ -3,3 +3,9 @@ dist/
 .wrangler/
 .dev.vars
 *.log
+
+# Local e2e stack state (worker/local/launch.mjs): one dir per run
+.local-e2e/
+
+# scripts/ci-test.sh lanes: one copy of worker/ per concurrent vitest batch
+.ci-lanes/

@@ -9,6 +9,13 @@
 // link from their own mailbox to themselves (SystemMailer if that fails), and
 // answers 202 awaiting_confirmation. Add `...confirmationResponses` to the
 // route's OpenAPI responses so the 202 (and 503) are in the spec.
+//
+// Under act-as (delegated access, plan §4.7, invariant 10) the human who
+// confirms is the ACTOR: the row is the owner's (the replay runs on the
+// owner's state) with actor_subject = the actor; the link goes To the actor,
+// from the actor's own mailbox, naming the owner; the capability is
+// {subject: actor, principal: owner}; the live-action cap and the
+// system-mail fallback limit count against the actor.
 import type { Context } from "hono";
 import { z } from "@hono/zod-openapi";
 import type { Env } from "../env";
@@ -28,6 +35,7 @@ import {
 import { getConfirmableOp } from "./registry";
 import { confirmActionEmail } from "./page";
 import { ownerNotificationEmail } from "../db/owner-email";
+import { D } from "../schema/descriptions";
 
 export const PENDING_ACTION_TTL_SECONDS = 24 * 3600;
 
@@ -46,21 +54,25 @@ export const AwaitingConfirmationResponse = z
   // No .openapi("Name"): a named component becomes a $ref, and
   // test/openapi.test.ts requires every schema inlined.
   .describe(
-    "Returned instead of performing the action when the calling OAuth client is listed in AGENT_CONFIRM_CLIENT_IDS: the user is emailed a single-use link, and the action runs (after re-checking that it still applies) only if they confirm it in their browser within 24 hours.",
+    "Returned instead of performing the action when the calling OAuth client is listed in AGENT_CONFIRM_CLIENT_IDS: the user is emailed a single-use link, and the action runs (after re-checking that it still applies) only if they confirm it in their browser within 24 hours. Under Optical-On-Behalf-Of the link goes to you (the acting account), naming the owner, not to the owner.",
   );
 
 const ConfirmationUnavailable = z.object({
   error: z.literal("confirmation_unavailable").describe("The confirmation email could not be sent, so nothing was stored or done."),
 });
 
+// A gated op's 429 is either the SR-02 write budget (any client; the gate
+// spends it before the handler runs) or the agent-confirm live-action cap.
 const TooManyPendingActions = z.object({
-  error: z.literal("too_many_pending_actions").describe("The account already has the maximum number of actions waiting for the user's confirmation. Nothing was stored, sent or done."),
+  error: z
+    .enum(["rate_limited", "too_many_pending_actions"])
+    .describe("rate_limited: the caller's write budget is spent (any client). too_many_pending_actions: the account already has the maximum number of actions waiting for the user's confirmation (agent-confirm clients only). Nothing was stored, sent or done."),
 });
 
 /** The live-action cap's 429, worded to stand alone or to be appended to a
  *  route's own 429 description (polls' mail_cap_exceeded). */
 export const TOO_MANY_PENDING_ACTIONS_429 =
-  `too_many_pending_actions (agent-confirm clients only): the account already has ${PENDING_ACTION_LIVE_CAP} actions waiting for the user's emailed confirmation; nothing was stored or emailed. A request identical to one still waiting is not refused: it returns that action's 202 again without a second email. Retry after the user confirms some, or they expire (24 hours; a plan's accept email frees its slot once accepted or superseded, else after 72 hours).`;
+  `too_many_pending_actions (agent-confirm clients only): the account already has ${PENDING_ACTION_LIVE_CAP} actions waiting for the user's emailed confirmation; nothing was stored or emailed. A request identical to one you made that is still waiting is not refused: it returns that action's 202 again without a second email. Retry after the user confirms some, or they expire (24 hours; a plan's accept email frees its slot once accepted or superseded, else after 72 hours).`;
 
 /** Spread into a gated route's `responses`. */
 export const confirmationResponses = {
@@ -74,7 +86,7 @@ export const confirmationResponses = {
   },
   429: {
     content: { "application/json": { schema: TooManyPendingActions } },
-    description: TOO_MANY_PENDING_ACTIONS_429,
+    description: `${D.error.write_rate_limited} Or ${TOO_MANY_PENDING_ACTIONS_429}`,
   },
 } as const;
 
@@ -116,7 +128,11 @@ export async function deliverConfirmation(
   env: Env,
   args: {
     owner: string;
-    /** ownerNotificationEmail(owner), resolved before the row was reserved. */
+    /** Whose system-mail fallback limit the send counts against: the row's
+     *  capKeyOf (the actor under act-as). Default the owner. */
+    capKey?: string;
+    /** The recipient's ownerNotificationEmail, resolved before the row was
+     *  reserved. */
     to: string;
     rowId: string;
     logOp: string;
@@ -132,7 +148,7 @@ export async function deliverConfirmation(
     console.error("confirm_mail_provider_failed", { op: args.logOp, error: e instanceof Error ? e.name : "unknown" });
   }
   let delivered = false;
-  if (await claimSystemFallback(env.DB, args.rowId, args.owner, new Date())) {
+  if (await claimSystemFallback(env.DB, args.rowId, args.capKey ?? args.owner, new Date())) {
     delivered = (await systemMailer(env).send({ to, ...args.viaSystem })).ok;
   } else {
     console.warn("confirm_system_fallback_capped", { op: args.logOp });
@@ -156,8 +172,12 @@ export async function deferForConfirmation(
   const payload = def.payloadSchema.parse(args.payload);
   const summary = def.summarySchema.parse(args.summary);
 
+  // Act-as: the actor asked, so the actor confirms (null for the owner's own).
+  const actor = c.var.delegateSubject ?? null;
+  const confirmer = actor ?? owner;
   // Before the reserve: a failed read must leave no row (deliverConfirmation).
-  const to = await ownerNotificationEmail(c.env.DB, owner);
+  const to = await ownerNotificationEmail(c.env.DB, confirmer);
+  const forOwner = actor ? await ownerNotificationEmail(c.env.DB, owner) : undefined;
   const now = new Date();
   const id = crypto.randomUUID();
   const expiresAt = new Date(now.getTime() + PENDING_ACTION_TTL_SECONDS * 1000).toISOString();
@@ -169,6 +189,7 @@ export async function deferForConfirmation(
     summary: JSON.stringify(summary),
     created_at: now.toISOString(),
     expires_at: expiresAt,
+    actor_subject: actor,
   }, now);
   if (reserved.kind === "existing") {
     // Same request while the first is still waiting: its 202 again, no mail.
@@ -184,19 +205,25 @@ export async function deferForConfirmation(
   }
 
   const token = await signCapabilityWithEnv(
-    { purpose: "confirm-action", actionId: id, subject: owner, ttlSeconds: PENDING_ACTION_TTL_SECONDS },
+    {
+      purpose: "confirm-action", actionId: id, subject: confirmer, ...(actor ? { principal: owner } : {}),
+      ttlSeconds: PENDING_ACTION_TTL_SECONDS,
+    },
     c.env,
   );
   const url = `${c.env.OAUTH_ISSUER}/confirm/${encodeURIComponent(id)}?t=${encodeURIComponent(token)}`;
-  const mail = confirmActionEmail({ label: def.label, url });
+  const mail = confirmActionEmail({ label: def.label, url, ...(forOwner ? { forOwner } : {}) });
 
   const delivered = await deliverConfirmation(c.env, {
     owner,
+    capKey: confirmer,
     to,
     rowId: id,
     logOp: args.op,
     viaProvider: async (to) => {
-      const notify = c.var.notificationProvider ?? await defaultNotificationProvider(c.env, owner);
+      // The confirmer's own mailbox: the actor's under act-as, never the
+      // owner's (whose route could be the very delegate asking).
+      const notify = c.var.notificationProvider ?? await defaultNotificationProvider(c.env, confirmer);
       await notify.sendPollEmail({ to, ...mail });
     },
     viaSystem: { subject: mail.subject, text: mail.text },
@@ -206,7 +233,7 @@ export async function deferForConfirmation(
     // plainly rather than leaving it waiting 24 h.
     return c.json({ error: "confirmation_unavailable" as const }, 503);
   }
-  console.log("confirm_action_deferred", { op: args.op, action_id: id });
+  console.log("confirm_action_deferred", { op: args.op, action_id: id, act_as: actor !== null });
   return c.json(
     { status: "awaiting_confirmation" as const, action_id: id, expires_at: expiresAt, message: AWAITING_MESSAGE },
     202,

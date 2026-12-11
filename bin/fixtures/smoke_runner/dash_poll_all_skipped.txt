@@ -1,8 +1,4 @@
+P1 NOTE — MEETING_POLL_ENABLED is not on for this deployment — SKIPPING the whole run
 
 CLEANUP — cleaned:
 CLEANUP — NOT cleaned:
-  - manually run the wrangler d1 execute cleanup command from the runbook (D1_DATABASE_ID not set)
-
-=== SUMMARY ===
-
-nothing genuinely exercised

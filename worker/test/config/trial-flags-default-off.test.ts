@@ -89,6 +89,8 @@ void _s1Optional;
 
 // Every non-trial vars block. The public tree has prod + dev only.
 const NON_TRIAL_VARS = ["[vars]", "[env.dev.vars]"];
+// Blocks the delegation smoke runs on.
+const DELEGATION_SMOKE_VARS = ["[env.dev.vars]"];
 
 describe("hosted-trial flags default off outside the trial env", () => {
   const toml = wranglerToml();
@@ -108,7 +110,11 @@ describe("hosted-trial flags default off outside the trial env", () => {
       expect(vars.get("DELETED_ACCOUNT_RETENTION_DAYS")).toBe("0");
       // Absent = off / no client gated; also absent: the mail cap and
       // exact-scopes requirement, which take their code defaults.
-      for (const k of ["REFUSE_PROVIDER_REBIND", "AGENT_CONFIRM_CLIENT_IDS", "OUTBOUND_MAIL_DAILY_CAP", "REQUIRE_EXACT_PROVIDER_SCOPES"]) {
+      // The delegation smoke's deployments gate its own client (pinned in
+      // delegation-flag.test.ts), so AGENT_CONFIRM_CLIENT_IDS is exempt there.
+      const unset = ["REFUSE_PROVIDER_REBIND", "AGENT_CONFIRM_CLIENT_IDS", "OUTBOUND_MAIL_DAILY_CAP", "REQUIRE_EXACT_PROVIDER_SCOPES"]
+        .filter((k) => !(DELEGATION_SMOKE_VARS.includes(header) && k === "AGENT_CONFIRM_CLIENT_IDS"));
+      for (const k of unset) {
         expect(vars.has(k), k).toBe(false);
       }
     });

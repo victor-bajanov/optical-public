@@ -4,6 +4,7 @@
 // which is a whole document from Optical's own renderer, shown escaped into a
 // sandboxed srcdoc iframe (no scripts, no forms, no navigation).
 import { escText, escAttr } from "../util/html-escape";
+import { flattenControl } from "../util/control-chars";
 import { formatDateTime } from "../polls/emails";
 import type { ConfirmLink, ConfirmView } from "./registry";
 
@@ -75,10 +76,15 @@ export function renderConfirmActionPage(opts: {
   expiresAt: string;
   /** The user's effective timezone, for the expiry line. */
   tz: string;
+  /** Delegated access: the owner whose calendar this acts on, when the one
+   *  confirming acts for them. */
+  forOwner?: string;
 }): string {
   return SHELL_HEAD +
     `<h1>${escText(opts.label)}</h1>` +
-    `<p>Your assistant asked Optical to do this on your behalf. Nothing has happened yet.</p>` +
+    (opts.forOwner
+      ? `<p>An AI agent connected to your Optical account asked to do this for <strong>${escText(opts.forOwner)}</strong>, whose calendar you manage. Nothing has happened yet.</p>`
+      : `<p>An AI agent connected to your Optical account asked to do this on your behalf. Nothing has happened yet.</p>`) +
     viewHtml(opts.view) +
     `<form method="post" action="/confirm/${escAttr(encodeURIComponent(opts.actionId))}" style="margin-top:20px">` +
     `<input type="hidden" name="t" value="${escAttr(opts.token)}">` +
@@ -94,18 +100,22 @@ export function renderConfirmNoticePage(heading: string, message: string, links:
 
 /** The confirmation email: only the op's static label and the link, never
  *  anything the agent wrote (the details are on the page, behind the link). */
-export function confirmActionEmail(opts: { label: string; url: string }): { subject: string; text: string; html: string } {
-  const label = opts.label.replace(/[\r\n\x00-\x1F\x7F\u2028\u2029]/g, " ");
+export function confirmActionEmail(opts: { label: string; url: string; forOwner?: string }): { subject: string; text: string; html: string } {
+  const label = flattenControl(opts.label);
+  // Delegated access: an act-as action is confirmed by the actor, and the
+  // mail says whose calendar it is for (plan §4.4 mitigation 4).
+  const owner = opts.forOwner === undefined ? undefined : flattenControl(opts.forOwner).trim();
+  const whom = owner ? `for ${owner}, whose calendar you manage` : "on your behalf";
   const text =
-    `Your assistant asked Optical to do this on your behalf: ${label}.\n\n` +
+    `An AI agent connected to your Optical account asked to do this ${whom}: ${label}.\n\n` +
     `Nothing has happened yet. Review the details and confirm here (the link works once and expires in 24 hours):\n` +
     `${opts.url}\n\n` +
-    `If you didn't ask your assistant for this, ignore this email and nothing will happen.\n`;
+    `If you didn't ask an AI agent for this, ignore this email and nothing will happen.\n`;
   const html =
-    `<p>Your assistant asked Optical to do this on your behalf: <strong>${escText(label)}</strong>.</p>` +
+    `<p>An AI agent connected to your Optical account asked to do this ${escText(whom)}: <strong>${escText(label)}</strong>.</p>` +
     `<p>Nothing has happened yet. Review the details and confirm (the link works once and expires in 24 hours):</p>` +
     `<p><a href="${escAttr(opts.url)}">Review and confirm</a></p>` +
-    `<p>If you didn't ask your assistant for this, ignore this email and nothing will happen.</p>` +
+    `<p>If you didn't ask an AI agent for this, ignore this email and nothing will happen.</p>` +
     `<p style="font-size:12px;color:#5f6368">${escText(opts.url)}</p>`;
   return { subject: `Confirm: ${label}`, text, html };
 }

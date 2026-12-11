@@ -3,6 +3,66 @@
 Curated notes for each public release, newest first. The full commit list for
 a release is in that release's PR on the public repository.
 
+## v1.4.0
+
+Delegated access, internal meeting find and group-cost meeting moves, three
+rounds of security fixes, and a local twin of every smoke harness.
+
+- **Upgrading:** apply migrations **0048–0052** before deploying, in every
+  environment, whether or not you turn delegation on: every sign-in, every
+  calendar-sync lookup, the confirm and pending-action caps, every feed and
+  every offboard read the new columns and tables. Each env block in
+  `wrangler.toml` declares a third `[[ratelimits]]` binding,
+  `V1_WRITE_LIMITER`; pick a `namespace_id` nothing else on your Cloudflare
+  account uses. The new features below ship off (`DELEGATION_ENABLED`,
+  `MEETING_FIND_ENABLED`, `GROUP_COST_MOVES_ENABLED`, all default "false").
+  Re-vendor the codemode-mcp spec: `cancelBooking` and `cancelMeeting` are
+  new ops, and many descriptions changed.
+- **Delegated access** (`DELEGATION_ENABLED`, needs a non-empty
+  `MEMBERSHIP_ALLOWLIST`): an assistant acts for an executive whose Google or
+  Outlook calendar they can already edit, by sending
+  `Optical-On-Behalf-Of: <owner address>`. The provider's sharing is the
+  delegation; un-sharing ends it. Request-time work under act-as runs on the
+  assistant's own credential only. Private events stay "Busy" unless the
+  sharing grants private access. New scopes are requested when it is on, so
+  existing users re-consent once. Runbook §T.
+- **Internal meeting find** (`MEETING_FIND_ENABLED`): `POST
+  /v1/meeting-find` ranks up to five slots for the caller and up to eight
+  attendees by the total cost to everyone, pricing other Optical users' weeks
+  read-only; `POST /v1/meeting-find/book` books one on the requester's
+  calendar after re-checking free/busy. Audited and rate-limited per actor
+  and per attendee. Runbook §U.
+- **Group-cost moves** (`GROUP_COST_MOVES_ENABLED`, with owned meetings on):
+  moving a meeting that has other Optical attendees is priced over everyone's
+  weeks, and the winner must beat staying put. When no common slot exists the
+  meeting stays, with an `unresolved_clash` warning and one notice email per
+  clash. New op `cancelMeeting` (`POST /v1/meetings/{task_id}/cancel`) for
+  the cancel-and-rebook remedy. Task responses gain `meeting_attendees` and
+  `group_placement` where the flag is on.
+- **Security fixes:**
+  - Every non-GET `/v1` op needs `scheduler:write` (`403
+    insufficient_scope`); `findMeetingTime` is the one exemption.
+  - Request limits: a `/v1` body over 64 KB is `413 body_too_large`; every
+    write spends one unit of a 600-per-minute budget per account (`429
+    rate_limited`); free-size fields are capped and creates have per-owner
+    quotas (`409 quota_exceeded`).
+  - A meeting's length always comes from the calendar: a PATCH changing a
+    meeting row's title, length or chunks is `400 invalid_meeting_patch`.
+  - Public pages: booking-claim and poll guest-join caps hold under a
+    concurrent burst; a booking whose calendar event is deleted is released;
+    booker and guest addresses take one strict public-address rule. New op
+    `cancelBooking` (`POST /v1/bookings/{id}/cancel`).
+  - Smoke harnesses refuse a `SMOKE_WRANGLER_ENV` that doesn't own the D1 id
+    they were given.
+- **Fixes:** offboarding no longer races an in-flight sync-token save that
+  could recreate the user's calendar-sync row; a poll nudge re-sends the
+  invitee's own link instead of rotating it; an owned meeting whose start is
+  off the quarter-hour grid is frozen instead of failing the whole week.
+- **Local smoke:** every `bin/` smoke harness runs locally against fake
+  Google and Microsoft providers (`calendar-mocks`, pinned in
+  `worker/package.json`) with a virtual clock and fixture snapshots, no
+  credentials (`bin/local-smoke.py`; runbook "Local smoke").
+
 ## v1.3.1
 
 Fixes from an external review: timezone correctness across every zone, a

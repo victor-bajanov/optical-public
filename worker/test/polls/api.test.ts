@@ -84,7 +84,7 @@ class FlakyNotificationProvider extends MockNotificationProvider {
 async function seedBearer(token: string, subject: string) {
   const hashed = await hashToken(token, env.TOKEN_HASH_PEPPER);
   await env.DB.prepare(
-    "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler.write', NULL, NULL, NULL, ?)",
+    "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler:read scheduler:write', NULL, NULL, NULL, ?)",
   )
     .bind(hashed, subject)
     .run();
@@ -500,6 +500,34 @@ describe("POST /v1/polls/:id/nudge (nudgeMeetingPoll)", () => {
     expect(body).toMatchObject({ respondedCount: 1, totalCount: 2 });
     expect(notification.sentPollEmails).toHaveLength(1);
     expect(notification.sentPollEmails[0]!.to).toBe("alice@example.com");
+  });
+
+  it("an unchanged deadline re-issues the SAME link: the invite's link keeps working after a nudge", async () => {
+    // The sub-second part of "now" differs between the two mints on purpose:
+    // the expiry used to be floor(now) + round(deadline - now), which lands on
+    // deadline-1s or deadline depending on it, so the nudge sometimes killed
+    // the invite's link and sometimes didn't.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-01T00:00:00.200Z"));
+      const notification = new MockNotificationProvider();
+      const app = makeApp(notification);
+      const pollId = await createPoll(app, { invitees: [{ email: "alice@example.com" }] });
+      const inviteToken = new URL(notification.sentPollEmails[0]!.html.match(/href="([^"]+)"/)![1]!).searchParams.get("t")!;
+      notification.sentPollEmails.length = 0;
+
+      vi.setSystemTime(new Date("2026-12-01T01:00:00.700Z"));
+      const res = await app.request(`/v1/polls/${pollId}/nudge`, { method: "POST", headers: AUTH }, TEST_ENV);
+      expect(res.status).toBe(200);
+      const nudgeToken = new URL(notification.sentPollEmails[0]!.html.match(/href="([^"]+)"/)![1]!).searchParams.get("t")!;
+
+      expect(nudgeToken).toBe(inviteToken);
+      // resolveInvitee accepts a token whose hash is the stored one.
+      const row = await env.DB.prepare("SELECT token_hash FROM poll_invitees WHERE poll_id = ?").bind(pollId).first<{ token_hash: string }>();
+      expect(row!.token_hash).toBe(await hashToken(inviteToken, hashingKey(TEST_ENV)));
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("409s on a cancelled poll without emailing or rotating any token", async () => {

@@ -5,6 +5,7 @@ import {
   OutboundMailCapExceeded,
   outboundMailDailyCap,
   countThirdPartyRecipients,
+  delegatedCapIdentity,
   hasOutboundMailBudget,
   reserveOutboundMail,
   selfAddresses,
@@ -296,5 +297,77 @@ describe("login_email counts as self (identity port of #105, decision 7)", () =>
     await reserveOutboundMail(capEnv("0"), SUBJECT, inner, [LOGIN.toUpperCase()], now);
     expect(await countFor(SUBJECT, "2026-10-09")).toBeNull();
     await expect(reserveOutboundMail(capEnv("0"), SUBJECT, inner, [LOGIN, BOB], now)).rejects.toBeInstanceOf(OutboundMailCapExceeded);
+  });
+});
+
+// Delegated access (plan §4.7, card T7 test 2): a provider sending through a
+// delegate's credential is capped on the DELEGATE (the provider's quota
+// accrues to the authenticated account), and its self-exempt set is the
+// principal's addresses plus the delegate's.
+describe("cap identity: charged subject + extra self addresses", () => {
+  const now = new Date("2026-10-09T12:00:00Z");
+  const clock = () => now;
+  const D = "asst@org.example";
+  const P = "exec@org.example";
+  const P_TARGET = "exec.alias@org.example";
+  const identity = { subject: D, alsoSelf: async () => [P, P_TARGET] };
+
+  it("mail to the principal's addresses or the delegate's is free; third-party mail is charged to the delegate", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const inner = new MockNotificationProvider();
+    const capped = withOutboundMailCap(capEnv("1"), identity, inner, clock);
+    await capped.sendPollEmail({ to: P.toUpperCase(), ...MAIL });
+    await capped.sendPollEmail({ to: P_TARGET, ...MAIL });
+    await capped.sendReplanNotification(D, {} as ReplanEmailModel, { acceptUrl: "u", planHash: "h" });
+    expect(await countFor(D, "2026-10-09")).toBeNull();
+    await capped.sendPollEmail({ to: BOB, ...MAIL });
+    expect(await countFor(D, "2026-10-09")).toBe(1);
+    expect(await countFor(P, "2026-10-09")).toBeNull();
+    await expect(capped.sendPollEmail({ to: "c@x.example", ...MAIL })).rejects.toBeInstanceOf(OutboundMailCapExceeded);
+  });
+
+  it("reserveOutboundMail through such a provider charges the provider's subject, not the one passed", async () => {
+    const inner = new MockNotificationProvider();
+    const capped = withOutboundMailCap(capEnv("5"), identity, inner, clock);
+    await reserveOutboundMail(capEnv("5"), P, capped, [BOB, P], now);
+    expect(await countFor(D, "2026-10-09")).toBe(1);
+    expect(await countFor(P, "2026-10-09")).toBeNull();
+    // ...and the later send consumes that reservation instead of reserving again.
+    await capped.sendPollEmail({ to: BOB, ...MAIL });
+    expect(await countFor(D, "2026-10-09")).toBe(1);
+  });
+
+  it("a plain subject string is today's identity (no extra self addresses)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const inner = new MockNotificationProvider();
+    const capped = withOutboundMailCap(capEnv("0"), D, inner, clock);
+    await expect(capped.sendPollEmail({ to: P, ...MAIL })).rejects.toBeInstanceOf(OutboundMailCapExceeded);
+  });
+});
+
+// Mail sent for a principal through a delegate's credential: charged to the
+// delegate, with the principal's own addresses plus the calendar target the
+// delegate addresses counted as self.
+describe("delegatedCapIdentity", () => {
+  const D = "asst@org.example";
+  const P = "exec@org.example";
+
+  beforeEach(async () => {
+    await env.DB.prepare("DELETE FROM identity_tokens").run();
+  });
+
+  it("charges the delegate; alsoSelf is the principal's self addresses then the target", async () => {
+    const id = delegatedCapIdentity(env as unknown as Env, P, D, "exec.box@org.example");
+    expect(id.subject).toBe(D);
+    expect(await id.alsoSelf!()).toEqual([P, "exec.box@org.example"]);
+  });
+
+  it("alsoSelf includes the principal's current sign-in address, read when called", async () => {
+    const id = delegatedCapIdentity(env as unknown as Env, P, D, P);
+    await env.DB.prepare(
+      `INSERT INTO identity_tokens (account_email, refresh_token_encrypted, scopes, updated_at, login_email)
+       VALUES (?, X'01', '', '2026-01-01', 'exec.new@org.example')`,
+    ).bind(P).run();
+    expect(await id.alsoSelf!()).toEqual([P, "exec.new@org.example", P]);
   });
 });

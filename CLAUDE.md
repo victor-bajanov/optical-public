@@ -17,13 +17,52 @@ npm run typecheck                         # tsc --noEmit
 
 The `@cloudflare/vitest-pool-workers` pool can't collect the whole suite in one
 process, so the full run is batched per `test/` subdir — run `test:ci`, not a
-bare `vitest run`.
+bare `vitest run`. A batch uses about one core, so `test:ci` runs the batches
+concurrently in lanes (`CI_TEST_LANES`, default 1 below 4 usable cores, else
+the core count capped at 4; `1` = serial, in place). GitHub's 2-vCPU runner
+therefore stays serial: two lanes there starved the pool's keepalive. CI's
+heavy jobs (worker, local e2e) run on the runner the repo variable
+`HEAVY_RUNNER` names (Ubicloud), else GitHub's (runbook "CI", "Heavy-job
+runner"; `bin/test_ci_runners.py`). Each lane is its own copy of `worker/` under
+`worker/.ci-lanes/`, which is how it keeps the one-vitest-per-tree rule below;
+`test/tz-matrix/` is split across the lanes and runs first
+(`CI_TEST_SPLIT_DIRS`). Pinned by `bin/test_ci_test_lanes.py`.
+
+**No network in tests.** Every vitest project installs an outbound fetch guard
+(`worker/test/fetch-guard.ts`, via `test/fetch-guard-setup.ts` in each
+project's `setupFiles`): an unstubbed global `fetch`, from a test or from
+worker code it drives, rejects with `unstubbed fetch in test: <METHOD> <URL>`
+and fails the test even if the code under test swallows the error. Stub with
+`vi.spyOn(globalThis, "fetch")`, `vi.stubGlobal("fetch", …)` or an injected
+`fetch`; never exempt a URL. Service bindings, `SELF.fetch` and the
+calendar-mocks fake don't use the global and need nothing.
+
+Smoke harnesses run locally against the fake providers, no credentials (repo
+root; `bin/local-suites.toml` holds the suites and the path map; runbook
+"Local smoke"):
+
+```bash
+uv run bin/test_<name>.py -q                        # a harness's unit tests
+uv run bin/local-smoke.py --provider both "<harness.py> --provider {provider}"
+uv run bin/local-smoke.py --suite affected --base main --provider both --parallel 4
+```
 
 **Timezones.** Tz-sensitive code is covered by the permanent 30-zone matrix in
 `worker/test/tz-matrix/` (every whole-hour offset, the off-grid ones, and the
 zones whose DST starts at local midnight; expectations come from a brute-force
 Intl oracle in `zones.ts`). It stays in `npm run test:ci` for good, and a new
 tz behaviour adds its matrix case.
+
+**Provider abstraction.** Core code talks to Google and Microsoft only through
+provider interfaces (`CalendarProvider` and the notification and identity
+providers), which `worker/src/providers/` implements and `index-providers.ts`
+builds. Outside those files there are no provider API URLs, no imports of a
+concrete provider, and no `provider === "google"/"microsoft"` branches. A
+provider difference becomes an interface method or a capability the provider
+reports, and the provider's own implementation does the provider-specific
+work. Scope-string tables are the exception. A new feature that needs a new
+provider call adds it to the interface first, and reviewers reject a raw
+provider call in core code.
 
 
 # Deploy
@@ -54,6 +93,18 @@ claims the plan before touching the calendar, so deploying first fails every
 commit. A second concurrent commit of the same plan answers
 `409 commit_in_progress`, normally having written nothing (120 s lease; the
 commit runs under `waitUntil`; runbook §E "Accept-exact-hash behaviour").
+Migrations **0048–0052** (delegated access) are load-bearing in every env,
+**with `DELEGATION_ENABLED` on or off**: every sign-in's provider-switch step
+deletes from `delegations` (0048), and with the flag on `requireBearer` reads
+it on every call; every `getCalendarSync` caller (push and notification
+lookups, resolve, webhook replans, renewal, sign-in subscribe, offboard)
+reads `calendar_sync.credential_subject` (0049); the deferral, `/confirm` and
+the pending-action caps read `pending_actions.actor_subject` (0050); every
+feed create, regenerate and fetch reads `calendar_feed_tokens.actor_subject`
+(0051); and every offboard (admin, `deleteAccount`, retention) and admin
+rebind delete from `delegations` and by `actor_subject`. 0052 only adds
+indexes (the pending-action caps and act-as's address match); apply it with
+the rest. Runbook §T.
 
 Dev is fully isolated from prod: own D1 (`scheduler-dev`), KV, Durable Objects,
 and the `scheduler-dev.example.com` custom domain.
@@ -85,6 +136,58 @@ re-consent must grant every requested scope (a partial grant is refused at
 sign-in in every deployment; runbook Diagnostics, "Permissions needed"). Stored grants that predate
 `calendar.freebusy` degrade meetings to immovable (today's behaviour). Moves notify attendees
 (`sendUpdates=all`) only after the user accepts the proposed plan.
+A meeting's length always comes from the calendar (SR-04): a PATCH that
+changes a meeting row's `title`, `context`, `duration_minutes`, `chunks`,
+`group_policy` or `earliest_start` is `400 invalid_meeting_patch {fields}`
+(echoes pass), resolve plans meeting rows as reloaded after the sync, the
+solver takes the live event's length, and commit moves only the start
+(`commit_meeting_length_kept`; an unreadable live length skips the move,
+`commit_meeting_length_unreadable`). Runbook §J "Meeting length is the
+calendar's". An owned meeting whose start is off the quarter grid and that
+would otherwise be promoted is frozen (`movable_verdict.reason:
+"off_grid_start"`, every other freeze reason wins), whatever
+`GROUP_COST_MOVES_ENABLED` says; before, promoting it failed the week.
+
+Riding `OWNED_MEETINGS_ENABLED` alone: `cancelMeeting` (`POST
+/v1/meetings/{task_id}/cancel`, `scheduler:write`, agent-confirm gated;
+deletes the event the caller organises, attendees notified, then marks the
+row cancelled; `409 poll_booking`/`use_cancel_booking`, audited
+`meeting_cancelled`; under act-as on the actor's credential). Needing
+`GROUP_COST_MOVES_ENABLED` (so also `OWNED_MEETINGS_ENABLED`):
+`meeting_attendees` on meeting rows (server-written by the sync, declined
+included, read-only, hidden under act-as wherever the title reads "Busy").
+With the flag off meeting rows are untouched, as on main, task responses
+leave out both `meeting_attendees` and `group_placement`, and `updateTask`
+refuses either key with main's unrecognized-key 400 (stored values stay in
+the row, hidden, until the flag returns); the first sync
+after the flag is turned on rewrites every existing meeting row once, so
+each row's `updated_at` (and the public read cache generation) moves once,
+which is harmless. Runbook §J.
+
+**Group-cost moves.** `GROUP_COST_MOVES_ENABLED` (exactly "true"; only with
+`OWNED_MEETINGS_ENABLED="true"`; "true" in the smoke deployments, "false" in
+prod and trial; no migration; tunables `GROUP_MOVE_*` and
+`FOUND_MEETING_MIN_NOTICE_MINUTES` in `group-moves/config.ts`, left to the
+defaults). A move of a meeting with an Optical attendee is priced over
+everyone's weeks (the find's placement core): propose (solve 1), price each
+candidate (`placeGroupMove`, max 3 per resolve), constrain the winner and
+hold every other group-eligible meeting, solve 2; a fit move must beat
+staying; every readable Optical attendee is priced and constrains whatever
+`attendee_enforcement` says. Fallbacks: fit held, displaced ordinary today's
+move, displaced found frozen (`group_move`, `group_move_resolve_fallback
+{stage}`); a failed solve 2 solves the hold problem, so up to 4
+`solver_calls` rows. Decisions are memoed in `body.group_placement` (reused
+for `GROUP_MOVE_REUSE_MINUTES`, written only beside the plan that serves
+them; responses drop `recheck`); commit re-checks a group move's free/busy
+(`commit_group_move_stale`). No common slot: `unresolved_clash` warning and
+one notice mail per clash, even on an empty diff (`replanNow` reports
+`email_sent`/`email_skipped` on `no_diff`); the remedy is find, book and
+`cancelMeeting`. A displaced meeting whose priced shortlist is all
+infeasible with starts left untried falls back silently
+(`shortlist_infeasible`), not as a clash. The fingerprint is keyed
+(HMAC under the hashing key). Kill switch: "false": resolve and commit are
+main's again (a pending group move commits without the re-check; memos stay
+inert). Runbook §J "Group-cost moves", §U "Unresolved clash".
 
 **Enabling in dev:**
 
@@ -248,14 +351,24 @@ name") invitees are dropped from the booked event's attendee list and instead
 get a private booking-notice email with an ICS attachment (no RSVP tracking,
 no auto-updates — acceptable since poll meetings are never relocated); all
 other non-dropped invitees, including guests and deadline non-responders, are
-required attendees; nudges (cron and manual) rotate the invitee's link, so an
-older email's link goes dead; deletion outside the resolved window is the
+required attendees; a deadline extension re-issues every invitee's link, so
+an older email's link goes dead (a nudge re-sends the same link, so it
+doesn't); deletion outside the resolved window is the
 same class of gap as owned meetings §J; the response-saved organiser
 notification is a quiet-period debounce against the invitee's last save, not
 a fixed-rate cap — a continuous burst of saves yields exactly one email
 total, not periodic resends (≤4 emails/hour/invitee is a hard ceiling, not a
 typical rate); a guest-link poll's organiser only finds out about a disjoint
-intersection at the deadline, by design.
+intersection at the deadline, by design; an all-in or deadline walk stops
+after `MAX_WRITE_FAILURES_PER_WALK` (3) failed calendar writes, and at the
+first write the provider rejects outright (`CalendarWriteRejectedError`,
+400/422 on create, e.g. an invitee address it refuses, or `addMeet` on a
+Teams-less Microsoft mailbox), and escalates — the escalation mail does not
+name the cause (logs
+`poll_booking_walk_capped`, `poll_booking_write_rejected`); an explicit
+`book` refused that way is `409 book_failed` `calendar_write_rejected`,
+`bookBest` a `502 calendar_unavailable`. Guest join takes the same strict
+public address rule as the booking-page claim (`util/public-address.ts`).
 
 ## Booking-page paging
 
@@ -284,7 +397,9 @@ through a per-colo Cache API copy (`PUBLIC_READ_CACHE_TTL_SECONDS`, default
 spends the per-page budget (`PUBLIC_READ_TARGET_LIMITER`, 120 calendar
 reads/min per slug or poll). Over either limit is `429 rate_limited` +
 `Retry-After: 60`, with no calendar read. Both limiters are `[[ratelimits]]`
-bindings in every env block, mirrored in `vitest.workspace.ts`. D1 inputs
+bindings in every env block, mirrored in `vitest.workspace.ts`; the third
+binding there, `V1_WRITE_LIMITER` (the `/v1` write budget, "Request limits"
+below), is deliberately not mirrored. D1 inputs
 stay fresh, so a new booking blocks at once, and the key carries an own-write
 generation (task count + newest `tasks.updated_at`), so a commit shows at
 once; a calendar change made outside Optical can take up to the TTL to show.
@@ -322,8 +437,16 @@ a 1-minute floor rather than falling back — see the constant's comment in
 /v1/bookings` uses a new `listBookingsForOwner` (includes `'cancelled'` rows,
 management-view only) — the original `listBookings` used for slot-blocking
 availability is unchanged and still excludes them, since a cancelled slot
-should re-open immediately. See runbook §M for the full mechanism and known
-v1 limitations.
+should re-open immediately. A booking whose event the owner deletes by hand
+is released too (SR-31): the webhook's delete signal (`stampGoneEvents`,
+before the no-changes return) starts the same grace clock and the sweep
+closes the row quietly if the event is still gone; a delegated Microsoft
+principal reports no deletions, so there use `cancelBooking`. The owner can
+also cancel one directly with `cancelBooking` (`POST
+/v1/bookings/{id}/cancel`: event delete, then a CAS to `'cancelled'`;
+agent-confirm gated; under act-as the delete runs on the actor's own
+credential; poll bookings are refused). See runbook §M for the full
+mechanism and known v1 limitations.
 
 ## User timezone
 
@@ -492,6 +615,42 @@ auth, like `SELF_SERVE_DELETE_ENABLED`. Only the smoke deployments set
 "true" (the harnesses need it: `RawTokenRouteDisabled` otherwise); prod and
 trial set "false". Runbook "Auth model".
 
+**Scope enforcement** (SR-01). Every non-GET `/v1` op needs
+`scheduler:write` (`403 insufficient_scope`), checked in `requireOwner`
+after the bearer and before act-as (`requireWriteScope`,
+`middleware/owner-gate.ts`); `findMeetingTime` is the one exemption
+(`READ_MUTATIONS`, pinned by `test/auth/write-scope-enforcement.test.ts`).
+A new non-GET op gets it for free through `requireOwner`; one with its own
+bearer branch must call `requireWriteScope`. Runbook "Auth model".
+
+**Request limits** (SR-02; no flag, no migration). A `/v1` body over
+65,536 bytes (counted, not trusted from `content-length`) is `413
+{error:"body_too_large", max_bytes}`, before auth (`middleware/body-limit.ts`;
+`GET`/`HEAD` uncapped; only `/webhook/google-calendar` and
+`/webhook/microsoft-calendar` exempt). Every non-GET bearer call spends one
+unit of a write budget, 600 / 60 s per bearer subject (the actor under
+act-as), per Cloudflare location, on the `V1_WRITE_LIMITER` `[[ratelimits]]`
+binding (every env block, ids x003; created by `wrangler deploy`; not in
+`vitest.workspace.ts`), checked 401 → 403 scope → 429 → act-as: `429
+rate_limited` + `Retry-After: 60` (`v1_write_rate_limited {op}`; unbound or
+failing fails open, warned once per isolate `v1_write_limiter_unbound` /
+`v1_write_limiter_error`). Free-size task and template fields are capped in
+the Zod schemas (template `task_body` is a strict partial task), and creates
+have per-owner quotas: tasks 20,000 total (imported meetings count; the
+meeting sync is never refused, and the recurrence sweep stops quietly at
+40,000 rows from any source, `recurrence_sweep_capped`), templates 500, and per
+rolling 365 days projects 500, feeds 1,000, polls 2,000; past one is `409
+{error:"quota_exceeded", resource, limit}`. Tune the caps in
+`schema/task.ts`/`template.ts`, the quotas in `db/d1.ts`/`db/quotas.ts`, the
+budget in `wrangler.toml` (+ `test/public-read/wiring.test.ts`). Run the
+runbook's read-only pre-deploy D1 check for stored over-cap rows first
+(runbook "Auth model", "Request limits (SR-02)").
+
+**Smoke D1 target** (INF-02). An explicit `SMOKE_WRANGLER_ENV` must name a
+smoke env that owns `D1_DATABASE_ID`; a stale or disagreeing
+value is refused at startup (`_smoke_lib.smoke_wrangler_env`, every harness
+copy), and unset means the id's owner, else dev. Runbook §D.
+
 **Retention warning.** The `RETENTION_DAYS` (R) sweep emails a warning at
 `max(R−14, 1)` days idle and deletes only once the warning is ≥ 14 UTC days
 old; any activity clears it. Migration **0041**
@@ -540,7 +699,8 @@ it) and every owner email (`ownerNotificationEmail` reads it) fails.
   refuses `Authorization` and a foreign `Sec-Fetch-Site`). Gated: `commit`
   and acceptPlan's bearer branch (they email the plan's own accept link),
   the poll ops that email or book, poll title/location edits on an open or
-  escalated poll (decision J), booking-page publishing and `deleteAccount`.
+  escalated poll (decision J), booking-page publishing, `bookMeetingTime`
+  and `deleteAccount`.
   An identical request while one waits returns the same 202 with no new
   email. At most 20 live pending actions per user
   (`429 too_many_pending_actions`), and at most 3 confirmations per user per
@@ -612,5 +772,216 @@ Commit stamps a legacy chunk of its own plan when it next reconciles it. The
 every stamped event. One calendar should still never be
 connected to two deployments: they'd replan on each other's changes. See
 runbook §I, "Which deployment owns an event".
+
+## Delegated access
+
+Gated by `DELEGATION_ENABLED` (default off; exactly "true" enables; on in
+the smoke deployments' env blocks, "false" in every other, trial pinned off
+for good).
+The smoke deployment is dev.
+It also needs a
+non-empty `MEMBERSHIP_ALLOWLIST`: without one `delegationEnabled` is false
+whatever the flag says, because bootstrap creates the principal's active
+`users` row, which with no allow-list is membership. Prod has no allow-list
+today (Access gates it; accepted for now), so prod can't enable delegation
+until it gets one; `test/config/delegation-flag.test.ts` pins flag-on ⇒
+allow-list per env block. An assistant (the
+*delegate*, API word *actor*) acts for an executive (the *principal*, API
+word *owner*) whose Google or Outlook calendar they can already edit. **The
+provider's sharing is the delegation**: Optical has no create, approve or
+revoke op; the executive un-shares the calendar to end it. Plan:
+internal design notes; runbook §T.
+
+- *Contract.* Request header `Optical-On-Behalf-Of: <owner address>` on every
+  `/v1` op; act-as responses carry `Optical-Acting-For`. An account with any
+  `delegations` row as delegate must name the owner on **every** call, its
+  own address included (`400 owner_required {can_act_for}`). `whoami`,
+  `listActAs` (header → `400 invalid_header`), `deleteAccount` and
+  `getCalendarAccessToken` (`403 act_as_not_allowed`) never act for anyone.
+  `GET /v1/act-as` (`listActAs`) lists both directions and refreshes
+  existing pairs; `whoami.act_as` is the short form. Every non-GET act-as
+  call is audited `acted_for` (subject = owner, actor = delegate).
+- *Enrolment.* Explicit only: the first request naming an address the
+  caller can write (verified live with the caller's own token, throttled per
+  pair) bootstraps the pair, creates a never-signed-in principal's `users`
+  row (no `identity_tokens` row) and mails the principal a notice. Every
+  sign-in of a principal with an active pair mails them, from their own
+  mailbox, the list of who can act for them (`delegation_signin_notice`). The
+  calendar list only refreshes existing pairs. A renamed principal's old
+  address is refused everywhere (Microsoft: unless the directory still names
+  the anchored `tid:oid`). Errors: runbook §T table.
+- *Transport* (SR-51). Request-time work under act-as runs on the
+  **actor's own pair only** (`resolveCredentialRoute(…, {actor})` →
+  `resolveActorRoute`): never the principal's grant, never another
+  delegate's credential; an unusable pair fails closed
+  (`IdentityCredentialMissingError` → the caller's 409/skip). Pass the actor
+  (`c.var.actorSubject`, `ReplayDeps.actorSubject`) to every request-time
+  provider factory (`defaultCalendarProvider` / `defaultNotificationProvider`
+  / `defaultProviders` `opts.actor`, `hasOutboundMailBudget`). Background
+  work (crons, webhooks, DO, public pages, channel arming) keeps the
+  per-principal route: their own grant, else the delegate already on
+  `calendar_sync.credential_subject`, else the oldest usable active pair
+  (`created_at`); `listActAs.transport` reports that one. Meeting find under
+  act-as reads attendee free/busy with the actor's visibility. Google at
+  `calendarId = <address>`, Graph at `/users/{oid}`. Channels record the arming credential and are stopped with
+  it; the principal's first sign-in hands the channel over. Microsoft pushes
+  first and falls back to polling (`DELEGATION_POLL_MINUTES`, default "15",
+  1–4 → 5, "0" = off) only when Graph refuses the subscription.
+- *Mail.* From the principal's mailbox when they hold a grant (the one
+  request-time use of their grant under act-as); else through the delegate's
+  credential, sending as the principal where possible (Graph `/me/sendMail`
+  with `from`, Gmail only with a verified send-as alias), else from the
+  delegate's mailbox, always with a "Sent by Optical for P via D" footer,
+  capped on the delegate. Under act-as "the delegate" is the actor
+  (`resolveActorMailRoute`), also for the cap pre-flight. Agent-confirm under act-as mails the **actor** and re-checks the
+  pair at click time; caps and dedupe key on the actor.
+- *Private events* (decision 37): shown to a delegate only when the
+  principal's sharing gives private-event access (Google `writer`/`owner`;
+  Microsoft `write_private` only when the principal has signed in and their
+  own calendar permissions give the delegate
+  `delegateWithPrivateEventAccess`; a principal who never signed in reads
+  Busy); otherwise "Busy" in every render, mail and
+  feed the delegate issued (0051), and editing any feed's `reveal_regexes`
+  is `403 private_access_required` (nothing applied).
+- *Scopes.* Flag on: Google `calendar.calendarlist` + `gmail.settings.basic`
+  (required at sign-in); Microsoft `Calendars.ReadWrite.Shared` +
+  `User.ReadBasic.All` (requested, **not** required, decision 35; register
+  both on the Entra app). Existing users re-consent once; until then
+  `403 reconsent_required`.
+- *Lifecycle.* Offboarding a delegate stops the channels they armed first;
+  rebind and provider switch delete the account's pairs; a Microsoft first
+  sign-in binds to the subject its anchor was discovered under. A refresh
+  token the IdP rejects (`RefreshGrantRejectedError`) is wiped at once
+  (CAS on the ciphertext, `provider_subject` kept; `identity_grant_rejected`),
+  so act-as answers `409 identity_credential_missing`. The act-as fast path
+  serves a row only while `verified_at` is within 26 h, else a live verify
+  decides (a failing one flips the row). The daily pass flips a row whose
+  delegate can't prove access (no usable credential or scopes) to
+  `access_lost` (`credential_unverifiable`, no notices) once it is 48 h
+  unverified (`delegations/verified-recently.ts`). No automatic
+  offboarding: `optical-admin list-users` flags unreachable principals
+  `no_route`.
+- *Kill switch.* `DELEGATION_ENABLED="false"` (or an empty allow-list): act-as stops at once, no new
+  work uses a delegate's credential, nothing is deleted.
+
+Smoke: `bin/delegation-smoke.py` (destroys A's and B's tokens: re-mint both
+afterwards; never prod or trial). A codemode-mcp `spec.json` re-vendor is
+due after the November 2026 security fixes: wave 1 changed descriptions
+only (the `listActAs` `transport` text and `API_OVERVIEW`'s scope and act-as
+sentences); wave 2 adds one op, `cancelBooking` (+1; its surface-review
+entry should default to `allow`, Claude.ai has no elicitation), and changes
+the `listBookings` and `resolveMeetingPoll` descriptions; wave 3 adds no op
+but changes descriptions: `createTask`'s and every quota-checked create's
+(`createTemplate`, `createProject`, `createMeetingPoll`,
+`createCalendarFeed`) 409 `quota_exceeded`, `updateTask`'s 400
+`invalid_meeting_patch`, the field caps, the 429s that now name
+`rate_limited`, and `API_OVERVIEW`'s request-limits paragraph (413 and 429
+on every write). Group-cost moves (an internal PR) add one op, `cancelMeeting`
+(+1, surface-review default `allow`), `meeting_attendees` and
+`group_placement` on task responses (both only where
+`GROUP_COST_MOVES_ENABLED` is on, as their descriptions say), both keys on
+the `updateTask` request,
+`replanNow`'s `email_sent` on `no_diff`, and changed descriptions: `commit`,
+`updateTask` (its description and its 400 response), `group_placement`,
+`movable_verdict.reason`, `attendee_enforcement`, `getMeetingPolicy`,
+resolve `warnings` and `replanNow`.
+
+## Internal meeting find
+
+Gated by `MEETING_FIND_ENABLED` (default off; exactly "true" enables; "true"
+in the smoke deployments' env blocks, "false" in prod and trial; off is
+`403 feature_disabled` after auth).
+The smoke deployment is dev.
+`POST /v1/meeting-find` (`findMeetingTime`, `scheduler:read`) ranks up to 5
+slots for the caller plus up to 8 attendees by the total cost to everyone:
+attendee free/busy is read through the caller's own access (any unreadable →
+`422 attendee_availability_unknown`), and Optical attendees' own weeks are
+priced in-worker (drops first, then a normalised sum of the other costs),
+returning numbers, never titles, plus a 15-minute token.
+`POST /v1/meeting-find/book` (`bookMeetingTime`, `scheduler:write`,
+agent-confirm gated) re-reads the slot's free/busy, refuses busy that is new
+since the find (`409 slot_unavailable`), and creates one event on the
+requester's calendar stamped `optical_find`: no `bookings` row, nothing
+written to any attendee. Book is idempotent per find (`409 already_booked`
+for another option of a booked find). Plan:
+internal design notes; runbook §U.
+
+| Var | Default | Notes |
+|---|---|---|
+| `MEETING_FIND_COST_POLICY` | `normalised_sum` | unknown → default + `meeting_find_policy_unknown` |
+| `MEETING_FIND_HOURLY_LIMIT` | 20 | finds per actor per rolling hour; "0" = no finds |
+| `MEETING_FIND_ATTENDEE_HOURLY_CALLS` | 120 | calls on one person's credential; over it `limited` (meetings priced frozen); their window reads still run |
+| `MEETING_FIND_REQUESTER_HOURLY_CALLS` | 500 | attendee calls one actor's finds may cause; "0" = no finds |
+| `MEETING_FIND_MIN_NOTICE_MINUTES` | 60 | earliest start from now |
+| `MEETING_FIND_SHORTLIST` | 8 | slots priced exactly; floor 5 |
+| `MEETING_FIND_WALL_BUDGET_S` | 20 | whole find, reads included; "0" = estimates only |
+| `MEETING_FIND_PASS_TIME_LIMIT_MS` | 300 | per engine pass |
+
+Unset or unparseable → the default, negative → 0 (`meeting-find/config.ts`);
+only the flag, the policy and the fan-out flag are in `wrangler.toml`.
+
+- *Writes nothing.* A find prepares each Optical person's weeks read-only
+  (`prepareResolveProblem(…, {readOnly:true})`): no D1 row, calendar event,
+  tag, sync token, verdict, plan, `solver_calls` row or mail. Its only writes
+  are audit rows, plus the token cache and the CAS-guarded Microsoft
+  refresh-token rotation that any use of a grant makes.
+- *Audit and limits.* `audit_log` rows, counted over a rolling hour: one
+  `meeting_find` per find past the hourly limit check (written before any
+  provider call), one `meeting_find_attendee_read` **per provider call** on
+  an attendee's credential, one `meeting_find_book` per event. Under act-as
+  the owner is the requester and the limits key on the actor; the
+  requester's reads (attendee free/busy, their own weeks, an RPC leaf too)
+  and the booked event use the actor's own credential (SR-51), so an
+  attendee who shares only with the owner is `422
+  attendee_availability_unknown`. Group moves' `group_move_attendee_read`
+  rows count toward the attendee call limit, never the requester limit.
+- *Degrade.* An attendee whose own credential can't serve (missing, a
+  refresh rejected with the typed `RefreshGrantRejectedError`, access
+  denied, the Microsoft kill switch) is priced calendar-only; a transient or
+  thrown (non-credential) free/busy failure is `503 availability_read_failed`
+  (`Retry-After: 60`).
+- *Fan-out.* `MEETING_FIND_FANOUT` (default "false") fans per-person leaves
+  out over `ENGINE_RPC`; failures degrade in-process (`meeting_find_fanout`).
+  `EngineRpc.pricePerson` refuses unless both flags are "true", the person
+  is an active party and the window is at most 14 days; the wire budget is
+  clamped.
+- *Frozen found meeting.* With `OWNED_MEETINGS_ENABLED` the booked event is
+  imported as an owned meeting but held in place by every resolve
+  (`movable_verdict.reason: "group_placed"`, never offered by the booking
+  page): frozen unless displaced, and with `GROUP_COST_MOVES_ENABLED` a
+  displaced one moves at group cost (see "Owned movable meetings").
+  `optical_find` is not deployment-stripped.
+
+**Enabling in dev:**
+
+```bash
+# In worker/wrangler.toml under [env.dev] vars:
+MEETING_FIND_ENABLED = "true"
+# No migration. Redeploy:
+op run --env-file=../.env -- npx wrangler deploy --env dev
+```
+
+Smoke: `bin/meeting-find-smoke.py` (smoke envs only; needs
+`OWNED_MEETINGS_ENABLED` on; C is `[google].c`, and S1 offboards C (A is an
+admin) so the find sees a calendar-only attendee, under both providers: it
+destroys C's tokens, so the smoke runner needs C signed in, queues the run
+after every other run that needs C, and offers C's sign-in when the queue
+drains; the run shares B's and C's free/busy with A itself, C via
+`bin/google-direct-login.py C`'s token; it seeds an A-organised meeting B
+accepts, and checks the `meeting_find` log line shows the D12 second wave
+(`shared: 1, waves: 2`) through `wrangler tail`, so every mode needs
+`CLOUDFLARE_API_TOKEN`; `--fanout`, `--provider microsoft`). codemode-mcp is re-vendored alongside (+2 ops).
+
+**Known v1 limitations (see runbook §U for the full list):** addresses only
+(directory lookup later); calendar-only attendees use the requester's hours;
+a found meeting never moves for fit, only when displaced (group-cost moves on); uncertified
+people's numbers are approximate (prefer all-certified options); the numbers
+reveal more than free/busy (movable vs hard busy, how full the week is,
+fit curve, guest counts, account status; runbook §U) (accepted, D8); fan-out
+doubles attendee reads and audit rows; reads by a failed RPC leaf aren't
+audited; the limits can overshoot by a concurrent burst; two concurrent
+books of one find can both create the event; book doesn't re-check the
+requester's own calendar; the attendee call limit marks a person `limited`
+but doesn't cap reads on their credential.
 
 

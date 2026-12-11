@@ -16,6 +16,7 @@ const EXPECTED = [
   "optical_deployment",
   "optical_poll_id",
   "optical_booking",
+  "optical_find",
 ];
 
 const json = (body: unknown, status = 200) =>

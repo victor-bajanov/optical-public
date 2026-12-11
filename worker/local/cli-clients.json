@@ -1,0 +1,9 @@
+{
+  "_comment": "The OAuth clients bin/local-smoke.py registers in a fresh local D1 (register_clients_cmd) before it mints the cast: every column of their oauth_clients rows comes from this one file, read by local-smoke.py and hashed into the snapshot cache key (snapshot.mjs KEYED_LOCAL_FILES), since the rows are in every snapshot.",
+  "clients": [
+    { "id": "smoke-cli", "name": "local e2e (smoke-cli)", "type": "pkce" },
+    { "id": "smoke-cli-delegation", "name": "local e2e (smoke-cli-delegation)", "type": "pkce" }
+  ],
+  "redirect_uri": "http://localhost:8976/callback",
+  "scopes": "scheduler:read scheduler:write calendar:raw-token admin"
+}

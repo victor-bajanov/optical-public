@@ -80,7 +80,7 @@ beforeEach(async () => {
   }
   const hashed = await hashToken("cap-fake", env.TOKEN_HASH_PEPPER);
   await env.DB.prepare(
-    "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler.write', NULL, NULL, NULL, ?)",
+    "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler:read scheduler:write', NULL, NULL, NULL, ?)",
   ).bind(hashed, OWNER).run();
   __setPollBookingEngineForTests(null);
   vi.spyOn(console, "warn").mockImplementation(() => {});

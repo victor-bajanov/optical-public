@@ -19,7 +19,8 @@ describe("0020_calendar_feed_tokens", () => {
     const r = await env.DB.prepare("PRAGMA table_info(calendar_feed_tokens)").all<{ name: string }>();
     const cols = (r.results ?? []).map((c) => c.name).sort();
     expect(cols).toEqual(
-      ["created_at", "id", "label", "last_used_at", "owner_subject", "reveal_rules", "revoked_at", "token_hash"].sort(),
+      // actor_subject: added by 0051 (delegated access, decision 37).
+      ["actor_subject", "created_at", "id", "label", "last_used_at", "owner_subject", "reveal_rules", "revoked_at", "token_hash"].sort(),
     );
   });
 

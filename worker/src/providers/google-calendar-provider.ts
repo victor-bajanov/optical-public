@@ -5,7 +5,12 @@ import type {
   FreeBusyResult,
   UpdateEventOptions,
 } from "./calendar-provider";
-import { SyncTokenInvalidatedError } from "./calendar-provider";
+import {
+  CalendarAccessDeniedError,
+  CalendarWriteRejectedError,
+  SyncTokenInvalidatedError,
+  type DelegatedPair,
+} from "./calendar-provider";
 import type { CalendarEvent, Change, IncrementalResult, Subscription } from "./types";
 import { scopeEventToDeployment, withDeploymentStamp } from "./deployment-scope";
 
@@ -17,6 +22,50 @@ export interface GoogleCalendarProviderOptions {
   fetch?: typeof fetch;
   /** See CalendarProvider.deploymentId. */
   deploymentId?: string;
+  /** The credential belongs to a delegate, not the calendar's owner: an
+   *  access failure on the calendar throws CalendarAccessDeniedError instead
+   *  of an untyped Error (delegated access, plan §4.3). The route-aware
+   *  factory passes the pair it built for, which the error then carries
+   *  (CalendarAccessDeniedError.delegation); `true` throws it unstamped. */
+  delegated?: boolean | DelegatedPair;
+}
+
+/** 403 reasons that are Google throttling, not a lost share. Shared with the
+ *  delegation verifier (providers/google-delegation-provider.ts). */
+export const GOOGLE_RATE_LIMIT_REASONS: ReadonlySet<string> = new Set([
+  "rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded", "dailyLimitExceeded",
+]);
+
+/** The 403 reasons that mean the credential can't reach the CALENDAR at all
+ *  (the share is gone or below writer). Every other 403 is event-level
+ *  (forbiddenForNonOrganizer: a meeting someone else organises), a missing
+ *  OAuth scope (insufficientPermissions / ACCESS_TOKEN_SCOPE_INSUFFICIENT:
+ *  re-consent, not un-sharing) or unknown, and must not mark a whole
+ *  delegation lost (card T5). */
+const GOOGLE_CALENDAR_ACCESS_REASONS: ReadonlySet<string> = new Set(["forbidden", "requiredAccessLevel"]);
+
+/** Every reason a Google error body carries, from both shapes: the legacy
+ *  `error.errors[].reason` and the google.rpc `error.details[].reason`
+ *  (where ACCESS_TOKEN_SCOPE_INSUFFICIENT lives). Empty when the body is not
+ *  Google's error JSON. */
+export function googleErrorReasons(text: string): string[] {
+  try {
+    const e = (JSON.parse(text) as {
+      error?: { errors?: Array<{ reason?: string }>; details?: Array<{ reason?: string }> };
+    }).error;
+    return [...(e?.errors ?? []), ...(e?.details ?? [])]
+      .map((x) => x?.reason ?? "")
+      .filter((r): r is string => typeof r === "string" && r.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+/** The calendar-access reason of a delegated 403, or null when the 403 is
+ *  anything else. A throttle reason anywhere in the list wins. */
+function calendarAccessReason(reasons: string[]): string | null {
+  if (reasons.some((r) => GOOGLE_RATE_LIMIT_REASONS.has(r))) return null;
+  return reasons.find((r) => GOOGLE_CALENDAR_ACCESS_REASONS.has(r)) ?? null;
 }
 
 /** Google partial-response `fields` for one event: exactly what isBusyEvent
@@ -27,8 +76,8 @@ export interface GoogleCalendarProviderOptions {
  *  since both `private` and `shared` are consumed. */
 export const GOOGLE_EVENT_ITEM_FIELDS =
   "id,status,summary,start,end,colorId,transparency,eventType," +
-  "organizer(email,self),guestsCanModify," +
-  "attendees(email,responseStatus,optional,resource,self),extendedProperties";
+  "organizer(email,self),guestsCanModify,visibility," +
+  "attendees(email,responseStatus,optional,resource,self),extendedProperties,iCalUID";
 
 /** events.list `fields`: the page and sync tokens must be named explicitly or
  *  Google strips them too, which would end paging and sync after one page. */
@@ -47,6 +96,8 @@ interface GoogleEvent {
   eventType?: string;
   organizer?: { email?: string; self?: boolean };
   guestsCanModify?: boolean;
+  visibility?: string;
+  iCalUID?: string;
   attendees?: Array<{
     email?: string;
     responseStatus?: string;
@@ -79,6 +130,7 @@ function toCalendarEvent(g: GoogleEvent): CalendarEvent {
     start,
     end,
     colorId: g.colorId,
+    ...(g.iCalUID !== undefined ? { iCalUID: g.iCalUID } : {}),
     // Thread free/busy metadata so build-problem.ts can apply the all-day-OOO
     // (decision C) and tentative-toggle (decision D) rules and defensively drop
     // a cancelled event (decision B). `status` and `eventType` are passed through
@@ -94,6 +146,8 @@ function toCalendarEvent(g: GoogleEvent): CalendarEvent {
       ? { email: g.organizer.email, self: g.organizer.self }
       : undefined,
     guestsCanModify: g.guestsCanModify,
+    // Decision 37: "confidential" is documented as private (compatibility).
+    ...(g.visibility === "private" || g.visibility === "confidential" ? { private: true } : {}),
     attendees: g.attendees
       ?.filter((a) => typeof a.email === "string")
       .map((a) => ({
@@ -116,9 +170,17 @@ export class GoogleCalendarProvider implements CalendarProvider {
   private readonly getAccessToken: TokenFetcher;
   private readonly fetchFn: typeof fetch;
   readonly deploymentId?: string;
+  private readonly delegated: boolean;
+  private readonly pair?: DelegatedPair;
 
   constructor(opts: GoogleCalendarProviderOptions) {
     this.calendarId = opts.calendarId;
+    this.delegated = opts.delegated === true || typeof opts.delegated === "object";
+    if (typeof opts.delegated === "object") this.pair = opts.delegated;
+    // "primary" under a delegate's token is the delegate's own calendar.
+    if (this.delegated && opts.calendarId === "primary") {
+      throw new Error("delegated Google provider needs the principal's calendarId");
+    }
     this.deploymentId = opts.deploymentId;
     this.getAccessToken = opts.getAccessToken;
     // Wrap global fetch in a closure so calling `this.fetchFn(...)` doesn't
@@ -141,6 +203,28 @@ export class GoogleCalendarProvider implements CalendarProvider {
       });
     }
     return res;
+  }
+
+  /** The error to throw for a failed response. Under a delegated credential
+   *  a 403 whose reasons say the calendar is out of reach
+   *  (calendarAccessReason: forbidden / requiredAccessLevel, no throttle
+   *  reason) on any calendar request, or a 404 on a calendar-level one
+   *  (`calendarPath`: list, watch, insert; not a single event, whose 404
+   *  means the event is gone), is CalendarAccessDeniedError. Any other 403
+   *  stays untyped. */
+  private async failure(res: Response, what: string, calendarPath: boolean): Promise<Error> {
+    const text = await res.text();
+    if (this.delegated) {
+      const reasons = googleErrorReasons(text);
+      if (res.status === 403) {
+        const reason = calendarAccessReason(reasons);
+        if (reason) return new CalendarAccessDeniedError(403, reason, this.pair);
+      }
+      if (res.status === 404 && calendarPath) {
+        return new CalendarAccessDeniedError(404, reasons[0] || "http_404", this.pair);
+      }
+    }
+    return new Error(`${what}: ${res.status} ${text}`);
   }
 
   /** Every read maps through here, so another deployment's event never
@@ -172,9 +256,7 @@ export class GoogleCalendarProvider implements CalendarProvider {
       });
       if (pageToken) params.set("pageToken", pageToken);
       const res = await this.authedFetch(`${base}?${params.toString()}`);
-      if (!res.ok) {
-        throw new Error(`Google Calendar list failed: ${res.status} ${await res.text()}`);
-      }
+      if (!res.ok) throw await this.failure(res, "Google Calendar list failed", true);
       const body = (await res.json()) as {
         items?: GoogleEvent[];
         nextPageToken?: string;
@@ -215,7 +297,9 @@ export class GoogleCalendarProvider implements CalendarProvider {
         // the batch unreadable so the caller degrades to "treat as available +
         // warn" rather than throwing the resolve.
         const reason = `freebusy_http_${res.status}`;
-        for (const id of batch) out.set(id, { error: reason });
+        const retryable = res.status === 429 || res.status >= 500 ||
+          (res.status === 403 && googleErrorReasons(await res.text()).some((r) => GOOGLE_RATE_LIMIT_REASONS.has(r)));
+        for (const id of batch) out.set(id, retryable ? { error: reason, retryable: true } : { error: reason });
         continue;
       }
       const body = (await res.json()) as {
@@ -257,9 +341,7 @@ export class GoogleCalendarProvider implements CalendarProvider {
       if (res.status === 410) {
         return { changes: [], nextSyncToken: "", syncTokenInvalidated: true };
       }
-      if (!res.ok) {
-        throw new Error(`Google incremental list failed: ${res.status} ${await res.text()}`);
-      }
+      if (!res.ok) throw await this.failure(res, "Google incremental list failed", true);
       const body = (await res.json()) as {
         items?: GoogleEvent[];
         nextPageToken?: string;
@@ -292,7 +374,7 @@ export class GoogleCalendarProvider implements CalendarProvider {
         token: channelToken,
       }),
     });
-    if (!res.ok) throw new Error(`Google watch failed: ${res.status} ${await res.text()}`);
+    if (!res.ok) throw await this.failure(res, "Google watch failed", true);
     const body = (await res.json()) as {
       id: string;
       resourceId: string;
@@ -350,7 +432,12 @@ export class GoogleCalendarProvider implements CalendarProvider {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) throw new Error(`Google create failed: ${res.status} ${await res.text()}`);
+    if (res.status === 400 || res.status === 422) {
+      // The event itself was refused (an attendee address Google won't take,
+      // or a conferenceData request it can't fulfil): permanent for every slot. Code only, never the body (SR-32).
+      throw new CalendarWriteRejectedError(res.status, googleErrorReasons(await res.text())[0] || `http_${res.status}`);
+    }
+    if (!res.ok) throw await this.failure(res, "Google create failed", true);
     const body = (await res.json()) as { id: string };
     return { eventId: body.id };
   }
@@ -381,7 +468,7 @@ export class GoogleCalendarProvider implements CalendarProvider {
       headers: { "content-type": "application/json" },
       body: JSON.stringify(patch),
     });
-    if (!res.ok) throw new Error(`Google update failed: ${res.status} ${await res.text()}`);
+    if (!res.ok) throw await this.failure(res, "Google update failed", false);
   }
 
   async deleteEvent(eventId: string, opts?: DeleteEventOptions): Promise<void> {
@@ -397,7 +484,7 @@ export class GoogleCalendarProvider implements CalendarProvider {
     // (also spares the decline sweep a spurious error + 5-minute retry when
     // the owner deletes the event between re-verify and delete).
     if (!res.ok && res.status !== 404 && res.status !== 410) {
-      throw new Error(`Google delete failed: ${res.status} ${await res.text()}`);
+      throw await this.failure(res, "Google delete failed", false);
     }
   }
 
@@ -409,7 +496,7 @@ export class GoogleCalendarProvider implements CalendarProvider {
     }).toString()}`;
     const res = await this.authedFetch(url);
     if (res.status === 404 || res.status === 410) return null;
-    if (!res.ok) throw new Error(`Google get failed: ${res.status} ${await res.text()}`);
+    if (!res.ok) throw await this.failure(res, "Google get failed", false);
     const body = (await res.json()) as GoogleEvent;
     return this.toEvent(body);
   }
@@ -434,4 +521,4 @@ export class GoogleCalendarProvider implements CalendarProvider {
   }
 }
 
-export { SyncTokenInvalidatedError };
+export { CalendarAccessDeniedError, SyncTokenInvalidatedError };

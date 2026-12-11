@@ -5,6 +5,7 @@ import { MockCalendarProvider } from "../../src/providers/mock-calendar-provider
 import { MockNotificationProvider } from "../../src/providers/mock-notification-provider";
 import { getLatestProposedPlanForSubject } from "../../src/planning/proposed-plans";
 import { seedMissingDefaultContexts } from "../fixtures/seed-contexts";
+import { DELEGATION_TEST_ALLOWLIST } from "../fixtures/delegation-env";
 
 // The Monday-window math now lives in localWeekWindow (local-tz anchored) and is
 // unit-tested in test/planning/datetime.test.ts. These tests exercise the cron
@@ -97,6 +98,28 @@ describe("runMondayResolve", () => {
     expect(row).not.toBeNull();
     expect(row!.render_snapshot).not.toBeNull();
     expect((row!.render_snapshot as { trigger: string }).trigger).toBe("monday-cron");
+  });
+
+  // Delegated access, decision 37 (card T13): a task imported from a private
+  // event is marked private in the stored snapshot.
+  it("marks a private task's entries in the model and snapshot, flag on only (decision 37, fix list 1c)", async () => {
+    await env.DB.prepare("UPDATE tasks SET body = json_set(body, '$.source', json(?)) WHERE id = 't1'")
+      .bind(JSON.stringify({ kind: "meeting", external_id: "m-evt", private: true })).run();
+    const cal = new MockCalendarProvider();
+    const solver = { fetch: async () => new Response(JSON.stringify({ schedule: [{ task_id: "t1", chunk_id: "t1#0", start: "2026-05-19T09:00:00", duration_minutes: 90, context: "deep" }], dropped: [], objective: { total: 0, components: { lateness: 0, fit: 0, churn: 0, daily_cap: 0, streak_cap: 0, drop: 0 } }, diagnostics: { pass1_wall_seconds: 0, pass2_wall_seconds: 0, status: "OPTIMAL" } }), { status: 200, headers: { "content-type": "application/json" } }) } as unknown as Fetcher;
+    for (const [flag, marked] of [["true", true], ["false", false]] as const) {
+      await env.DB.prepare("DELETE FROM proposed_plans").run();
+      const notify = new MockNotificationProvider();
+      const result = await runMondayResolve({
+        env: { ...env, SOLVER: solver, OAUTH_ISSUER: "https://scheduler.example.com", DELEGATION_ENABLED: flag, MEMBERSHIP_ALLOWLIST: DELEGATION_TEST_ALLOWLIST },
+        calendar: cal, notification: notify, accountEmail: "primary", now: new Date("2026-05-17T15:00:00Z"),
+      });
+      expect(result.kind).toBe("ok");
+      const model = notify.sent[0]!.model;
+      const after = model.days.flatMap((d) => d.after);
+      expect(after.find((e) => e.title === "Deep work")?.private).toBe(marked ? true : undefined);
+      expect(model.privacyTagged).toBe(marked ? true : undefined);
+    }
   });
 
   it("logs and does NOT email on unsat", async () => {

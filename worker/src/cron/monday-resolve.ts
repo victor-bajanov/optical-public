@@ -12,17 +12,19 @@
 import type { Env } from "../env";
 import type { CalendarProvider } from "../providers/calendar-provider";
 import type { NotificationProvider } from "../providers/notification-provider";
-import { runResolve } from "../planning/resolve-internal";
+import { runResolve, type ResolveArgs, type ResolveResult } from "../planning/resolve-internal";
 import { upcomingLocalWeekWindow } from "../planning/datetime";
 import { getHomeTz } from "../db/users";
 import { computePlanDiff, type PlanBody } from "../diff/compute-diff";
 import { buildReplanEmailModel } from "../diff/email-model";
 import { attachRenderSnapshot, deleteProposedPlan, getCommittedDroppedForWeek } from "../planning/proposed-plans";
-import { loadTitleMap } from "../diff/load-titles";
+import { loadTitleMap, replanModelInputs } from "../diff/load-titles";
 import { signCapabilityWithEnv } from "../auth/capability";
 import { identityAnchorTag } from "../auth/identity-rebind";
 import { ACCEPT_TTL_SECONDS } from "../planning/accept-ttl";
 import { ownerNotificationEmail } from "../db/owner-email";
+import { claimClashNotices, sendHoldingClaims } from "../group-moves/clash-notice";
+import { mailClashNotice } from "../group-moves/clash-mail";
 
 export interface MondayResolveArgs {
   env: Env;
@@ -30,6 +32,8 @@ export interface MondayResolveArgs {
   notification: NotificationProvider;
   accountEmail: string;
   now?: Date;
+  /** Test seam: the resolve (default runResolve). */
+  resolve?: (args: ResolveArgs) => Promise<ResolveResult>;
 }
 
 export type MondayResolveResult =
@@ -51,7 +55,7 @@ export async function runMondayResolve(args: MondayResolveArgs): Promise<MondayR
   // local and dropped Monday-morning chunks. See upcomingLocalWeekWindow.
   const window = upcomingLocalWeekWindow(now.toISOString(), tz);
 
-  const result = await runResolve({
+  const result = await (args.resolve ?? runResolve)({
     env,
     calendar,
     windowStart: window.start,
@@ -86,11 +90,20 @@ export async function runMondayResolve(args: MondayResolveArgs): Promise<MondayR
   };
   const diff = computePlanDiff(result.body as unknown as PlanBody, baseline);
 
+  const meetingFindEnabled = env.MEETING_FIND_ENABLED === "true";
+
   if (diff.isEmpty) {
     // No-op resolve: drop the row runResolve just inserted. Leaving it pending
     // would never be emailed yet would later surface as the "latest pending"
     // plan on the accept page (bare Accept button, no body). See the internal backlog.
     await deleteProposedPlan(env.DB, result.planHash, accountEmail);
+    // G-D18: an unresolved clash not yet mailed is mailed alone, with no
+    // accept link (nothing to accept); claimed first, released if the send
+    // throws, so it goes once per clash. A failed notice is logged by error
+    // name only and the cron answers as it did for this no-op week; the next
+    // resolve retries it. The shared sender (group-moves/clash-mail.ts) with
+    // no dedupe: the provider only, no system fallback, as the webhook push.
+    await mailClashNotice({ env, notify: notification, accountEmail, dedupeMail: false, tz, trigger: "monday-cron", result, diff });
     return { kind: "ok", planHash: result.planHash };
   }
 
@@ -120,11 +133,17 @@ export async function runMondayResolve(args: MondayResolveArgs): Promise<MondayR
     trigger: "monday-cron",
     warnings: result.body.warnings ?? [],
     meetingTaskIds: result.meetingTaskIds,
+    meetingFindEnabled,
+    ...(await replanModelInputs(env, accountEmail, result)),
   });
   await attachRenderSnapshot(env.DB, result.planHash, model);
   // Owner mail goes to the latest verified sign-in address (db/owner-email.ts).
   const to = await ownerNotificationEmail(env.DB, accountEmail);
-  await notification.sendReplanNotification(to, model, { acceptUrl, planHash: result.planHash });
+  // The send claims the plan's unresolved clashes not yet mailed (G-D18), so
+  // they aren't mailed again on their own.
+  const claimed = await claimClashNotices(env.DB, accountEmail, result.unresolvedClashes ?? []);
+  await sendHoldingClaims(env.DB, accountEmail, claimed,
+    () => notification.sendReplanNotification(to, model, { acceptUrl, planHash: result.planHash }));
 
   return { kind: "ok", planHash: result.planHash };
 }

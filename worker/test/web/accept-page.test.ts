@@ -78,3 +78,13 @@ describe("renderAcceptedPage", () => {
     expect(html).not.toContain("You also have");
   });
 });
+
+// "which you act for" read awkwardly next to the AI-agent wording (Victor,
+// 2026-11-05): a delegate manages the owner's calendar.
+describe("renderConfirmPage under delegated access", () => {
+  it("names the owner's calendar as one the reader manages", () => {
+    const html = renderConfirmPage({ model, action: "/v1/plans/h1/accept", capToken: "tok", windowStart: "a", windowEnd: "b", forOwner: "bob@org.test" });
+    expect(html).toContain("This plan is for the calendar of <strong>bob@org.test</strong>, which you manage.");
+    expect(html).not.toContain("act for");
+  });
+});

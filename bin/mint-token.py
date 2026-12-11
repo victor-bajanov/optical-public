@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["httpx>=0.27"]  # --local only, imported lazily
 # ///
 """
 Mint a scheduler bearer + refresh token via the federated PKCE flow.
@@ -51,6 +51,24 @@ run; --no-verify skips) and `export EXPECTED_TEST_ACCOUNT=<email>` is printed
 alongside the tokens for the single-identity harnesses. --config points at an
 alternate file; --no-config ignores any config (mu-smoke-login.py passes it —
 its letters have their own emails and their own whoami check).
+
+Local e2e stack (internal design notes, card H3):
+under SMOKE_TARGET=local, `--local` signs in headlessly instead: it follows
+the redirect chain (worker /oauth/authorize, the fake IdP named by the
+worker's authorize URL, the worker callback) with httpx and takes the code
+from the final redirect, so no browser or listener is involved
+(bin/_headless_signin.py). `--login-hint <email>` names the fake account to
+sign in as and is the expected account for the whoami check. The URL is
+--url or $SCHEDULER_URL and must be loopback; the smoke config is not read.
+--local is refused without SMOKE_TARGET=local. Without --local the browser
+path is refused (exit 2, never a fallback) whenever the local stack shows:
+SMOKE_TARGET=local, SMOKE_LOCAL_UPSTREAM set, or a loopback --url or
+$SCHEDULER_URL (localhost, 127.0.0.0/8, [::1]). A browser sent to a local
+worker's /oauth/authorize would otherwise reach the real IdP. With
+SMOKE_NO_BROWSER set (bin/conftest.py sets it for every harness unit test)
+no browser opens at all:
+
+  ./bin/mint-token.py --local --url http://127.0.0.1:<port> --login-hint a@example.test
 
 No secrets are read, so this does NOT need `op run`.
 """
@@ -160,9 +178,8 @@ def resolve_expected_email(cfg, provider: str) -> str | None:
 
 
 def whoami_matches(got: str, expected: str) -> bool:
-    """Same semantics as mu-smoke-login.py's guard: case-insensitive (a
-    case-only difference is the same mailbox), and an empty `got` never
-    matches."""
+    """Case-insensitive (a case-only difference is the same mailbox), and an
+    empty email on either side never matches."""
     g = (got or "").strip().casefold()
     e = (expected or "").strip().casefold()
     return bool(g) and bool(e) and g == e
@@ -283,7 +300,70 @@ def fetch_whoami_email(url: str, bearer: str, timeout: float = 15.0) -> str | No
     return email if isinstance(email, str) else None
 
 
-def main() -> int:
+class TokenExchangeError(RuntimeError):
+    pass
+
+
+def exchange_code(base: str, form: dict[str, str]) -> dict:
+    """POST the authorization_code grant to <base>/oauth/token; the parsed
+    JSON body, or TokenExchangeError naming the status and body."""
+    req = urllib.request.Request(
+        base + "/oauth/token",
+        data=urllib.parse.urlencode(form).encode("ascii"),
+        headers={
+            "content-type": "application/x-www-form-urlencoded",
+            # Cloudflare's Browser Integrity Check returns 1010 for the default
+            # urllib UA; any descriptive UA reaches the Worker.
+            "user-agent": "optical-mint-token/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise TokenExchangeError(
+            f"Token exchange failed ({e.code}): {e.read().decode('utf-8', 'replace')}") from None
+
+
+# =============================================================================
+# --local (SMOKE_TARGET=local): headless sign-in against the local e2e stack
+# =============================================================================
+
+
+def _load_bin_module(name: str, filename: str):
+    """A bin/ module by path, executed fresh (so _smoke_lib reads this
+    process's SMOKE_TARGET env at import, as every harness does)."""
+    spec = _importlib_util.spec_from_file_location(name, Path(__file__).resolve().parent / filename)
+    assert spec and spec.loader, f"could not load {filename}"
+    mod = _importlib_util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _local_http_client():
+    import httpx  # --local only: the live path stays stdlib
+    return httpx.Client(timeout=30.0)
+
+
+def local_sign_in(authorize: str, redirect_uri: str, provider: str, login_hint: str | None,
+                  smoke_lib) -> dict[str, list[str]] | None:
+    """The callback query a browser would have delivered, in parse_qs shape,
+    or None (with the reason on stderr) when the chain stopped elsewhere."""
+    headless = _load_bin_module("_headless_signin", "_headless_signin.py")
+    try:
+        with _local_http_client() as client:
+            flat = headless.follow_sign_in(
+                client, authorize, stop_at=redirect_uri, to_local=smoke_lib.provider_url,
+                provider=provider, login_hint=login_hint)
+    except headless.HeadlessSignInError as e:
+        print(f"Headless sign-in failed: {e}", file=sys.stderr)
+        return None
+    return {k: [v] for k, v in flat.items()}
+
+
+def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Mint a scheduler bearer/refresh token via PKCE.")
     p.add_argument("--url", default=None,
                    help="Scheduler base URL / OAUTH_ISSUER. Default: the config's "
@@ -308,10 +388,27 @@ def main() -> int:
                         "its letters carry their own emails and whoami check).")
     p.add_argument("--no-verify", action="store_true",
                    help="Skip the post-mint /v1/whoami check against the config's expected account.")
-    args = p.parse_args()
+    p.add_argument("--local", action="store_true",
+                   help="SMOKE_TARGET=local only: sign in headlessly against the local e2e "
+                        "stack's fake IdP (no browser, no listener, no smoke config).")
+    p.add_argument("--login-hint", default=None,
+                   help="--local only: the fake account to sign in as, also the expected "
+                        "account for the whoami check.")
+    args = p.parse_args(argv)
+
+    smoke_lib = None
+    if args.login_hint and not args.local:
+        print("error: --login-hint is only valid with --local.", file=sys.stderr)
+        return 2
+    if args.local:
+        smoke_lib = _load_bin_module("_smoke_lib", "_smoke_lib.py")
+        if not smoke_lib.is_local_target():
+            print("error: --local needs SMOKE_TARGET=local (the local e2e stack); "
+                  "a live mint opens the browser.", file=sys.stderr)
+            return 2
 
     config = None
-    if not args.no_config:
+    if not args.no_config and not args.local:
         config_path = Path(args.config) if args.config else _smoke_identity.config_path()
         try:
             config = load_optional_config(config_path)
@@ -324,12 +421,27 @@ def main() -> int:
         if config is not None:
             print(f"# using smoke config: {config_path}", file=sys.stderr)
 
-    try:
-        url = resolve_url(args.url, config, dict(os.environ))
-        expected_email = resolve_expected_email(config, args.provider)
-    except ValueError as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 2
+    if args.local:
+        url = smoke_lib.local_worker_origin(
+            {"SCHEDULER_URL": args.url or os.environ.get("SCHEDULER_URL", "")})
+        expected_email = args.login_hint
+    else:
+        try:
+            url = resolve_url(args.url, config, dict(os.environ))
+            expected_email = resolve_expected_email(config, args.provider)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        # The browser path never serves the local e2e stack: a sign-in there
+        # is headless (--local). On 2026-11-18 a browser sent to a local
+        # worker's /oauth/authorize followed its 302 to the real
+        # accounts.google.com. Refuse, never fall back.
+        refusal = (_smoke_identity.local_browser_refusal(
+                       "mint-token.py", os.environ, urls=(url, args.url or ""))
+                   or _smoke_identity.no_browser_refusal("mint-token.py", os.environ))
+        if refusal:
+            print(refusal, file=sys.stderr)
+            return 2
 
     base = url.rstrip("/")
     redirect_uri = f"http://localhost:{args.port}/callback"
@@ -347,20 +459,14 @@ def main() -> int:
         "provider": args.provider,
     })
 
-    server = make_callback_server(args.port, args.callback_timeout)
-
-    print(f"Opening browser for authorization (client_id={args.client_id}, provider={args.provider}).", file=sys.stderr)
-    if expected_email:
-        print(f"Log in as {expected_email} (the config's {args.provider} account).\n", file=sys.stderr)
+    if args.local:
+        print(f"Signing in headlessly (client_id={args.client_id}, provider={args.provider}"
+              f"{', as ' + expected_email if expected_email else ''}).", file=sys.stderr)
+        query = local_sign_in(authorize, redirect_uri, args.provider, args.login_hint, smoke_lib)
+        if query is None:
+            return 1
     else:
-        print(login_prompt(args.provider) + "\n", file=sys.stderr)
-    print(f"If the browser does not open, visit:\n  {authorize}\n", file=sys.stderr)
-    webbrowser.open(authorize)
-
-    # Block until the single callback request arrives (or the timeout lapses).
-    server.handle_request()
-    query: dict[str, list[str]] | None = server.query  # type: ignore[attr-defined]
-    server.server_close()
+        query = browser_sign_in(authorize, args, expected_email)
 
     if not query:
         print(no_callback_hint(args.provider, args.callback_timeout), file=sys.stderr)
@@ -379,29 +485,16 @@ def main() -> int:
         print("Callback carried no authorization code.", file=sys.stderr)
         return 1
 
-    token_body = urllib.parse.urlencode({
-        "grant_type": "authorization_code",
-        "code": code,
-        "client_id": args.client_id,
-        "redirect_uri": redirect_uri,
-        "code_verifier": verifier,
-    }).encode("ascii")
-    req = urllib.request.Request(
-        base + "/oauth/token",
-        data=token_body,
-        headers={
-            "content-type": "application/x-www-form-urlencoded",
-            # Cloudflare's Browser Integrity Check returns 1010 for the default
-            # urllib UA; any descriptive UA reaches the Worker.
-            "user-agent": "optical-mint-token/1.0",
-        },
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req) as resp:
-            tok = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        print(f"Token exchange failed ({e.code}): {e.read().decode('utf-8', 'replace')}", file=sys.stderr)
+        tok = exchange_code(base, {
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": args.client_id,
+            "redirect_uri": redirect_uri,
+            "code_verifier": verifier,
+        })
+    except TokenExchangeError as e:
+        print(str(e), file=sys.stderr)
         return 1
 
     access = tok.get("access_token")
@@ -418,7 +511,8 @@ def main() -> int:
         if got is not None:
             if not whoami_matches(got, expected_email):
                 print(
-                    f"error: minted as {got!r}, but the config expects {expected_email!r}. "
+                    f"error: minted as {got!r}, but {'--login-hint' if args.local else 'the config'} "
+                    f"expects {expected_email!r}. "
                     f"You logged in as the wrong {args.provider.capitalize()} account — re-run "
                     f"and switch accounts (account chooser or an incognito window).",
                     file=sys.stderr,
@@ -431,6 +525,25 @@ def main() -> int:
     for line in token_export_lines(access, refresh, minted_at, expected_email):
         print(line)
     return 0
+
+
+def browser_sign_in(authorize: str, args, expected_email: str | None) -> dict[str, list[str]] | None:
+    """The live path: open the browser and wait for the localhost callback."""
+    server = make_callback_server(args.port, args.callback_timeout)
+
+    print(f"Opening browser for authorization (client_id={args.client_id}, provider={args.provider}).", file=sys.stderr)
+    if expected_email:
+        print(f"Log in as {expected_email} (the config's {args.provider} account).\n", file=sys.stderr)
+    else:
+        print(login_prompt(args.provider) + "\n", file=sys.stderr)
+    print(f"If the browser does not open, visit:\n  {authorize}\n", file=sys.stderr)
+    webbrowser.open(authorize)
+
+    # Block until the single callback request arrives (or the timeout lapses).
+    server.handle_request()
+    query: dict[str, list[str]] | None = server.query  # type: ignore[attr-defined]
+    server.server_close()
+    return query
 
 
 if __name__ == "__main__":

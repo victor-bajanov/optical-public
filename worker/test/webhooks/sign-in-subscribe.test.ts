@@ -3,8 +3,10 @@ import { env } from "cloudflare:test";
 import { ensureSubscriptionOnSignIn } from "../../src/webhooks/sign-in-subscribe";
 import { MockCalendarProvider } from "../../src/providers/mock-calendar-provider";
 import { getCalendarSync } from "../../src/db/calendar-sync";
+import { upsertDiscovered } from "../../src/db/delegations";
 import { logPseudonym } from "../../src/util/log-redact";
 import type { Env } from "../../src/env";
+import { DELEGATION_TEST_ALLOWLIST } from "../fixtures/delegation-env";
 
 const TEST_ENV = { ...env, OAUTH_ISSUER: "https://scheduler.test" };
 
@@ -116,5 +118,60 @@ describe("ensureSubscriptionOnSignIn", () => {
       provider: "microsoft",
       error: "Error: ms_provider_disabled",
     });
+  });
+});
+
+// Delegated access, card T5 test 3 (plan §4.2 scenario B, §4.6): a principal
+// whose channel a delegate armed signs in. Their own route now wins, the
+// stored credential differs, so the channel is handed over: the delegate's
+// channel is stopped with the DELEGATE's credential, a new one is armed with
+// the principal's, and the sync token is nulled. The delegation stays active.
+describe("ensureSubscriptionOnSignIn — handover from a delegate-armed channel", () => {
+  const P = "exec@org";
+  const D = "asst@org";
+  const ON = { ...TEST_ENV, DELEGATION_ENABLED: "true", MEMBERSHIP_ALLOWLIST: DELEGATION_TEST_ALLOWLIST } as Env;
+
+  beforeEach(async () => {
+    for (const t of ["calendar_sync", "identity_tokens", "delegations", "users"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+    for (const s of [P, D]) {
+      await env.DB.prepare(
+        "INSERT INTO identity_tokens (account_email, refresh_token_encrypted, scopes, updated_at, provider, provider_subject) VALUES (?,?,?,?,?,?)",
+      ).bind(s, new Uint8Array([1]).buffer, "s", "2026-01-01T00:00:00Z", "google", `sub-${s}`).run();
+    }
+    await upsertDiscovered(env.DB, { owner: P, delegate: D, provider: "google", calendarTarget: P, accessRole: "writer" });
+    const fresh = new Date(Date.now() + 6 * 24 * 3600 * 1000).toISOString();
+    await env.DB.prepare(
+      "INSERT INTO calendar_sync (owner_subject, calendar_id, next_sync_token, channel_id, channel_token, channel_expires_at, channel_resource_id, channel_callback_url, credential_subject) VALUES (?, 'primary', 'sync-d', 'ch-d', 'secret', ?, 'res-d', 'https://scheduler.test/v1/webhook/google-calendar', ?)",
+    ).bind(P, fresh, D).run();
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("stops the delegate's channel with the delegate's credential and arms the principal's own", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const own = new MockCalendarProvider();
+    const viaD = new MockCalendarProvider();
+    const viaCalls: Array<[string, string]> = [];
+    await ensureSubscriptionOnSignIn(ON, P, "google", () => own, async (owner, credential) => {
+      viaCalls.push([owner, credential]);
+      return viaD;
+    });
+    expect(own.getSubscribeCallCount()).toBe(1);
+    expect(viaCalls).toEqual([[P, D]]);
+    expect(viaD.getStoppedChannels()).toEqual([{ channelId: "ch-d", resourceId: "res-d" }]);
+    const row = await getCalendarSync(env.DB, P, "primary");
+    expect(row?.channel_id).toMatch(/^mock-channel-/);
+    expect(row?.credential_subject).toBeNull();
+    expect(row?.next_sync_token).toBeNull();
+    const d = await env.DB.prepare("SELECT status FROM delegations WHERE owner_subject = ? AND delegate_subject = ?").bind(P, D).first<{ status: string }>();
+    expect(d?.status).toBe("active");
+  });
+
+  it("hands over with the flag off too (the kill switch returns the calendar to its owner)", async () => {
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const own = new MockCalendarProvider();
+    const viaD = new MockCalendarProvider();
+    await ensureSubscriptionOnSignIn({ ...TEST_ENV, DELEGATION_ENABLED: "false" } as Env, P, "google", () => own, async () => viaD);
+    expect(viaD.getStoppedChannels()).toEqual([{ channelId: "ch-d", resourceId: "res-d" }]);
+    expect((await getCalendarSync(env.DB, P, "primary"))?.credential_subject).toBeNull();
   });
 });

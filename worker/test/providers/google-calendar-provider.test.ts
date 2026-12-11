@@ -546,6 +546,27 @@ describe("GoogleCalendarProvider.queryFreeBusy", () => {
   });
 });
 
+describe("GoogleCalendarProvider.updateEvent: a meeting move (commit, group moves G9)", () => {
+  it("PATCHes the time only, so the attendee list and optical_find survive the move", async () => {
+    let captured: { method?: string; body?: string } = {};
+    const fetchFn = (async (_url: string, init: RequestInit) => {
+      captured = { method: init.method, body: init.body as string };
+      return new Response("{}", { status: 200 });
+    }) as unknown as typeof fetch;
+    const provider = new GoogleCalendarProvider({ calendarId: "primary", getAccessToken: async () => "tok", fetch: fetchFn });
+    await provider.updateEvent("evt1", { start: "2026-05-19T13:00:00.000Z", end: "2026-05-19T14:00:00.000Z" }, {
+      notifyAttendees: true,
+    });
+    // PATCH semantics: fields the body omits (attendees, extendedProperties
+    // with optical_find / optical_deployment) are kept by Google.
+    expect(captured.method).toBe("PATCH");
+    expect(JSON.parse(captured.body!)).toEqual({
+      start: { dateTime: "2026-05-19T13:00:00.000Z" },
+      end: { dateTime: "2026-05-19T14:00:00.000Z" },
+    });
+  });
+});
+
 describe("GoogleCalendarProvider.updateEvent sendUpdates", () => {
   it("updateEvent adds sendUpdates=all when notifyAttendees is true", async () => {
     let capturedUrl = "";
@@ -1000,7 +1021,7 @@ describe("GoogleCalendarProvider partial response (fields=)", () => {
     expect([...tree.keys()].sort()).toEqual(
       [
         "id", "status", "summary", "start", "end", "colorId", "transparency", "eventType",
-        "organizer", "guestsCanModify", "attendees", "extendedProperties",
+        "organizer", "guestsCanModify", "visibility", "attendees", "extendedProperties", "iCalUID",
       ].sort(),
     );
     expect([...tree.get("organizer")!.keys()].sort()).toEqual(["email", "self"]);
@@ -1066,4 +1087,29 @@ describe("GoogleCalendarProvider partial response (fields=)", () => {
       expect(projected).toEqual(full);
     }
   });
+});
+
+describe("GoogleCalendarProvider.queryFreeBusy: a whole-request failure says whether it is retryable", () => {
+  const win = { start: "2026-05-18T00:00:00Z", end: "2026-05-25T00:00:00Z" };
+  const failing = (status: number, body = "") => new GoogleCalendarProvider({
+    calendarId: "primary",
+    getAccessToken: async () => "tok",
+    fetch: (async () => new Response(body, { status })) as unknown as typeof fetch,
+  });
+  const gErr = (reason: string) => JSON.stringify({ error: { code: 403, errors: [{ domain: "usageLimits", reason }] } });
+
+  it.each([[503, ""], [500, ""], [429, ""], [403, gErr("rateLimitExceeded")], [403, gErr("userRateLimitExceeded")]])(
+    "%i %s -> retryable (says nothing about visibility)", async (status, body) => {
+      const out = await failing(status, body).queryFreeBusy(["a@x.com", "b@x.com"], win);
+      expect(out.get("a@x.com")).toStrictEqual({ error: `freebusy_http_${status}`, retryable: true });
+      expect(out.get("b@x.com")).toStrictEqual({ error: `freebusy_http_${status}`, retryable: true });
+    },
+  );
+
+  it.each([[403, gErr("insufficientPermissions")], [403, "not json"], [404, ""], [400, ""]])(
+    "%i %s -> not retryable", async (status, body) => {
+      const out = await failing(status, body).queryFreeBusy(["a@x.com"], win);
+      expect(out.get("a@x.com")).toStrictEqual({ error: `freebusy_http_${status}` });
+    },
+  );
 });

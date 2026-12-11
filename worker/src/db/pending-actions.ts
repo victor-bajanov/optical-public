@@ -13,7 +13,21 @@ export interface PendingActionRow {
   consumed_at: string | null;
   /** 0045: 'system' when the confirmation went out via the system mailer. */
   mail_channel?: string | null;
+  /** 0050: who asked for it under act-as (the delegate); NULL/absent = the
+   *  owner itself (every self row). */
+  actor_subject?: string | null;
 }
+
+/** Whose limits a row counts against (delegated access, plan §4.7): its
+ *  actor, else its owner. The live-action cap and the system-mail fallback
+ *  limit key on this, so a delegate's rows count against the delegate across
+ *  every principal they act for, and never against the principal. */
+export function capKeyOf(row: Pick<PendingActionRow, "owner_subject" | "actor_subject">): string {
+  return row.actor_subject ?? row.owner_subject;
+}
+
+/** SQL: the row (unqualified pending_actions columns) counts against `?N`. */
+const keyedOn = (n: number) => `(actor_subject = ?${n} OR (actor_subject IS NULL AND owner_subject = ?${n}))`;
 
 /** Rows expired longer than this are deleted at the next deferral (anyone's;
  *  offboard deletes a leaver's rows outright). The grace keeps an expired
@@ -23,7 +37,8 @@ export const PENDING_ACTION_PRUNE_GRACE_MS = 7 * 24 * 3600 * 1000;
 
 /** Decision K: an owner's live (unconsumed, unexpired) pending actions are
  *  capped, plan-commit mail included, so a looping agent can't flood the
- *  user's inbox. Past it a gated op answers 429 too_many_pending_actions. */
+ *  user's inbox. Past it a gated op answers 429 too_many_pending_actions.
+ *  Counted per cap key (capKeyOf): under act-as, the delegate's. */
 export const PENDING_ACTION_LIVE_CAP = 20;
 
 /** Decision K: at most this many confirmation emails per owner per rolling
@@ -72,8 +87,12 @@ export type ReserveOutcome =
   | { kind: "capped" };
 
 /** Atomically stores a new pending action unless (a) the owner already has a
- *  live one with the same op and payload, which is returned instead (dedupe:
- *  no second row, no second email), or (b) the owner is at
+ *  live one with the same op and payload asked for by the same confirmer
+ *  (actor_subject, NULL for the owner's own), which is returned instead
+ *  (dedupe: no second row, no second email). Plan accept-email markers
+ *  (PLAN_COMMIT_MAIL_OP) dedupe on payload alone: theirs names the recipient
+ *  (`to`) whenever it isn't the owner (confirm/plan-mail.ts). Or (b) the
+ *  row's cap key (capKeyOf: the actor under act-as, else the owner) is at
  *  PENDING_ACTION_LIVE_CAP live actions. One INSERT … SELECT … WHERE, so
  *  concurrent identical requests can't both insert (D1 runs statements one at
  *  a time). `payload` must be canonical JSON for (a) to match. */
@@ -85,42 +104,48 @@ export async function reservePendingAction(
   const iso = now.toISOString();
   const r = await db
     .prepare(
-      `INSERT INTO pending_actions (id, owner_subject, op, payload, summary, created_at, expires_at, consumed_at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL
+      `INSERT INTO pending_actions (id, owner_subject, op, payload, summary, created_at, expires_at, consumed_at, actor_subject)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?10
         WHERE NOT EXISTS (SELECT 1 FROM pending_actions
                            WHERE owner_subject = ?2 AND op = ?3 AND payload = ?4
+                             AND (op = ?12 OR actor_subject IS ?10)
                              AND consumed_at IS NULL AND expires_at > ?8)
           AND (SELECT COUNT(*) FROM pending_actions
-                WHERE owner_subject = ?2 AND consumed_at IS NULL AND expires_at > ?8) < ?9`,
+                WHERE ${keyedOn(11)} AND consumed_at IS NULL AND expires_at > ?8) < ?9`,
     )
-    .bind(row.id, row.owner_subject, row.op, row.payload, row.summary, row.created_at, row.expires_at, iso, PENDING_ACTION_LIVE_CAP)
+    .bind(
+      row.id, row.owner_subject, row.op, row.payload, row.summary, row.created_at, row.expires_at, iso, PENDING_ACTION_LIVE_CAP,
+      row.actor_subject ?? null, capKeyOf(row), PLAN_COMMIT_MAIL_OP,
+    )
     .run();
   if ((r.meta.changes ?? 0) === 1) return { kind: "created" };
   const existing = await db
     .prepare(
-      `SELECT * FROM pending_actions WHERE owner_subject = ? AND op = ? AND payload = ?
-         AND consumed_at IS NULL AND expires_at > ? ORDER BY created_at LIMIT 1`,
+      `SELECT * FROM pending_actions WHERE owner_subject = ?1 AND op = ?2 AND payload = ?3
+         AND (op = ?6 OR actor_subject IS ?5)
+         AND consumed_at IS NULL AND expires_at > ?4 ORDER BY created_at LIMIT 1`,
     )
-    .bind(row.owner_subject, row.op, row.payload, iso)
+    .bind(row.owner_subject, row.op, row.payload, iso, row.actor_subject ?? null, PLAN_COMMIT_MAIL_OP)
     .first<PendingActionRow>();
   return existing ? { kind: "existing", row: existing } : { kind: "capped" };
 }
 
-/** Claims one of the owner's system-mailer fallback sends for row `id`
+/** Claims one of the cap key's system-mailer fallback sends for row `id`
  *  (marks it mail_channel='system') if fewer than SYSTEM_FALLBACK_DAILY_LIMIT
- *  of their rows were system-mailed in the last 24 h. Atomic, like the
- *  reserve. Consumed rows still count (their mail was sent); a row deleted
- *  because its send failed does not. */
-export async function claimSystemFallback(db: D1Database, id: string, owner: string, now: Date): Promise<boolean> {
+ *  of the rows counting against that key (capKeyOf: the actor under act-as,
+ *  else the owner) were system-mailed in the last 24 h; `key` must be row
+ *  `id`'s own. Atomic, like the reserve. Consumed rows still count (their
+ *  mail was sent); a row deleted because its send failed does not. */
+export async function claimSystemFallback(db: D1Database, id: string, key: string, now: Date): Promise<boolean> {
   const since = new Date(now.getTime() - SYSTEM_FALLBACK_WINDOW_MS).toISOString();
   const r = await db
     .prepare(
       `UPDATE pending_actions SET mail_channel = 'system'
-        WHERE id = ?1 AND owner_subject = ?2
+        WHERE id = ?1 AND ${keyedOn(2)}
           AND (SELECT COUNT(*) FROM pending_actions
-                WHERE owner_subject = ?2 AND mail_channel = 'system' AND created_at > ?3) < ?4`,
+                WHERE ${keyedOn(2)} AND mail_channel = 'system' AND created_at > ?3) < ?4`,
     )
-    .bind(id, owner, since, SYSTEM_FALLBACK_DAILY_LIMIT)
+    .bind(id, key, since, SYSTEM_FALLBACK_DAILY_LIMIT)
     .run();
   return (r.meta.changes ?? 0) === 1;
 }

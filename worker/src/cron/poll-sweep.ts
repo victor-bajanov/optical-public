@@ -29,6 +29,7 @@ import { hashToken } from "../auth/tokens";
 import { hashingKey } from "../auth/crypto-keys";
 import { isActiveMember } from "../auth/membership";
 import { ownerNotificationEmail } from "../db/owner-email";
+import { inviteeTokenExpiry } from "../polls/invitee-token";
 
 // T9's booking module (worker/src/polls/booking.ts) is a parallel Wave-2 task
 // and may not exist yet in a given worktree — this file deliberately never
@@ -79,9 +80,9 @@ const MIN_NUDGE_AGE_MS = 6 * 60 * 60 * 1000;
  *  ttlSeconds contract signCapabilityWithEnv expects). Re-issuing invalidates
  *  the invitee's previous link by design — see resolveInvitee's comment. */
 async function mintAndStoreInviteeUrl(env: Env, poll: Poll, invitee: PollInvitee, now: Date): Promise<string> {
-  const ttlSeconds = Math.max(1, Math.round((Date.parse(poll.deadlineUtc) - now.getTime()) / 1000)) + 7 * 86_400;
+  const expiresAt = inviteeTokenExpiry(poll.deadlineUtc, now);
   const token = await signCapabilityWithEnv(
-    { purpose: "poll-response", pollId: poll.id, inviteeId: invitee.id, subject: poll.subject, ttlSeconds },
+    { purpose: "poll-response", pollId: poll.id, inviteeId: invitee.id, subject: poll.subject, expiresAt },
     env,
   );
   await setInviteeTokenHash(env.DB, invitee.id, await hashToken(token, hashingKey(env)));

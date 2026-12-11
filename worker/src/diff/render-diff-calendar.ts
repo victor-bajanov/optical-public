@@ -1,4 +1,4 @@
-import type { ReplanEmailModel, DayView, TimelineEntry, EntryRole } from "./email-model";
+import { unresolvedClashTitle, type ReplanEmailModel, type DayView, type TimelineEntry, type EntryRole } from "./email-model";
 import { formatLocalTime, formatLocalDate } from "./format-local";
 import { escText as esc } from "../util/html-escape";
 
@@ -53,7 +53,28 @@ const WARNING_HUMANIZERS: Record<string, (summary: string) => string> = {
 // entry must never itself end in a bare `: <snake_case>` tail.
 const PREFIX_CODES = ["must_include_meeting_with_dropped_task"];
 
-export function humanizeWarning(raw: string): string {
+export interface HumanizeOpts {
+  /** The model's meetingFindRemedy: the clash remedy may name the assistant. */
+  meetingFind?: boolean;
+}
+
+/** G-D18: an unresolved clash names the meeting, says no time this week works
+ *  for everyone, and gives the remedy. An assistant can rebook it only with
+ *  the meeting find (MEETING_FIND_ENABLED), so without it the remedy is the
+ *  user's own. */
+export function unresolvedClashRemedy(meetingFind: boolean): string {
+  return meetingFind
+    ? "Book it again in another week with the same people and cancel this one, or ask your assistant to."
+    : "Book it again in another week and cancel this one.";
+}
+
+function unresolvedClashCopy(summary: string, meetingFind: boolean): string {
+  return `“${summary}” is an unresolved clash: no time this week works for everyone. ${unresolvedClashRemedy(meetingFind)}`;
+}
+
+export function humanizeWarning(raw: string, opts: HumanizeOpts = {}): string {
+  const clash = unresolvedClashTitle(raw);
+  if (clash !== null) return unresolvedClashCopy(clash, opts.meetingFind === true);
   const tail = raw.match(/^(.+): ([a-z0-9_]+)$/);
   if (tail) {
     const h = WARNING_HUMANIZERS[tail[2]!];
@@ -65,18 +86,24 @@ export function humanizeWarning(raw: string): string {
   return raw;
 }
 
+const humanizeOpts = (model: ReplanEmailModel): HumanizeOpts => ({ meetingFind: model.meetingFindRemedy === true });
+
+// A plan with nothing to accept (the empty-diff unresolved-clash notice,
+// G-D18) has no "accept" to come before.
+const warningsHeading = (model: ReplanEmailModel): string => (model.isEmpty ? "Needs your attention" : "Before you accept");
+
 function warningsBlock(model: ReplanEmailModel): string {
   // Tolerate snapshots persisted before warnings existed (render_snapshot is
   // deserialized JSON; an older row has no `warnings` key).
   const warnings = model.warnings ?? [];
   if (warnings.length === 0) return "";
   const items = warnings
-    .map((w) => `<li style="font-size:13px;color:#8a4b00;margin-bottom:4px">${esc(humanizeWarning(w))}</li>`)
+    .map((w) => `<li style="font-size:13px;color:#8a4b00;margin-bottom:4px">${esc(humanizeWarning(w, humanizeOpts(model)))}</li>`)
     .join("");
   return (
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-bottom:16px"><tr>` +
     `<td style="border-left:3px solid #f9ab00;background:#fef7e0;border-radius:5px;padding:10px 14px">` +
-    `<div style="font-size:13px;color:#8a4b00;font-weight:600">Before you accept</div>` +
+    `<div style="font-size:13px;color:#8a4b00;font-weight:600">${warningsHeading(model)}</div>` +
     `<ul style="margin:6px 0 0;padding-left:20px">${items}</ul>` +
     `</td></tr></table>`
   );
@@ -133,8 +160,8 @@ export function renderDiffCalendarHtml(model: ReplanEmailModel): string {
 function warningsPlaintext(model: ReplanEmailModel): string[] {
   const warnings = model.warnings ?? [];
   if (warnings.length === 0) return [];
-  const lines = ["Before you accept:"];
-  for (const w of warnings) lines.push(`  - ${humanizeWarning(w)}`);
+  const lines = [`${warningsHeading(model)}:`];
+  for (const w of warnings) lines.push(`  - ${humanizeWarning(w, humanizeOpts(model))}`);
   lines.push("");
   return lines;
 }

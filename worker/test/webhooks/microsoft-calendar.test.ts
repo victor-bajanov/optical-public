@@ -6,7 +6,12 @@ import { mountMicrosoftCalendarWebhookRoute } from "../../src/webhooks/microsoft
 import { MockCalendarProvider } from "../../src/providers/mock-calendar-provider";
 import { getCalendarSync } from "../../src/db/calendar-sync";
 import type { CalendarProvider } from "../../src/providers/calendar-provider";
+import { DELEGATION_SCOPES } from "../../src/auth/delegation-scopes";
+import { upsertUser } from "../../src/db/users";
+import { upsertDiscovered } from "../../src/db/delegations";
+import { storeIdentityTokens } from "../../src/auth/identity-store";
 import type { NotificationProvider } from "../../src/providers/notification-provider";
+import { DELEGATION_TEST_ALLOWLIST } from "../fixtures/delegation-env";
 
 type TestEnv = typeof env;
 type Vars = { calendarProvider: CalendarProvider; notificationProvider: NotificationProvider };
@@ -440,6 +445,11 @@ describe("POST /v1/webhook/microsoft-calendar", () => {
 
   it("a missed lifecycle event both re-ensures the subscription AND triggers a replan", async () => {
     const farFuture = new Date(Date.now() + 6 * 24 * 3600 * 1000).toISOString();
+    // The owner's Microsoft grant: the route (not the webhook path) picks
+    // the provider and callback.
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO identity_tokens (account_email, refresh_token_encrypted, scopes, updated_at, provider, provider_subject) VALUES (?,?,?,?,?,?)",
+    ).bind("primary", new Uint8Array([1]).buffer, "s", "2026-01-01T00:00:00Z", "microsoft", "sub-primary").run();
     await env.DB.prepare(
       "INSERT INTO calendar_sync (owner_subject, calendar_id, next_sync_token, channel_id, channel_token, channel_expires_at, channel_resource_id, channel_callback_url) VALUES ('primary', 'primary', 'tok', 'sub-1', 'right', ?, 'res-1', 'https://scheduler.test/v1/webhook/microsoft-calendar')",
     ).bind(farFuture).run();
@@ -472,6 +482,9 @@ describe("POST /v1/webhook/microsoft-calendar", () => {
 describe("POST /v1/webhook/microsoft-calendar — delisted owner (card C)", () => {
   beforeEach(async () => {
     await env.DB.prepare("DELETE FROM calendar_sync").run();
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO identity_tokens (account_email, refresh_token_encrypted, scopes, updated_at, provider, provider_subject) VALUES (?,?,?,?,?,?)",
+    ).bind("owner@org", new Uint8Array([1]).buffer, "s", "2026-01-01T00:00:00Z", "microsoft", "sub-owner").run();
     const farFuture = new Date(Date.now() + 6 * 24 * 3600 * 1000).toISOString();
     await env.DB.prepare(
       "INSERT INTO calendar_sync (owner_subject, calendar_id, next_sync_token, channel_id, channel_token, channel_expires_at, channel_resource_id, channel_callback_url) VALUES ('owner@org', 'primary', 'tok', 'sub-1', 'right', ?, 'res-1', 'https://scheduler.test/v1/webhook/microsoft-calendar')",
@@ -509,5 +522,96 @@ describe("POST /v1/webhook/microsoft-calendar — delisted owner (card C)", () =
     const { res, cal } = await postLifecycle("owner@org");
     expect(res.status).toBe(202);
     expect(cal.getSubscribeCallCount()).toBe(1);
+  });
+});
+
+// Delegated access, card T5 (plan §4.6, carry-forward 2): the lifecycle
+// re-ensure of a subscription a delegate armed for a principal holding no
+// grant goes through the principal's credential ROUTE (the delegate), not
+// the principal's own grant (which doesn't exist): the subscription is
+// renewed in place with the delegate's credential and stays recorded as the
+// delegate's.
+describe("POST /v1/webhook/microsoft-calendar — delegated route lifecycle (card T5)", () => {
+  const P = "exec@org";
+  const D = "asst@org";
+  const MS_DELEGATION = ["Calendars.ReadWrite", ...DELEGATION_SCOPES.microsoft].join(" ");
+  const MS_ON = {
+    ...env, DELEGATION_ENABLED: "true", MEMBERSHIP_ALLOWLIST: DELEGATION_TEST_ALLOWLIST, MS_PROVIDER_ENABLED: "true", MICROSOFT_OAUTH_CLIENT_ID: "x", MICROSOFT_OAUTH_CLIENT_SECRET: "y",
+  } as unknown as TestEnv;
+
+  beforeEach(async () => {
+    for (const t of ["calendar_sync", "identity_tokens", "delegations", "users"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+    await upsertUser(env.DB, P);
+    await upsertUser(env.DB, D);
+    await storeIdentityTokens(MS_ON as never, D, { refreshToken: "r", accessToken: "a", expiresIn: 3600, scope: MS_DELEGATION }, "microsoft", `sub-${D}`);
+    await upsertDiscovered(env.DB, { owner: P, delegate: D, provider: "microsoft", calendarTarget: P, accessRole: "write" });
+    const farFuture = new Date(Date.now() + 2 * 24 * 3600 * 1000).toISOString();
+    await env.DB.prepare(
+      "INSERT INTO calendar_sync (owner_subject, calendar_id, next_sync_token, channel_id, channel_token, channel_expires_at, channel_resource_id, channel_callback_url, credential_subject) VALUES (?, 'primary', 'tok', 'sub-d', 'right', ?, '', 'https://scheduler.test/v1/webhook/microsoft-calendar', ?)",
+    ).bind(P, farFuture, D).run();
+  });
+
+  it("renews the delegate-armed subscription in place through the delegate's route", async () => {
+    // A weekday, so the weekly forced rotate doesn't apply.
+    vi.useFakeTimers({ now: new Date("2026-11-04T12:00:00Z"), toFake: ["Date"] });
+    try {
+      const cal = new MockCalendarProvider({ supportsRenew: true });
+      const { namespace } = fakeCoordinator();
+      const res = await makeApp(cal).request(
+        "/v1/webhook/microsoft-calendar",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ value: [{ subscriptionId: "sub-d", lifecycleEvent: "reauthorizationRequired", clientState: "right" }] }),
+        },
+        { ...MS_ON, RESOLVE_COORDINATOR: namespace },
+      );
+      expect(res.status).toBe(202);
+      expect(cal.renewedChannelIds).toEqual(["sub-d"]);
+      expect(cal.getSubscribeCallCount()).toBe(0);
+      const row = await getCalendarSync(env.DB, P, "primary");
+      expect(row?.channel_id).toBe("sub-d");
+      expect(row?.credential_subject).toBe(D);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// Fix list item 1: the lifecycle re-ensure lets the ROUTE pick the provider.
+// A principal who now signs in with Google, whose subscription a Microsoft
+// delegate armed, is handed over to their own Google channel: Google
+// callback, credential back to the owner (NULL).
+describe("POST /v1/webhook/microsoft-calendar — lifecycle on a route of another provider (card T5)", () => {
+  const P = "exec@org";
+  const D = "asst@org";
+  beforeEach(async () => {
+    for (const t of ["calendar_sync", "identity_tokens", "delegations", "users"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+    await env.DB.prepare(
+      "INSERT INTO identity_tokens (account_email, refresh_token_encrypted, scopes, updated_at, provider, provider_subject) VALUES (?,?,?,?,?,?)",
+    ).bind(P, new Uint8Array([1]).buffer, "s", "2026-01-01T00:00:00Z", "google", "sub-p").run();
+    const farFuture = new Date(Date.now() + 6 * 24 * 3600 * 1000).toISOString();
+    await env.DB.prepare(
+      "INSERT INTO calendar_sync (owner_subject, calendar_id, next_sync_token, channel_id, channel_token, channel_expires_at, channel_resource_id, channel_callback_url, credential_subject) VALUES (?, 'primary', 'tok', 'sub-d', 'right', ?, '', 'https://scheduler.test/v1/webhook/microsoft-calendar', ?)",
+    ).bind(P, farFuture, D).run();
+  });
+
+  it("re-arms on the Google callback with the owner's own credential", async () => {
+    const cal = new MockCalendarProvider();
+    const { namespace } = fakeCoordinator();
+    const res = await makeApp(cal).request(
+      "/v1/webhook/microsoft-calendar",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ value: [{ subscriptionId: "sub-d", lifecycleEvent: "reauthorizationRequired", clientState: "right" }] }),
+      },
+      { ...env, MS_PROVIDER_ENABLED: "false", RESOLVE_COORDINATOR: namespace },
+    );
+    expect(res.status).toBe(202);
+    const row = await getCalendarSync(env.DB, P, "primary");
+    expect(row?.channel_id).toMatch(/^mock-channel-/);
+    expect(row?.channel_callback_url).toBe("https://scheduler.test/v1/webhook/google-calendar");
+    expect(row?.credential_subject).toBeNull();
   });
 });

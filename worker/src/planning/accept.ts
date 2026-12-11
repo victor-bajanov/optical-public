@@ -3,18 +3,48 @@ import type { Env } from "../env";
 import type { AppVariables } from "../index-providers";
 import { defaultCalendarProvider } from "../index-providers";
 import { requireBearer } from "../middleware/auth-bearer";
+import { requireSubject } from "../middleware/require-subject";
+import { requireWriteScope } from "../middleware/owner-gate";
+import { requireWriteBudget } from "../middleware/write-limit";
 import { verifyCapabilityWithEnv } from "../auth/capability";
 import { confirmationRequired, isForeignFetchSite } from "../confirm/gate";
-import { isActiveMember } from "../auth/membership";
+import { isActiveMember, isActiveParty } from "../auth/membership";
 import { acceptLinkAnchorHolds } from "../auth/identity-rebind";
-import { COMMIT_IN_PROGRESS_409, checkPlanCommittable, commitPlan, keepCommitAlive, type CommitResult } from "./commit";
+import { COMMIT_IN_PROGRESS_409, checkPlanCommittable, commitOptionsFor, commitPlan, keepCommitAlive, type CommitResult } from "./commit";
 import { deferPlanCommit, planConfirmResponses } from "./commit-confirm";
 import { getCommittedPlansForSubject, getPendingPlansForSubject, getProposedPlan, planProducedInTz, type ProposedPlanRow } from "./proposed-plans";
 import type { ReplanEmailModel } from "../diff/email-model";
+import { redactPrivate } from "../diff/redact-snapshot";
+import { viewerSeesPrivate } from "../delegations/private-access";
+
+/** Decision 37: the snapshot as the link's reader may see it. A link minted
+ *  for a delegate (actor claim) shows the owner's private events only when
+ *  the owner's sharing gives that delegate private-event access; an
+ *  owner-addressed link only while the mail could not have gone through a
+ *  delegate's mailbox (viewerSeesPrivate). Otherwise they read "Busy". */
+async function modelForReader(env: Env, owner: string, actor: string | undefined, model: ReplanEmailModel): Promise<ReplanEmailModel> {
+  return (await viewerSeesPrivate(env, owner, actor)) ? model : (redactPrivate(model) as ReplanEmailModel);
+}
 import { renderConfirmPage, renderAcceptedPage, renderNoticePage, renderErrorPage, type WeekTab } from "../web/accept-page";
 import { formatLocalDate } from "../diff/format-local";
 import { localWeekWindow } from "./datetime";
 import { getHomeTz, bumpLastSeenBestEffort } from "../db/users";
+import { delegationEnabled } from "../auth/credential-route";
+import { getDelegation } from "../db/delegations";
+import { writeAudit } from "../db/audit";
+import { ownerNotificationEmail } from "../db/owner-email";
+import type { AcceptCapabilityClaims } from "../auth/capability";
+
+/** Delegated access: a link a delegate's gated commit mailed to the delegate
+ *  (claims.actor) works only while DELEGATION_ENABLED is on, that delegation
+ *  is active, and the delegate is an active member. Any failure is answered
+ *  as an invalid link. A link without an actor is unaffected. */
+async function acceptActorHolds(env: Env, claims: AcceptCapabilityClaims): Promise<boolean> {
+  if (claims.actor === undefined) return true;
+  if (!delegationEnabled(env)) return false;
+  if ((await getDelegation(env.DB, claims.subject, claims.actor))?.status !== "active") return false;
+  return isActiveParty(env, claims.actor, "accept_link");
+}
 import { D } from "../schema/descriptions";
 
 /** Local-calendar-week identity: the Monday-00:00 instant (in `tz`, the
@@ -130,6 +160,8 @@ export function mountAcceptRoute(v1: OpenAPIHono<{ Bindings: Env; Variables: App
     // The token's verified window claim (capability path only) — used to resolve
     // the superseded hash's week when the form carries no ws/we.
     let capWindow: { start: string; end: string } | undefined;
+    // Delegated access: the delegate a capability link was mailed to.
+    let capActor: string | undefined;
     const isBearerPath = !c.req.header("content-type")?.includes("application/x-www-form-urlencoded") && !c.req.query("t");
     const form = await c.req.parseBody().catch(() => ({} as Record<string, unknown>));
     const cap = typeof form.t === "string" ? form.t : c.req.query("t");
@@ -158,8 +190,10 @@ export function mountAcceptRoute(v1: OpenAPIHono<{ Bindings: Env; Variables: App
       if (!(await isActiveMember(c.env, claims.subject, "accept_link"))) {
         return c.json({ error: "invalid_token" }, 401);
       }
+      if (!(await acceptActorHolds(c.env, claims))) return c.json({ error: "invalid_token" }, 401);
       subject = claims.subject;
       capWindow = claims.window;
+      capActor = claims.actor;
       // O10a: submitting the emailed accept form is real use (whatever the
       // commit outcome), so it keeps the account clear of the retention sweep.
       // Only this POST counts, never the GET confirm page: mail link scanners
@@ -169,7 +203,19 @@ export function mountAcceptRoute(v1: OpenAPIHono<{ Bindings: Env; Variables: App
     } else {
       const r = await requireBearer(c as any, async () => undefined as any);
       if (r) return r as any;
-      subject = c.get("subject" as never) as string | undefined;
+      const denied = await requireWriteScope(c as any); // SR-01
+      if (denied) return denied as any;
+      const limited = await requireWriteBudget(c as any); // SR-02, as requireOwner
+      if (limited) return limited as any;
+      // A subject-less bearer stays 401 invalid_token (below). Otherwise the
+      // owner is resolved like every /v1 op: the bearer's subject, or the
+      // owner an Optical-On-Behalf-Of header names (delegated access §4.4,
+      // with owner_required, the act-as refusals and the acted_for audit).
+      if (c.get("subject" as never)) {
+        const gate = await requireSubject(c as any, async () => undefined as any);
+        if (gate) return gate as any;
+        subject = c.var.ownerSubject;
+      }
     }
     if (!subject) return c.json({ error: "invalid_token" }, 401);
 
@@ -193,17 +239,21 @@ export function mountAcceptRoute(v1: OpenAPIHono<{ Bindings: Env; Variables: App
       if (check.ok) return deferPlanCommit(c, check.plan, subject, "acceptPlan") as any;
       result = check.result;
     } else {
-      const cal = c.var.calendarProvider ?? await defaultCalendarProvider(c.env, subject);
+      // SR-51: carried by the actor's own credential: the bearer's actor, or
+      // the delegate an emailed link was minted for (its actor claim, checked
+      // live by acceptActorHolds); a link without one is the owner's own.
+      const cal = c.var.calendarProvider ?? await defaultCalendarProvider(c.env, subject, undefined, { actor: cap ? capActor : c.var.actorSubject });
       // Commit EXACTLY the hash in the path — never pre-resolve "latest". A vanished
       // hash surfaces below as 409, so a stale link can never silently apply a
       // different plan.
-      result = await keepCommitAlive(c, commitPlan(c.env.DB, cal, pathHash, subject, {
-        createColorId: c.env.CREATE_COLOR_ID,
-        currentTz,
-      }));
+      result = await keepCommitAlive(c, commitPlan(c.env.DB, cal, pathHash, subject, commitOptionsFor(c.env, currentTz)));
     }
 
     if (result.status === 200) {
+      if (capActor) {
+        // The delegate's confirmed commit on the owner (invariant 11).
+        await writeAudit(c.env.DB, { subject, actor: capActor, action: "acted_for", table_name: "acceptPlan", source: "api" });
+      }
       if (wantsJson) return c.json({ ok: true }, 200);
       // Other weeks may still be waiting — offer them right on the accepted page.
       // "Other" means other CALENDAR WEEKS: a leftover sibling window of the
@@ -258,13 +308,14 @@ export function mountAcceptRoute(v1: OpenAPIHono<{ Bindings: Env; Variables: App
       const model = (windowPlan?.render_snapshot as ReplanEmailModel | null) ?? null;
       if (windowPlan && model && !model.isEmpty && cap) {
         return c.html(renderConfirmPage({
-          model,
+          model: await modelForReader(c.env, subject, capActor, model),
           action: `/v1/plans/${encodeURIComponent(windowPlan.plan_hash)}/accept`,
           capToken: cap,
           banner: COPY.supersededWhileOpen,
           weekTabs: weekTabsFor(windows, cap, tz, windowPlan.plan_hash),
           windowStart: windowPlan.window_start ?? "",
           windowEnd: windowPlan.window_end ?? "",
+          ...(capActor ? { forOwner: await ownerNotificationEmail(c.env.DB, subject) } : {}),
         }), 409);
       }
       // Superseded but nothing to re-show (no identifiable week, or its plan has
@@ -304,7 +355,7 @@ export function mountAcceptRoute(v1: OpenAPIHono<{ Bindings: Env; Variables: App
     const claims = cap ? await verifyCapabilityWithEnv(cap, c.env) : null;
     if (
       !claims || claims.purpose !== "accept" || !(await acceptLinkAnchorHolds(c.env, claims)) ||
-      !(await isActiveMember(c.env, claims.subject, "accept_link"))
+      !(await isActiveMember(c.env, claims.subject, "accept_link")) || !(await acceptActorHolds(c.env, claims))
     ) {
       return c.html(renderErrorPage(COPY.invalidLink), 400);
     }
@@ -368,9 +419,11 @@ export function mountAcceptRoute(v1: OpenAPIHono<{ Bindings: Env; Variables: App
     }
     const banner = plan.plan_hash !== claims.planHash ? COPY.staleEmail : undefined;
     const action = `/v1/plans/${encodeURIComponent(plan.plan_hash)}/accept`;
+    const forOwner = claims.actor ? await ownerNotificationEmail(c.env.DB, claims.subject) : undefined;
     return c.html(renderConfirmPage({
-      model, action, capToken: cap, banner, weekTabs,
+      model: await modelForReader(c.env, claims.subject, claims.actor, model), action, capToken: cap, banner, weekTabs,
       windowStart: plan.window_start ?? "", windowEnd: plan.window_end ?? "",
+      ...(forOwner ? { forOwner } : {}),
     }), 200);
   });
 }

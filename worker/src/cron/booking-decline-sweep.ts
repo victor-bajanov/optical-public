@@ -8,10 +8,10 @@
 // BOOKING_PAGE_ENABLED — see scheduled-entry.ts for the master-switch gate.
 import type { Env } from "../env";
 import { parseEnvNumberWithFloor } from "../util/env-parse";
-import type { CalendarProvider } from "../providers/calendar-provider";
+import { CalendarAccessDeniedError, type CalendarProvider, type DelegatedPair } from "../providers/calendar-provider";
 import type { NotificationProvider, PollEmail } from "../providers/notification-provider";
 import type { CalendarEvent } from "../providers/types";
-import { defaultCalendarProvider, defaultNotificationProvider } from "../index-providers";
+import { defaultProviders } from "../index-providers";
 import {
   listCancelPendingDue,
   markCancelled,
@@ -22,6 +22,9 @@ import { getHomeTz } from "../db/users";
 import { isAllDeclined } from "../booking/decline-cancel";
 import { isActiveMember } from "../auth/membership";
 import { ownerNotificationEmail } from "../db/owner-email";
+import { delegationEnabled } from "../auth/credential-route";
+import { principalRoute } from "../webhooks/principal-subscription";
+import { handleDelegatedDenial, type AccessDeniedVerdict } from "../delegations/access-denied";
 import {
   renderBookingDeclineCancelledEmail,
   renderBookingDeclineCancelledOwnerEmail,
@@ -65,9 +68,33 @@ export interface BookingDeclineSweepResult {
   // from `failed` rather than overloading that counter.
   skippedOwners: number;
   skippedRows: number;
+  // Delegated access (plan §4.3, invariant 4): rows of a principal read
+  // through a delegate's credential that this tick could not decide (the
+  // event was missing or access was denied, and a re-verify did not show
+  // the delegate can still write the calendar). Left exactly as found.
+  deferred: number;
 }
 
-type RowOutcome = "cancelled" | "cleared" | "closed_quietly" | "aborted";
+type RowOutcome = "cancelled" | "cleared" | "closed_quietly" | "aborted" | "deferred";
+
+/** Under a delegated route: the pair the owner's calendar was built for,
+ *  and the one handler a denial goes to (delegations/access-denied.ts
+ *  handleDelegatedDenial). Null under an own route. */
+type DelegatedReverify = {
+  pair: DelegatedPair;
+  handle(err: unknown): Promise<AccessDeniedVerdict | null>;
+} | null;
+
+/** The row's outcome after a denial on one of its calls. Still writable: the
+ *  denial was about this one event (a private item, someone else's meeting),
+ *  so this row fails and the owner's other rows still run. A verdict that
+ *  isn't (lost, unverified, no row): the owner is deferred. Not a delegated
+ *  denial at all: rethrown, as before. */
+async function afterDenial(reverify: DelegatedReverify, e: unknown): Promise<"deferred"> {
+  const verdict = reverify ? await reverify.handle(e) : null;
+  if (verdict === null || verdict === "still_writable") throw e;
+  return "deferred";
+}
 
 async function sweepOneRow(
   db: D1Database,
@@ -78,9 +105,24 @@ async function sweepOneRow(
   owner: string,
   row: CancelPendingRow,
   now: Date,
+  reverify: DelegatedReverify = null,
 ): Promise<RowOutcome> {
   const nowIso = now.toISOString();
-  const event = await cal.getEvent(row.google_event_id);
+  let event: CalendarEvent | null;
+  try {
+    event = await cal.getEvent(row.google_event_id);
+  } catch (e) {
+    return afterDenial(reverify, e);
+  }
+
+  // Under a delegated route a missing event is ambiguous: once the share is
+  // gone the provider answers 404 for every event of the calendar. Only a
+  // re-verify that says the delegate can still write it means the owner
+  // really deleted the event; anything else leaves the row for a later tick.
+  if (event === null && reverify) {
+    const missing = new CalendarAccessDeniedError(404, "event_not_found", reverify.pair);
+    if ((await reverify.handle(missing)) !== "still_writable") return "deferred";
+  }
 
   // Gone, or Google's own "cancelled" shape (which may carry empty-string
   // start/end and no attendees — MUST be checked before any date/attendee
@@ -123,7 +165,11 @@ async function sweepOneRow(
   // Fire. Delete BEFORE the CAS: a crash between the two self-heals on the
   // next tick via the "event gone" branch above — only the emails would be
   // lost, never a live event left standing while the row reads 'cancelled'.
-  await cal.deleteEvent(row.google_event_id, { notifyAttendees: true });
+  try {
+    await cal.deleteEvent(row.google_event_id, { notifyAttendees: true });
+  } catch (e) {
+    return afterDenial(reverify, e);
+  }
   const won = await markCancelled(db, row.id, nowIso);
   if (!won) {
     // Something else closed this row out between our re-verify and our own
@@ -180,9 +226,6 @@ export async function runBookingDeclineSweep(
   now: Date,
   deps: BookingDeclineSweepDeps = {},
 ): Promise<BookingDeclineSweepResult> {
-  const makeCalendar = deps.makeCalendar ?? ((subject: string) => defaultCalendarProvider(env, subject));
-  const makeNotification = deps.makeNotification ?? ((subject: string) => defaultNotificationProvider(env, subject));
-
   const cutoffIso = new Date(now.getTime() - graceMinutes(env) * 60_000).toISOString();
   const rows = await listCancelPendingDue(env.DB, cutoffIso);
 
@@ -204,6 +247,7 @@ export async function runBookingDeclineSweep(
   let failed = 0;
   let skippedOwners = 0;
   let skippedRows = 0;
+  let deferred = 0;
 
   for (const [owner, ownerRows] of byOwner) {
     // Card C: a delisted-but-not-offboarded owner's rows are left exactly as
@@ -215,11 +259,18 @@ export async function runBookingDeclineSweep(
       skippedRows += ownerRows.length;
       continue;
     }
+    // Delegated access: the principal's calendar is read through a
+    // delegate's credential (DELEGATION_ENABLED only; flag off nothing is
+    // read here). The route is resolved once and both providers are built
+    // for it; no route at all builds today's own providers, which fail at
+    // the token fetch.
+    const route = delegationEnabled(env) ? await principalRoute(env, owner).catch(() => null) : null;
     let cal: CalendarProvider;
     let notify: NotificationProvider;
     try {
-      cal = await makeCalendar(owner);
-      notify = await makeNotification(owner);
+      const built = deps.makeCalendar && deps.makeNotification ? null : await defaultProviders(env, owner, route ?? undefined);
+      cal = deps.makeCalendar ? await deps.makeCalendar(owner) : built!.calendar;
+      notify = deps.makeNotification ? await deps.makeNotification(owner) : built!.notification;
     } catch (e) {
       // A per-owner provider construction failure (e.g. MS_PROVIDER_ENABLED
       // flipped off mid-sweep, or a transient D1 error resolving the
@@ -235,14 +286,28 @@ export async function runBookingDeclineSweep(
       });
       continue;
     }
+    // Once one row is deferred, the owner's remaining rows wait for a later
+    // tick too: the same route would answer the same way.
+    const reverify: DelegatedReverify = route?.kind === "delegated"
+      ? { pair: { principal: owner, delegate: route.credentialSubject }, handle: (err) => handleDelegatedDenial(env, err, { now }) }
+      : null;
+    let ownerDeferred = false;
     for (const row of ownerRows) {
       checked += 1;
+      if (ownerDeferred) {
+        deferred += 1;
+        continue;
+      }
       try {
-        const outcome = await sweepOneRow(env.DB, env.SCHEDULER_TZ, cal, notify, env.OAUTH_ISSUER, owner, row, now);
+        const outcome = await sweepOneRow(env.DB, env.SCHEDULER_TZ, cal, notify, env.OAUTH_ISSUER, owner, row, now, reverify);
         if (outcome === "cancelled") cancelled += 1;
         else if (outcome === "cleared") cleared += 1;
         else if (outcome === "closed_quietly") closedQuietly += 1;
         else if (outcome === "aborted") aborted += 1;
+        else if (outcome === "deferred") {
+          deferred += 1;
+          ownerDeferred = true;
+        }
       } catch (e) {
         failed += 1;
         // Booking id only — never an address (repo logging rule R1-F6).
@@ -251,7 +316,7 @@ export async function runBookingDeclineSweep(
     }
   }
 
-  const summary = { checked, cancelled, cleared, closedQuietly, aborted, failed, skippedOwners, skippedRows };
+  const summary = { checked, cancelled, cleared, closedQuietly, aborted, failed, skippedOwners, skippedRows, deferred };
   console.info("booking_decline_sweep", summary);
   return summary;
 }

@@ -1,0 +1,457 @@
+{
+  "owned meetings off": {
+    "window": {
+      "start": "2026-05-18T10:00:00",
+      "end": "2026-05-25T10:00:00",
+      "tz": "Australia/Sydney"
+    },
+    "weights": {
+      "preferred_day_miss": 40,
+      "preferred_time_miss_per_15min": 5,
+      "time_of_day_fit_per_15min": 5,
+      "churn_per_15min_moved": 10,
+      "priority_unit": 1,
+      "base_drop_penalty": 200
+    },
+    "contexts": [
+      {
+        "context": "deep",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "admin",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "physical",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "family",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "meeting",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      }
+    ],
+    "tasks": [
+      {
+        "id": "t-prior",
+        "title": "Prior work",
+        "context": "deep",
+        "priority": 60,
+        "chunks": [
+          {
+            "chunk_id": "t-prior#0",
+            "duration_minutes": 60
+          }
+        ],
+        "group_policy": {
+          "same_day": false,
+          "ordered": false
+        },
+        "earliest_start": "2026-05-18T10:00:00",
+        "preferred_windows": [],
+        "dependencies": [],
+        "previous_placement": [
+          {
+            "chunk_id": "t-prior#0",
+            "start": "2026-05-19T10:00:00"
+          }
+        ],
+        "must_include": false
+      },
+      {
+        "id": "t-new",
+        "title": "Fresh work",
+        "context": "admin",
+        "priority": 40,
+        "chunks": [
+          {
+            "chunk_id": "t-new#0",
+            "duration_minutes": 30
+          }
+        ],
+        "group_policy": {
+          "same_day": false,
+          "ordered": false
+        },
+        "earliest_start": "2026-05-18T10:00:00",
+        "preferred_windows": [],
+        "dependencies": [],
+        "previous_placement": [],
+        "must_include": false
+      }
+    ],
+    "external_pinned": [
+      {
+        "id": "owned-meeting-1",
+        "title": "1:1 with Alex",
+        "start": "2026-05-20T13:00:00",
+        "duration_minutes": 30,
+        "context": "meeting"
+      },
+      {
+        "id": "ev-external",
+        "title": "Dentist",
+        "start": "2026-05-21T12:00:00",
+        "duration_minutes": 60,
+        "context": "meeting"
+      }
+    ],
+    "business_hours": null
+  },
+  "owned meeting promoted": {
+    "window": {
+      "start": "2026-05-18T10:00:00",
+      "end": "2026-05-25T10:00:00",
+      "tz": "Australia/Sydney"
+    },
+    "weights": {
+      "preferred_day_miss": 40,
+      "preferred_time_miss_per_15min": 5,
+      "time_of_day_fit_per_15min": 5,
+      "churn_per_15min_moved": 10,
+      "priority_unit": 1,
+      "base_drop_penalty": 200
+    },
+    "contexts": [
+      {
+        "context": "deep",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "admin",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "physical",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "family",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "meeting",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      }
+    ],
+    "tasks": [
+      {
+        "id": "t-prior",
+        "title": "Prior work",
+        "context": "deep",
+        "priority": 60,
+        "chunks": [
+          {
+            "chunk_id": "t-prior#0",
+            "duration_minutes": 60
+          }
+        ],
+        "group_policy": {
+          "same_day": false,
+          "ordered": false
+        },
+        "earliest_start": "2026-05-18T10:00:00",
+        "preferred_windows": [],
+        "dependencies": [],
+        "previous_placement": [
+          {
+            "chunk_id": "t-prior#0",
+            "start": "2026-05-19T10:00:00"
+          }
+        ],
+        "must_include": false
+      },
+      {
+        "id": "t-new",
+        "title": "Fresh work",
+        "context": "admin",
+        "priority": 40,
+        "chunks": [
+          {
+            "chunk_id": "t-new#0",
+            "duration_minutes": 30
+          }
+        ],
+        "group_policy": {
+          "same_day": false,
+          "ordered": false
+        },
+        "earliest_start": "2026-05-18T10:00:00",
+        "preferred_windows": [],
+        "dependencies": [],
+        "previous_placement": [],
+        "must_include": false
+      },
+      {
+        "id": "00000000-0000-4000-8000-000000000001",
+        "title": "1:1 with Alex",
+        "context": "meeting",
+        "priority": 100,
+        "chunks": [
+          {
+            "chunk_id": "00000000-0000-4000-8000-000000000001#0",
+            "duration_minutes": 30
+          }
+        ],
+        "group_policy": {
+          "same_day": false,
+          "ordered": false
+        },
+        "earliest_start": "2026-05-19T10:00:00",
+        "preferred_windows": [],
+        "dependencies": [],
+        "previous_placement": [
+          {
+            "chunk_id": "00000000-0000-4000-8000-000000000001#0",
+            "start": "2026-05-20T13:00:00"
+          }
+        ],
+        "must_include": true,
+        "availability_windows": [
+          {
+            "start": "2026-05-19T10:00:00",
+            "end": "2026-05-25T10:00:00"
+          }
+        ],
+        "churn_multiplier": 1
+      }
+    ],
+    "external_pinned": [
+      {
+        "id": "ev-external",
+        "title": "Dentist",
+        "start": "2026-05-21T12:00:00",
+        "duration_minutes": 60,
+        "context": "meeting"
+      }
+    ],
+    "business_hours": null
+  },
+  "owned meeting frozen (imminent)": {
+    "window": {
+      "start": "2026-05-18T10:00:00",
+      "end": "2026-05-25T10:00:00",
+      "tz": "Australia/Sydney"
+    },
+    "weights": {
+      "preferred_day_miss": 40,
+      "preferred_time_miss_per_15min": 5,
+      "time_of_day_fit_per_15min": 5,
+      "churn_per_15min_moved": 10,
+      "priority_unit": 1,
+      "base_drop_penalty": 200
+    },
+    "contexts": [
+      {
+        "context": "deep",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "admin",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "physical",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "family",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      },
+      {
+        "context": "meeting",
+        "fit_curve": {
+          "peak_start": "09:00",
+          "peak_end": "12:00",
+          "falloff_end": "17:00"
+        },
+        "max_minutes_per_day": null,
+        "max_contiguous_minutes": null,
+        "over_daily_cap_penalty_per_15min": 0,
+        "over_streak_cap_penalty_per_15min": 0
+      }
+    ],
+    "tasks": [
+      {
+        "id": "t-prior",
+        "title": "Prior work",
+        "context": "deep",
+        "priority": 60,
+        "chunks": [
+          {
+            "chunk_id": "t-prior#0",
+            "duration_minutes": 60
+          }
+        ],
+        "group_policy": {
+          "same_day": false,
+          "ordered": false
+        },
+        "earliest_start": "2026-05-18T10:00:00",
+        "preferred_windows": [],
+        "dependencies": [],
+        "previous_placement": [
+          {
+            "chunk_id": "t-prior#0",
+            "start": "2026-05-19T10:00:00"
+          }
+        ],
+        "must_include": false
+      },
+      {
+        "id": "t-new",
+        "title": "Fresh work",
+        "context": "admin",
+        "priority": 40,
+        "chunks": [
+          {
+            "chunk_id": "t-new#0",
+            "duration_minutes": 30
+          }
+        ],
+        "group_policy": {
+          "same_day": false,
+          "ordered": false
+        },
+        "earliest_start": "2026-05-18T10:00:00",
+        "preferred_windows": [],
+        "dependencies": [],
+        "previous_placement": [],
+        "must_include": false
+      }
+    ],
+    "external_pinned": [
+      {
+        "id": "owned-meeting-1",
+        "title": "1:1 with Alex",
+        "start": "2026-05-20T13:00:00",
+        "duration_minutes": 30,
+        "context": "meeting"
+      },
+      {
+        "id": "ev-external",
+        "title": "Dentist",
+        "start": "2026-05-21T12:00:00",
+        "duration_minutes": 60,
+        "context": "meeting"
+      }
+    ],
+    "business_hours": null
+  }
+}

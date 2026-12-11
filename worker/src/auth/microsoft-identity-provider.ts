@@ -1,4 +1,6 @@
 import type { IdentityProvider, UpstreamTokens } from "./identity-provider";
+import { oauthErrorCode, RefreshGrantRejectedError } from "./identity-provider";
+import { DELEGATION_SCOPES } from "./delegation-scopes";
 
 // Delegated Graph scopes. Calendars.ReadWrite covers getSchedule (freebusy);
 // Mail.Send covers replan emails from the user's own mailbox. All are
@@ -55,16 +57,22 @@ export interface MicrosoftConfig {
   tenant?: string;
   /** Non-prod only: when true, append Mail.Read to the requested scope list. */
   mailReadScopeEnabled?: boolean;
+  /** DELEGATION_ENABLED: when true, append the Microsoft delegation scopes
+   *  (auth/delegation-scopes.ts: Calendars.ReadWrite.Shared,
+   *  User.ReadBasic.All) so a delegate's grant can reach a principal's
+   *  calendar and read their directory anchor. */
+  delegationScopesEnabled?: boolean;
 }
 
 /** The Microsoft scope list Optical requests at /authorize, for this flag.
  *  The single source: MicrosoftIdentityProvider requests exactly this, and
  *  auth/scope-check.ts derives the callback's required-scope check from it. */
 export function microsoftRequestedScopes(
-  opts: Pick<MicrosoftConfig, "mailReadScopeEnabled"> = {},
+  opts: Pick<MicrosoftConfig, "mailReadScopeEnabled" | "delegationScopesEnabled"> = {},
 ): string[] {
   const scopes = [...MICROSOFT_SCOPES];
   if (opts.mailReadScopeEnabled) scopes.push(MICROSOFT_MAIL_READ_SCOPE);
+  if (opts.delegationScopesEnabled) scopes.push(...DELEGATION_SCOPES.microsoft);
   return scopes;
 }
 
@@ -160,7 +168,18 @@ export class MicrosoftIdentityProvider implements IdentityProvider {
         refresh_token: refreshToken, grant_type: "refresh_token",
       }),
     });
-    if (!resp.ok) throw new Error(`microsoft refresh failed: ${await resp.text()}`);
+    if (!resp.ok) {
+      const body = await resp.text();
+      const message = `microsoft refresh failed: ${body}`;
+      // invalid_grant: revoked or expired. interaction_required: Entra wants
+      // MFA or a Conditional Access step the user must complete in a browser.
+      // Either way the stored grant can't serve until the next sign-in.
+      const code = oauthErrorCode(body);
+      if (code === "invalid_grant" || code === "interaction_required") {
+        throw new RefreshGrantRejectedError(code, message);
+      }
+      throw new Error(message);
+    }
     const t = (await resp.json()) as { access_token: string; expires_in: number; refresh_token?: string };
     // Microsoft rotates: pass the new refresh token up so identity-store persists it.
     return { accessToken: t.access_token, expiresIn: t.expires_in, refreshToken: t.refresh_token };

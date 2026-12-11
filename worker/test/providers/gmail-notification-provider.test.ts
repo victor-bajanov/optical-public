@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { GmailNotificationProvider } from "../../src/providers/gmail-notification-provider";
+import { GmailNotificationProvider, gmailSendAsStatus } from "../../src/providers/gmail-notification-provider";
 import type { ReplanEmailModel } from "../../src/diff/email-model";
 
 function decodeRfc2047(s: string): string {
@@ -129,5 +129,95 @@ describe("GmailNotificationProvider", () => {
 
     expect(decodedRfc822).not.toContain("multipart/mixed");
     expect(decodedRfc822).toContain("Content-Type: multipart/alternative");
+  });
+});
+
+// Delegated access (plan §4.7, card T7): mail sent through a delegate's
+// credential carries one footer line, and the send-as alias list is the
+// Google mail-route probe (settings.sendAs.list).
+describe("GmailNotificationProvider footer (delegated route)", () => {
+  function capture() {
+    let raw = "";
+    const fetchFn = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse((init?.body as string) ?? "{}");
+      const bin = atob(body.raw.replace(/-/g, "+").replace(/_/g, "/"));
+      raw = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+      return new Response("{}", { status: 200 });
+    });
+    return { fetchFn, raw: () => raw };
+  }
+
+  it("appends the footer to the text part and, escaped, to the HTML part", async () => {
+    const cap = capture();
+    const p = new GmailNotificationProvider({
+      from: "exec@org", getAccessToken: async () => "t", fetch: cap.fetchFn as unknown as typeof fetch,
+      footer: async () => "Sent by Optical for exec@org via <asst>@org",
+    });
+    await p.sendPollEmail({ to: "x@y", subject: "S", text: "body text", html: "<html><body><p>hi</p></body></html>" });
+    const raw = cap.raw();
+    expect(raw).toContain("body text\n\nSent by Optical for exec@org via <asst>@org");
+    expect(raw).toContain("Sent by Optical for exec@org via &lt;asst&gt;@org</p></body></html>");
+  });
+
+  it("no footer option (or a null footer) leaves the message unchanged", async () => {
+    const cap = capture();
+    const p = new GmailNotificationProvider({
+      from: "a@b", getAccessToken: async () => "t", fetch: cap.fetchFn as unknown as typeof fetch, footer: async () => null,
+    });
+    await p.sendPollEmail({ to: "x@y", subject: "S", text: "body text", html: "<p>hi</p>" });
+    expect(cap.raw()).not.toContain("Sent by Optical");
+  });
+});
+
+describe("gmailSendAsStatus (settings.sendAs.list)", () => {
+  const list = (entries: unknown[], status = 200) =>
+    vi.fn(async () => new Response(JSON.stringify({ sendAs: entries }), { status }));
+
+  it("an accepted alias for the address -> accepted (case-insensitive)", async () => {
+    const f = list([{ sendAsEmail: "asst@org", verificationStatus: "accepted", isPrimary: true },
+      { sendAsEmail: "Exec@Org", verificationStatus: "accepted" }]);
+    expect(await gmailSendAsStatus({ getAccessToken: async () => "t", fetch: f as unknown as typeof fetch }, "exec@org"))
+      .toBe("accepted");
+    expect((f.mock.calls[0] as unknown[])[0]).toBe("https://gmail.googleapis.com/gmail/v1/users/me/settings/sendAs");
+  });
+
+  it("missing or pending -> not_accepted", async () => {
+    const pending = list([{ sendAsEmail: "exec@org", verificationStatus: "pending" }]);
+    expect(await gmailSendAsStatus({ getAccessToken: async () => "t", fetch: pending as unknown as typeof fetch }, "exec@org"))
+      .toBe("not_accepted");
+    const missing = list([{ sendAsEmail: "asst@org", verificationStatus: "accepted" }]);
+    expect(await gmailSendAsStatus({ getAccessToken: async () => "t", fetch: missing as unknown as typeof fetch }, "exec@org"))
+      .toBe("not_accepted");
+  });
+
+  it("403 (gmail.settings.basic not granted) -> scope_missing", async () => {
+    const f = vi.fn(async () => new Response("{}", { status: 403 }));
+    expect(await gmailSendAsStatus({ getAccessToken: async () => "t", fetch: f as unknown as typeof fetch }, "exec@org"))
+      .toBe("scope_missing");
+  });
+
+  it("401 refreshes once; any other failure throws", async () => {
+    const f = vi.fn()
+      .mockResolvedValueOnce(new Response("", { status: 401 }))
+      .mockResolvedValueOnce(new Response("", { status: 500 }));
+    const tokens: Array<boolean | undefined> = [];
+    await expect(gmailSendAsStatus({
+      getAccessToken: async (o) => { tokens.push(o?.forceRefresh); return "t"; }, fetch: f as unknown as typeof fetch,
+    }, "exec@org")).rejects.toThrow("gmail_send_as_list_failed: 500");
+    expect(tokens).toEqual([undefined, true]);
+  });
+});
+
+describe("replan email for an owner other than the recipient (delegated access)", () => {
+  it("forOwner names the owner in the text and HTML; absent, the copy is unchanged", async () => {
+    const { GmailDiffRenderer } = await import("../../src/diff/gmail-diff-renderer");
+    const r = new GmailDiffRenderer();
+    const m = { ...model, trigger: "api" as const };
+    const withOwner = r.render(m, { acceptUrl: "https://s/x", planHash: "abc1234def", forOwner: "exec@org" });
+    expect(withOwner.plaintext).toContain("exec@org");
+    expect(withOwner.html).toContain("exec@org");
+    const plain = r.render(m, { acceptUrl: "https://s/x", planHash: "abc1234def" });
+    expect(plain.plaintext).not.toContain("exec@org");
+    expect(plain.plaintext).toContain("An AI agent connected to your Optical account asked to apply this plan to your calendar.");
   });
 });

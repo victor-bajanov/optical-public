@@ -21,7 +21,9 @@ access) until that next sign-in, and with UPSTREAM_REVOKE_ENABLED revokes the
 grant at the IdP; resets the calendar sync state; and revokes the account's
 Optical sessions, as offboard does: bearer and refresh tokens, unredeemed auth
 codes and pending confirm links, so every connected client must re-authorise.
-Only for envs with REFUSE_PROVIDER_REBIND on.
+It also deletes the account's delegated-access pairings, as principal or as
+assistant; an assistant whose calendar sharing still stands is paired again at
+its next act-as. Only for envs with REFUSE_PROVIDER_REBIND on.
 Refuses without --yes, before any HTTP. A
 409 subject_drifted means the owner now signs in under another address
 (login_email): confirm the person at the subject address IS the owner before
@@ -44,6 +46,14 @@ counts the same set). R comes from the env's block in worker/wrangler.toml,
 the config that deploy ships, so it can't drift from what the sweep runs
 with; `--retention-days N` overrides it (e.g. for a var changed out of band
 in the dashboard). R unset/"0" means the sweep is off and nobody is overdue.
+
+list-users adds `no_route` to every row (delegated access, migration 0048):
+true for an ACTIVE principal that delegated access created, who never signed
+in (no identity_tokens row) and whom no active delegation reaches: every
+assistant lost access to their calendar, or the last one was offboarded.
+Nothing offboards them automatically; decide, then `offboard`. An account an
+admin rebind wiped is awaiting its owner's next sign-in and is never flagged.
+null on a schema without the delegations table.
 
 The bearer for the HTTP commands comes ONLY from the OPTICAL_ADMIN_TOKEN env
 var, minted with the `admin` scope by an admin subject via bin/mint-token.py.
@@ -74,6 +84,11 @@ _spec = importlib.util.spec_from_file_location("_env_hosts", _BIN / "_env_hosts.
 assert _spec and _spec.loader, "could not load _env_hosts module"
 _env_hosts = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_env_hosts)
+# The shared `wrangler d1 execute` builder (stdlib only, like this script).
+_d1_spec = importlib.util.spec_from_file_location("_d1_cmd", _BIN / "_d1_cmd.py")
+assert _d1_spec and _d1_spec.loader, "could not load _d1_cmd module"
+_d1_cmd = importlib.util.module_from_spec(_d1_spec)
+_d1_spec.loader.exec_module(_d1_cmd)
 
 ENV_HOSTS: dict[str, str] = _env_hosts.ENV_HOSTS
 WRANGLER_ENVS: dict[str, str | None] = _env_hosts.WRANGLER_ENVS
@@ -87,7 +102,26 @@ CRON_NAMES = ("monday-resolve",)
 # Newest schema first; on "no such column" fall back one tier. Pre-0046 envs
 # lack identity_tokens.login_email, pre-0043 envs also lack
 # users.deactivated_at, pre-0041 envs also lack retention_warned_at.
+# no_route (delegated access, migration 0048; mirrors listNoRoutePrincipals in
+# worker/src/db/delegations.ts): an active principal delegation created who
+# never signed in (no identity_tokens row at all) and whom no active
+# delegation reaches.
+_NO_ROUTE_SQL = (
+    "CASE WHEN u.is_active = 1 AND i.account_email IS NULL "
+    "AND NOT EXISTS (SELECT 1 FROM delegations d WHERE d.owner_subject = u.subject "
+    "AND d.status = 'active') "
+    "AND (EXISTS (SELECT 1 FROM delegations d WHERE d.owner_subject = u.subject) "
+    "OR EXISTS (SELECT 1 FROM audit_log a WHERE a.subject = u.subject "
+    "AND a.action = 'act_as_discovered')) "
+    "THEN 1 ELSE 0 END AS no_route"
+)
+
 USERS_SQL_TIERS = (
+    "SELECT u.subject AS subject, u.role AS role, u.is_active AS is_active, "
+    "u.last_seen AS last_seen, u.retention_warned_at AS retention_warned_at, "
+    "u.deactivated_at AS deactivated_at, i.login_email AS login_email, "
+    + _NO_ROUTE_SQL + " "
+    "FROM users u LEFT JOIN identity_tokens i ON i.account_email = u.subject",
     "SELECT u.subject AS subject, u.role AS role, u.is_active AS is_active, "
     "u.last_seen AS last_seen, u.retention_warned_at AS retention_warned_at, "
     "u.deactivated_at AS deactivated_at, i.login_email AS login_email "
@@ -188,11 +222,7 @@ def _rebind_hint(status: int, text: str) -> str | None:
 
 
 def _wrangler_cmd(env: str, sql: str) -> list[str]:
-    cmd = ["npx", "wrangler", "d1", "execute", "DB"]
-    wenv = WRANGLER_ENVS[env]
-    if wenv:
-        cmd += ["--env", wenv]
-    return cmd + ["--remote", "--json", "--command", sql]
+    return _d1_cmd.d1_execute_cmd(sql, wrangler_env=WRANGLER_ENVS[env])
 
 
 def _positive_int(raw) -> int | None:
@@ -247,7 +277,13 @@ def _list_users(env: str, run, stdout: TextIO, stderr: TextIO, *,
             rows = (parsed[0].get("results") if parsed else None) or []
             for row in rows:
                 row["overdue_unwarned"] = overdue_unwarned(row, days, now)
+                # None: the schema predates delegations (0048), can't tell.
+                row["no_route"] = bool(row["no_route"]) if "no_route" in row else None
             print(json.dumps(rows, indent=2), file=stdout)
+            if rows and rows[0]["no_route"] is not None:
+                n = sum(1 for r in rows if r["no_route"])
+                print(f"no-route: {n} (never-signed-in delegated principals no assistant reaches; "
+                      "nothing offboards them automatically)", file=stderr)
             if days is None:
                 print(f"retention sweep off (RETENTION_DAYS unset or 0, {days_source}): "
                       "overdue-unwarned not applicable", file=stderr)
@@ -257,8 +293,8 @@ def _list_users(env: str, run, stdout: TextIO, stderr: TextIO, *,
                       file=stderr)
             return 0
         both = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-        if i + 1 < len(USERS_SQL_TIERS) and "no such column" in both:
-            print(f"note: users column missing (older schema); retrying: {USERS_SQL_TIERS[i + 1]}",
+        if i + 1 < len(USERS_SQL_TIERS) and ("no such column" in both or "no such table" in both):
+            print(f"note: column or table missing (older schema); retrying: {USERS_SQL_TIERS[i + 1]}",
                   file=stderr)
             continue
         print(f"wrangler d1 execute failed (exit {proc.returncode})\n{both.strip()}",

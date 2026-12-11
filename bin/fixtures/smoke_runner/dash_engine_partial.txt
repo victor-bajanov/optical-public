@@ -1,0 +1,12 @@
+P0 PASS — deployed posture: SOLVER_ENGINE=fallback SOLVER_ENGINE_FANOUT=true -> phase fallback
+phase: fallback · active account: a@example.com · env: dev
+STARTUP PASS — 0 leftover [enginesmoke] task(s) swept
+SEED PASS — 6 [enginesmoke] task(s) / 6 chunk(s) for the week of 2026-09-07
+log source: none (--no-tail) — log assertions will be SKIPped, not passed
+R1 PASS — POST /v1/resolve 200 for the week of 2026-09-07; every seeded task placed or dropped
+E0 SKIP — log assertions skipped (--no-tail); `solver_engine_unknown` was NOT checked
+R2 PASS — solver_calls row sc_123 saw 6 task(s) / 6 chunk(s) (>= 6 seeded)
+F1 PASS — engine served, certified: engine='worker' status=OPTIMAL, no HTTP call (round_trip_ms=412 = engine wall)
+F2 SKIP — log assertions skipped (--no-tail); `solver_engine_disagreement` was NOT checked
+CLEANUP PASS — 6 seeded task(s) and plan 3f9a1c2b7d4e deleted; re-list shows none
+PARTIAL PASS (log checks skipped)

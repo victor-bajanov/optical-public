@@ -7,6 +7,8 @@
 // import "../handlers/example-confirmable-op";
 import "../handlers/booking-page";
 import "../handlers/account";
+import "../handlers/meeting-find";
+import "../handlers/meetings";
 import "../handlers/polls";
 
 export {};

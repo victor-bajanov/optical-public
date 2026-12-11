@@ -28,7 +28,7 @@ const OLD_ACCEPT_TOKEN =
 describe("capability tokens — poll purpose", () => {
   it("round-trips a poll-response token", async () => {
     const t = await signCapability(
-      { purpose: "poll-response", pollId: "p_abc", inviteeId: "pi_123", subject: "org@example.com", ttlSeconds: 60 },
+      { purpose: "poll-response", pollId: "p_abc", inviteeId: "pi_123", subject: "org@example.com", expiresAt: Math.floor(Date.now() / 1000) + (60) },
       PEPPER,
     );
     const v = await verifyCapability(t, PEPPER);
@@ -47,7 +47,7 @@ describe("capability tokens — poll purpose", () => {
 
   it("rejects an expired poll-response token", async () => {
     const t = await signCapability(
-      { purpose: "poll-response", pollId: "p_abc", inviteeId: "pi_123", subject: "org@example.com", ttlSeconds: -1 },
+      { purpose: "poll-response", pollId: "p_abc", inviteeId: "pi_123", subject: "org@example.com", expiresAt: Math.floor(Date.now() / 1000) + (-1) },
       PEPPER,
     );
     expect(await verifyCapability(t, PEPPER)).toBeNull();
@@ -72,7 +72,7 @@ describe("capability tokens — poll purpose", () => {
 
   it("rejects a tampered poll-response token", async () => {
     const t = await signCapability(
-      { purpose: "poll-response", pollId: "p_abc", inviteeId: "pi_123", subject: "org@example.com", ttlSeconds: 60 },
+      { purpose: "poll-response", pollId: "p_abc", inviteeId: "pi_123", subject: "org@example.com", expiresAt: Math.floor(Date.now() / 1000) + (60) },
       PEPPER,
     );
     expect(await verifyCapability(tamperSig(t), PEPPER)).toBeNull();

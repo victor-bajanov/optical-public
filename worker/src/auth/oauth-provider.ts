@@ -16,10 +16,12 @@ import { isProviderName } from "../providers/provider-name";
 import type { ProviderName } from "../providers/provider-name";
 import { isMember, csv } from "./membership";
 import { upsertUser, touchLastSeen, getUser, seedDoneColorIdIfUnset } from "../db/users";
-import { OPTICAL_DONE_CATEGORY } from "../providers/graph-event-mapping";
+import { providerTraits } from "../providers/provider-traits";
 import { hashingKey, capabilityHmacKey } from "./crypto-keys";
 import { intersectClientScopes, applyRoleEntitlement } from "./scope-policy";
 import { timingSafeEqual } from "./timing-safe";
+import { delegationEnabled } from "./credential-route";
+import { signInDiscovery } from "../delegations/sign-in-refresh";
 
 const LOGIN_PREFIX = "login:";
 const CALLBACK_PATH = "/auth/callback";
@@ -427,13 +429,15 @@ export async function handleAuthCallback(c: Context<{ Bindings: Env }>): Promise
     // Every sign-in, the seed admin's included, is activity (O10b): stamps
     // last_seen and clears any retention warning. Never changes role.
     await touchLastSeen(c.env.DB, subject);
-    // Microsoft has no numeric colorId (Outlook uses categories), so the
-    // env-level DONE_COLOR_ID default is meaningless for these users — seed
-    // their done_color_id to the Optical Done category so done-marking works
-    // out of the box. Only if unset, so it never clobbers a value the user (or
-    // an earlier login) already set.
-    if (provider === "microsoft") {
-      await seedDoneColorIdIfUnset(c.env.DB, subject, OPTICAL_DONE_CATEGORY);
+    // A provider with no numeric colorId (Microsoft: Outlook uses
+    // categories) makes the env-level DONE_COLOR_ID default meaningless, so
+    // its users' done_color_id is seeded to the provider's done marker
+    // (providerTraits seedDoneColorId: the Optical Done category) and
+    // done-marking works out of the box. Only if unset, so it never clobbers
+    // a value the user (or an earlier login) already set.
+    const doneSeed = providerTraits(provider).seedDoneColorId;
+    if (doneSeed !== null) {
+      await seedDoneColorIdIfUnset(c.env.DB, subject, doneSeed);
     }
   } catch (err) {
     // The browser only ever sees an opaque server_error; without this line the
@@ -465,12 +469,19 @@ export async function handleAuthCallback(c: Context<{ Bindings: Env }>): Promise
   // redirect's critical path (waitUntil) and best-effort: the subscriber logs
   // its own outcome and never throws, and the catch guards the seam anyway.
   const subscribe = signInSubscriber()(c.env, subject, provider).catch(() => {});
+  // Delegated access (flag-gated): one refresh of the signed-in user's side
+  // of the delegation mirror from their own calendar list, then the sign-in
+  // notice to a principal with an active pair (invariant 9), under the same
+  // rules (only after success, off the critical path, never failing it).
+  const background = delegationEnabled(c.env)
+    ? Promise.all([subscribe, signInDiscovery()(c.env, subject).catch(() => {})])
+    : subscribe;
   try {
-    c.executionCtx.waitUntil(subscribe);
+    c.executionCtx.waitUntil(background);
   } catch {
     // No ExecutionContext (`app.request()` in tests): await inline, same
     // fallback idiom as calendar-feed/feed-route.ts.
-    await subscribe;
+    await background;
   }
 
   return back({ code: opticalCode, state: parked.client_state });

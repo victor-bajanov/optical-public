@@ -9,10 +9,10 @@
 // CalendarProvider/NotificationProvider/clock here instead.
 
 import type { Env } from "../env";
-import type { CalendarProvider } from "../providers/calendar-provider";
+import { CalendarWriteRejectedError, type CalendarProvider } from "../providers/calendar-provider";
 import type { NotificationProvider } from "../providers/notification-provider";
 import type { CalendarEvent } from "../providers/types";
-import { defaultCalendarProvider, defaultNotificationProvider } from "../index-providers";
+import { defaultCalendarProvider, defaultNotificationProvider, type ActAsOpts } from "../index-providers";
 import {
   getPoll,
   listInvitees,
@@ -81,12 +81,17 @@ export function __setForTests(overrides: TestOverrides | null): void {
   testOverrides = overrides;
 }
 
-async function resolveCalendar(env: Env, subject: string): Promise<CalendarProvider> {
-  return testOverrides?.calendar ?? await defaultCalendarProvider(env, subject);
+/** `opts.actor` (SR-51): the act-as actor of an organiser's request-time
+ *  call (resolveMeetingPoll book/bookBest, updateMeetingPoll's re-attempt),
+ *  so the actor's own pair carries the calendar work and the mail; absent
+ *  for the background triggers (deadline cron, an invitee's save), which keep
+ *  the per-principal route. */
+async function resolveCalendar(env: Env, subject: string, opts?: ActAsOpts): Promise<CalendarProvider> {
+  return testOverrides?.calendar ?? await defaultCalendarProvider(env, subject, undefined, { actor: opts?.actor });
 }
 
-async function resolveNotification(env: Env, subject: string): Promise<NotificationProvider> {
-  return testOverrides?.notification ?? await defaultNotificationProvider(env, subject);
+async function resolveNotification(env: Env, subject: string, opts?: ActAsOpts): Promise<NotificationProvider> {
+  return testOverrides?.notification ?? await defaultNotificationProvider(env, subject, undefined, { actor: opts?.actor });
 }
 
 function resolveNow(): Date {
@@ -373,7 +378,26 @@ type RankedWalkResult =
   | { kind: "already_claimed" } // stand down, someone else holds the poll's live booking
   | { kind: "not_actionable" } // poll went terminal (booked/cancelled) mid-walk
   | { kind: "calendar_write_failed" } // abortOnCalendarWriteFailure callers only
-  | { kind: "no_slot"; candidates: string[]; responses: InviteeResponse[]; curve: FitCurve; tz: string };
+  | ({ kind: "no_slot" } & WalkRanking)
+  // The provider refused the event's content (CalendarWriteRejectedError):
+  // returned at the first such refusal, for both callers (SR-32).
+  | ({ kind: "write_rejected" } & WalkRanking)
+  // MAX_WRITE_FAILURES_PER_WALK plain write failures in this walk (SR-32).
+  | ({ kind: "write_failures_capped" } & WalkRanking);
+
+/** What escalate() needs from a walk that did not book. */
+interface WalkRanking {
+  candidates: string[];
+  responses: InviteeResponse[];
+  curve: FitCurve;
+  tz: string;
+}
+
+/** The most failed calendar writes one ranked walk makes before it gives up
+ *  and escalates (SR-32). Three, not one: a later candidate still books after
+ *  one or two transient flukes (FIX 1), while a provider outage costs at most
+ *  three claims + reads + writes per trigger instead of the whole ranked list. */
+export const MAX_WRITE_FAILURES_PER_WALK = 3;
 
 interface RankedWalkOptions {
   /** bookBestNow-only (adversarial review FIX 1): abort on the FIRST
@@ -390,6 +414,8 @@ interface RankedWalkOptions {
    *  all-in/deadline paths want — must stay exactly as today (regression
    *  pinned in booking.test.ts's "FIX 1 regression" describe). */
   abortOnCalendarWriteFailure?: boolean;
+  /** The act-as actor, for the booking mail (see resolveCalendar). */
+  actAs?: ActAsOpts;
 }
 
 /** Ranks candidates against `requiredInviteeIds` and walks the ranked list
@@ -418,8 +444,10 @@ async function rankedBookingWalk(
 
   const ranked = rankCandidates(candidates, responses, requiredInviteeIds, curve, poll.durationMin, tz);
 
+  const ranking: WalkRanking = { candidates, responses, curve, tz };
+  let writeFailures = 0;
   for (const candidate of ranked) {
-    const outcome = await bookPollSlotInternal(env, poll, candidate.slotStartUtc, cal, now);
+    const outcome = await bookPollSlotInternal(env, poll, candidate.slotStartUtc, cal, now, options?.actAs);
     if (outcome.ok) return { kind: "booked", slotStartUtc: candidate.slotStartUtc, eventId: outcome.eventId };
     if (outcome.reason === "poll_already_claimed") {
       // Another in-flight attempt (a concurrent response trigger, the cron
@@ -440,12 +468,19 @@ async function rankedBookingWalk(
       // attemptBookOrEscalate's observable behaviour is unchanged.
       return { kind: "not_actionable" };
     }
-    if (outcome.reason === "calendar_write_failed" && options?.abortOnCalendarWriteFailure) {
-      return { kind: "calendar_write_failed" };
+    if (outcome.reason === "calendar_write_rejected") {
+      // The same event would be refused at every slot: walking on only
+      // multiplies claims, reads and failed writes (SR-32).
+      return { kind: "write_rejected", ...ranking };
+    }
+    if (outcome.reason === "calendar_write_failed") {
+      if (options?.abortOnCalendarWriteFailure) return { kind: "calendar_write_failed" };
+      writeFailures++;
+      if (writeFailures >= MAX_WRITE_FAILURES_PER_WALK) return { kind: "write_failures_capped", ...ranking };
     }
   }
 
-  return { kind: "no_slot", candidates, responses, curve, tz };
+  return { kind: "no_slot", ...ranking };
 }
 
 /** Non-dropped invitees who have responded at least once — the required set
@@ -465,8 +500,9 @@ async function attemptBookOrEscalate(
   poll: Poll,
   requiredInviteeIds: string[],
   allInvitees: PollInvitee[],
+  opts?: ActAsOpts,
 ): Promise<void> {
-  const notification = await resolveNotification(env, poll.subject);
+  const notification = await resolveNotification(env, poll.subject, opts);
   const now = resolveNow();
   const byId = new Map(allInvitees.map((i) => [i.id, i]));
 
@@ -477,15 +513,25 @@ async function attemptBookOrEscalate(
     return;
   }
 
-  const cal = await resolveCalendar(env, poll.subject);
+  const cal = await resolveCalendar(env, poll.subject, opts);
   // No abortOnCalendarWriteFailure here — attemptBookOrEscalate's existing
   // behaviour (keep walking past a transient write failure, since a LATER
   // candidate succeeding is exactly what the all-in/deadline paths want)
-  // must not change (FIX 1 regression, booking.test.ts).
-  const result = await rankedBookingWalk(env, poll, requiredInviteeIds, allInvitees, cal, now);
+  // must not change (FIX 1 regression, booking.test.ts) — up to
+  // MAX_WRITE_FAILURES_PER_WALK failures, after which the walk escalates.
+  const result = await rankedBookingWalk(env, poll, requiredInviteeIds, allInvitees, cal, now, { actAs: opts });
 
   if (result.kind === "booked" || result.kind === "already_claimed" || result.kind === "not_actionable") return;
   if (result.kind === "calendar_write_failed") return; // unreachable: the abort flag above is never set for this caller
+  // write_rejected (logged as poll_booking_write_rejected where it happened)
+  // and write_failures_capped escalate like no_slot: the organiser's remedy is
+  // to drop or correct the refused invitee or change the location (an
+  // unsupported meeting option such as a video link), or bookBest once the
+  // provider is back. The escalation mail does not name the cause (known
+  // limitation).
+  if (result.kind === "write_failures_capped") {
+    console.warn("poll_booking_walk_capped", { pollId: poll.id, failures: MAX_WRITE_FAILURES_PER_WALK });
+  }
 
   await escalate(env, poll, requiredInviteeIds, result.candidates, result.responses, result.curve, result.tz, byId, notification, now);
 }
@@ -500,6 +546,7 @@ async function bookPollSlotInternal(
   slotStartUtc: string,
   cal: CalendarProvider,
   now: Date,
+  opts?: ActAsOpts,
 ): Promise<BookOutcome> {
   const db = env.DB;
   // Re-fetch: a concurrent call (another response submission, the cron
@@ -603,8 +650,16 @@ async function bookPollSlotInternal(
       { notifyAttendees: true, addMeet: placement.addMeet, conferenceRequestId: claim.id },
     ));
   } catch (err) {
-    console.error("poll booking calendar write failed:", String(err));
     await failBooking(db, claim.id, now);
+    if (err instanceof CalendarWriteRejectedError) {
+      // The provider refused the event itself (an attendee it won't take, or
+      // a meeting option it doesn't support, such as a video link): every
+      // other slot would be refused the same way (SR-32). The provider code
+      // only, never an address.
+      console.warn("poll_booking_write_rejected", { pollId: poll.id, status: err.status, reason: err.reason });
+      return { ok: false, reason: "calendar_write_rejected" };
+    }
+    console.error("poll booking calendar write failed:", String(err));
     return { ok: false, reason: "calendar_write_failed" };
   }
 
@@ -636,7 +691,7 @@ async function bookPollSlotInternal(
   const hiddenNoticeSucceeded: PollInvitee[] = [];
   const hiddenNoticeFailed: PollInvitee[] = [];
   if (hiddenNotified.length > 0) {
-    const notification = await resolveNotification(env, poll.subject);
+    const notification = await resolveNotification(env, poll.subject, opts);
     const content = renderBookingNoticeEmail({
       pollId: poll.id,
       pollTitle: poll.title,
@@ -698,7 +753,7 @@ async function bookPollSlotInternal(
       hiddenNames,
       hiddenFailedNames,
     });
-    const orgNotification = await resolveNotification(env, poll.subject);
+    const orgNotification = await resolveNotification(env, poll.subject, opts);
     await orgNotification.sendPollEmail({ to: await ownerNotificationEmail(env.DB, poll.subject), ...content });
   } catch (err) {
     // Non-fatal, same reasoning as the hidden-invitee notice above: the
@@ -713,7 +768,7 @@ async function bookPollSlotInternal(
 // Exported seam
 // ---------------------------------------------------------------------------
 
-export async function maybeBookOnAllIn(env: Env, pollId: string): Promise<void> {
+export async function maybeBookOnAllIn(env: Env, pollId: string, opts?: ActAsOpts): Promise<void> {
   const db = env.DB;
   const poll = await getPoll(db, pollId);
   // needs_attention is not terminal here: updateMeetingPoll's
@@ -748,15 +803,16 @@ export async function maybeBookOnAllIn(env: Env, pollId: string): Promise<void> 
     poll,
     required.map((i) => i.id),
     invitees,
+    opts,
   );
 }
 
-export async function bookPollSlot(env: Env, pollId: string, slotStartUtc: string): Promise<BookOutcome> {
+export async function bookPollSlot(env: Env, pollId: string, slotStartUtc: string, opts?: ActAsOpts): Promise<BookOutcome> {
   const poll = await getPoll(env.DB, pollId);
   if (!poll) return { ok: false, reason: "poll_not_found" };
-  const cal = await resolveCalendar(env, poll.subject);
+  const cal = await resolveCalendar(env, poll.subject, opts);
   const now = resolveNow();
-  return bookPollSlotInternal(env, poll, slotStartUtc, cal, now);
+  return bookPollSlotInternal(env, poll, slotStartUtc, cal, now, opts);
 }
 
 export async function bookAtDeadline(env: Env, pollId: string): Promise<void> {
@@ -808,7 +864,7 @@ export async function bookAtDeadline(env: Env, pollId: string): Promise<void> {
  *  'open'), both surprising fallout of an action that failed. The poll's
  *  status is left exactly as found; the caller (resolveMeetingPoll) reports
  *  the failure in-band via the HTTP response instead. */
-export async function bookBestNow(env: Env, pollId: string): Promise<BookBestOutcome> {
+export async function bookBestNow(env: Env, pollId: string, opts?: ActAsOpts): Promise<BookBestOutcome> {
   const db = env.DB;
   const poll = await getPoll(db, pollId);
   if (!poll) return { ok: false, reason: "poll_not_found" };
@@ -818,7 +874,7 @@ export async function bookBestNow(env: Env, pollId: string): Promise<BookBestOut
   const required = respondedInvitees(invitees).map((i) => i.id);
   if (required.length === 0) return { ok: false, reason: "no_responders" };
 
-  const cal = await resolveCalendar(env, poll.subject);
+  const cal = await resolveCalendar(env, poll.subject, opts);
   const now = resolveNow();
 
   let result: RankedWalkResult;
@@ -827,7 +883,7 @@ export async function bookBestNow(env: Env, pollId: string): Promise<BookBestOut
     // such (calendar_unavailable), not misreported as no_qualifying_slot
     // after silently retrying every ranked candidate (adversarial review
     // FIX 1 — see RankedWalkOptions' own comment for the full PoC/reasoning).
-    result = await rankedBookingWalk(env, poll, required, invitees, cal, now, { abortOnCalendarWriteFailure: true });
+    result = await rankedBookingWalk(env, poll, required, invitees, cal, now, { abortOnCalendarWriteFailure: true, actAs: opts });
   } catch (err) {
     // A thrown provider error (e.g. the calendar fetch feeding
     // computeCandidates) must not propagate — this is a synchronous,
@@ -841,7 +897,12 @@ export async function bookBestNow(env: Env, pollId: string): Promise<BookBestOut
   if (result.kind === "booked") return { ok: true, slotStartUtc: result.slotStartUtc, eventId: result.eventId };
   if (result.kind === "already_claimed") return { ok: false, reason: "poll_already_claimed" };
   if (result.kind === "not_actionable") return { ok: false, reason: "poll_not_actionable" };
-  if (result.kind === "calendar_write_failed") return { ok: false, reason: "calendar_unavailable" };
+  // A provider rejection of the event is reported as the write failure it is
+  // (SR-32). write_failures_capped is unreachable here (the abort flag stops
+  // at the first failure) but maps the same way.
+  if (result.kind === "calendar_write_failed" || result.kind === "write_rejected" || result.kind === "write_failures_capped") {
+    return { ok: false, reason: "calendar_unavailable" };
+  }
 
   // "no_slot" is ambiguous the same way escalate() has to disambiguate it
   // (see that function's own comment): a concurrent winner's 'reserving'

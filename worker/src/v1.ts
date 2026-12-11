@@ -1,7 +1,6 @@
 import { OpenAPIHono } from "@hono/zod-openapi";
 import type { Env } from "./env";
-import { requireBearer } from "./middleware/auth-bearer";
-import { requireSubject } from "./middleware/require-subject";
+import { mountOwnerGate } from "./middleware/owner-gate";
 import { tasksApp } from "./handlers/tasks";
 import { templatesApp } from "./handlers/templates";
 import { projectsApp } from "./handlers/projects";
@@ -18,6 +17,8 @@ import { mountMeetingPolicyRoute } from "./planning/meeting-policy-route";
 import { mountCalendarFeedsRoutes } from "./handlers/calendar-feeds";
 import { mountBookingPageRoutes } from "./handlers/booking-page";
 import { mountMeetingPollRoutes } from "./handlers/polls";
+import { mountMeetingFindRoutes } from "./handlers/meeting-find";
+import { mountMeetingRoutes } from "./handlers/meetings";
 import { mountWhoamiRoute } from "./handlers/whoami";
 import { mountTimezoneRoutes } from "./handlers/timezone";
 import { mountAccountRoutes } from "./handlers/account";
@@ -27,6 +28,10 @@ import { mountSubscribeRoute } from "./handlers/subscribe";
 import { mountContextsRoute } from "./handlers/contexts";
 import { mountWeightsRoutes } from "./handlers/weights";
 import { mountCalendarAccessTokenRoute } from "./handlers/calendar-access-token";
+import { mountDelegationRoutes } from "./handlers/delegations";
+import { registerOperationIds } from "./middleware/operation-ids";
+import { mapCalendarAccessDenied } from "./middleware/calendar-access-denied";
+import { v1BodyLimit } from "./middleware/body-limit";
 
 export const v1 = new OpenAPIHono<{ Bindings: Env; Variables: AppVariables }>({
   defaultHook: (result, c) => {
@@ -35,6 +40,15 @@ export const v1 = new OpenAPIHono<{ Bindings: Env; Variables: AppVariables }>({
     }
   },
 });
+
+// First of all, ahead of auth and every validator: the SR-02 64 KB body cap
+// (counted bytes, 413 body_too_large; the webhooks are exempt).
+v1.use("*", v1BodyLimit);
+
+// Ahead of every route: a CalendarAccessDeniedError thrown under a delegated
+// route (stamped with its pair) answers 409 delegation_access_lost once a live
+// re-verify of that pair confirms it (middleware/calendar-access-denied.ts).
+v1.use("*", mapCalendarAccessDenied);
 
 v1.openAPIRegistry.registerComponent("securitySchemes", "BearerAuth", {
   type: "http",
@@ -46,13 +60,9 @@ v1.openAPIRegistry.registerComponent("securitySchemes", "BearerAuth", {
 // issue prevented the planned `middleware: [requireBearer]` approach). The
 // previous `v1.use("*", requireBearer)` in the old index.ts is removed in
 // favor of inline bearer in the mount* routes (plans/resolve/commit/schedule).
-// To preserve bearer auth on these sub-apps, scope it to their paths:
-v1.use("/tasks/*", requireBearer);
-v1.use("/tasks/*", requireSubject);
-v1.use("/templates/*", requireBearer);
-v1.use("/templates/*", requireSubject);
-v1.use("/projects/*", requireBearer);
-v1.use("/projects/*", requireSubject);
+// To preserve bearer auth on these sub-apps, scope the owner gate (bearer,
+// write scope, subject) to their paths; `/x/*` also matches `/x`:
+mountOwnerGate(v1, "/tasks/*", "/templates/*", "/projects/*");
 
 v1.route("/tasks", tasksApp);
 v1.route("/templates", templatesApp);
@@ -79,6 +89,13 @@ mountSubscribeRoute(v1);
 mountContextsRoute(v1);
 mountWeightsRoutes(v1);
 mountCalendarAccessTokenRoute(v1);
+mountDelegationRoutes(v1);
 mountMeetingPollRoutes(v1);
+mountMeetingFindRoutes(v1);
+mountMeetingRoutes(v1);
 mountGoogleCalendarWebhookRoute(v1, {});
 mountMicrosoftCalendarWebhookRoute(v1, {});
+
+// The act-as audit row names the operationId of the route a request matched
+// (middleware/operation-ids.ts): register every route now that all are mounted.
+registerOperationIds(v1.openAPIRegistry.definitions as never);

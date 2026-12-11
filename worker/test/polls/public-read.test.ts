@@ -70,7 +70,7 @@ async function seedPollWithInvitee(): Promise<{ poll: Poll; token: string }> {
   });
   const inviteeId = newInviteeId();
   const token = await signCapabilityWithEnv(
-    { purpose: "poll-response", pollId: poll.id, inviteeId, subject: poll.subject, ttlSeconds: 3600 },
+    { purpose: "poll-response", pollId: poll.id, inviteeId, subject: poll.subject, expiresAt: Math.floor(Date.now() / 1000) + (3600) },
     TEST_ENV,
   );
   await insertInvitee(env.DB, {

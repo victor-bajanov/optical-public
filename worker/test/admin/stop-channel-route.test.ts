@@ -209,3 +209,42 @@ describe("POST /admin/stop-channel", () => {
     expect((await res.json() as { error: string }).error).toBe("insufficient_scope");
   });
 });
+
+// Delegated access, card T5 (plan §4.6, invariant 6): a channel a delegate
+// armed (calendar_sync.credential_subject) can only be stopped with that
+// delegate's credential, and its provider is the delegate's, not
+// getSubjectProvider(owner) (which reads "google" for a principal holding no
+// grant).
+describe("POST /admin/stop-channel — a delegate-armed channel (card T5)", () => {
+  const P = "exec@example.com";
+  const D = "asst@example.com";
+  beforeEach(async () => {
+    for (const t of ["calendar_sync", "oauth_tokens", "oauth_clients", "users", "identity_tokens"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+    await upsertUser(env.DB, "owner@example.com", "admin");
+    await seedAdminBearer("tok", "owner@example.com");
+    await env.DB.prepare(
+      "INSERT INTO identity_tokens (account_email, refresh_token_encrypted, scopes, updated_at, provider, provider_subject) VALUES (?,?,?,?,?,?)",
+    ).bind(D, new Uint8Array([1]).buffer, "s", "2026-01-01T00:00:00Z", "microsoft", "sub-d").run();
+    await env.DB.prepare(
+      "INSERT INTO calendar_sync (owner_subject, calendar_id, channel_id, channel_resource_id, credential_subject) VALUES (?, 'primary', 'sub-d', '', ?)",
+    ).bind(P, D).run();
+  });
+
+  it("builds the provider for the row's credential subject", async () => {
+    const cal = new MockCalendarProvider();
+    const seen: Array<[string, string]> = [];
+    const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
+    mountStopChannelRoute(app, { viaCredential: async (owner, credential) => { seen.push([owner, credential]); return cal; } });
+    const res = await app.request("/admin/stop-channel?channel_id=sub-d", { method: "POST", headers: { Authorization: "Bearer tok" } }, { ...env });
+    expect(res.status).toBe(200);
+    expect(seen).toEqual([[P, D]]);
+    expect(cal.getStoppedChannels()).toEqual([{ channelId: "sub-d", resourceId: "" }]);
+  });
+
+  it("judges the missing resource id by the credential's provider (a Microsoft delegate needs none)", async () => {
+    const cal = new MockCalendarProvider();
+    const res = await makeApp(cal).request("/admin/stop-channel?channel_id=sub-d", { method: "POST", headers: { Authorization: "Bearer tok" } }, { ...env });
+    expect(res.status).toBe(200);
+    expect(cal.getStoppedChannels()).toEqual([{ channelId: "sub-d", resourceId: "" }]);
+  });
+});

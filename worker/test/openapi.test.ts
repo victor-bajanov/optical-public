@@ -112,6 +112,15 @@ describe("OpenAPI spec descriptions", () => {
     }
   });
 
+  it("meeting find's 503 availability_read_failed covers a network error on both ops (code-review 8)", () => {
+    const find = doc.paths["/meeting-find"].post.responses["503"].description;
+    const book = doc.paths["/meeting-find/book"].post.responses["503"].description;
+    for (const d of [find, book]) {
+      expect(d).toContain("availability_read_failed (Retry-After: 60)");
+      expect(d).toMatch(/failed temporarily \(throttled, a provider error, or a network error\)/);
+    }
+  });
+
   it("documents source.kind 'meeting' as server-owned on the task ops (O9.5)", () => {
     // A client-written meeting source made arbitrary events movable. The
     // contract an MCP agent reads must say the kind is server-owned and name
@@ -178,5 +187,99 @@ describe("OpenAPI spec descriptions", () => {
       }
     }
     expect(bare).toEqual([]);
+  });
+});
+
+// Delegated access (plan internal design notes §4.4,
+// card T4 test 7): the Optical-On-Behalf-Of header is an ordinary, inlined
+// `in: header` parameter on every /v1 operation a bearer may act through,
+// except the ones that work on the caller only; 400 owner_required is
+// documented on each of them, and API_OVERVIEW carries the long explanation.
+describe("OpenAPI: the act-as header (delegated access)", () => {
+  const built: any = buildOpenApiDocument();
+  const SELF_ONLY = new Set(["whoami", "listActAs", "deleteAccount", "getCalendarAccessToken"]);
+  const ops: Array<{ id: string; op: any; bearer: boolean }> = [];
+  for (const ms of Object.values<any>(built.paths)) {
+    for (const [m, op] of Object.entries<any>(ms)) {
+      if (!["get", "post", "patch", "delete", "put"].includes(m)) continue;
+      const bearer = (op.security ?? []).some((s: any) => "BearerAuth" in s) || op.operationId === "acceptPlan";
+      ops.push({ id: op.operationId, op, bearer });
+    }
+  }
+  const header = (op: any) => (op.parameters ?? []).find((p: any) => p.name === "Optical-On-Behalf-Of");
+
+  it("every bearer op except the self-only ones carries the inlined, optional header parameter", () => {
+    const missing = ops.filter((o) => o.bearer && !SELF_ONLY.has(o.id) && !header(o.op)).map((o) => o.id);
+    expect(missing).toEqual([]);
+    for (const o of ops.filter((x) => x.bearer && !SELF_ONLY.has(x.id))) {
+      const p = header(o.op);
+      expect(p.$ref, o.id).toBeUndefined();
+      expect(p).toMatchObject({ in: "header", required: false, schema: { type: "string" } });
+      expect(p.description.length, o.id).toBeLessThanOrEqual(100);
+    }
+    expect(ops.filter((o) => o.id === "acceptPlan").map((o) => !!header(o.op))).toEqual([true]);
+  });
+
+  it("the self-only ops and the webhooks do not", () => {
+    const carrying = ops.filter((o) => (SELF_ONLY.has(o.id) || !o.bearer) && header(o.op)).map((o) => o.id);
+    expect(carrying).toEqual([]);
+    expect(ops.filter((o) => SELF_ONLY.has(o.id))).toHaveLength(4);
+  });
+
+  it("documents 400 owner_required on every header-carrying op, with can_act_for where it owns the 400 schema", () => {
+    for (const o of ops.filter((x) => header(x.op))) {
+      const r400 = o.op.responses["400"];
+      expect(r400?.description, o.id).toMatch(/owner_required/);
+    }
+    const timezone = ops.find((o) => o.id === "getTimezone")!.op.responses["400"];
+    expect(timezone.content["application/json"].schema.properties.can_act_for).toMatchObject({ type: "array" });
+  });
+
+  it("the self-only ops document their header refusal", () => {
+    const byId = Object.fromEntries(ops.map((o) => [o.id, o.op]));
+    expect(byId.deleteAccount.responses["403"].description).toMatch(/act_as_not_allowed/);
+    expect(byId.getCalendarAccessToken.responses["403"].description).toMatch(/act_as_not_allowed/);
+    expect(byId.whoami.responses["400"].description).toMatch(/invalid_header/);
+    expect(byId.listActAs.responses["400"].description).toMatch(/invalid_header/);
+  });
+
+  // Decision 24: the API says owner/actor. principal/delegate stay internal
+  // (D1, logs), so no error code or enum value in the spec may carry them.
+  it("names no principal/delegate error code or enum value (API naming is owner/actor)", () => {
+    const text = JSON.stringify(built) + JSON.stringify(published);
+    expect(text).not.toContain("principal_not_member");
+    expect(text).toContain("owner_not_member");
+    const bad: string[] = [];
+    const walk = (n: any, path: string) => {
+      if (!n || typeof n !== "object") return;
+      if (Array.isArray(n.enum) && n.enum.some((v: unknown) => v === "principal" || v === "delegate")) bad.push(path);
+      for (const [k, v] of Object.entries<any>(n)) walk(v, `${path}/${k}`);
+    };
+    walk(built, "built");
+    walk(published, "published");
+    expect(bad).toEqual([]);
+  });
+
+  it("API_OVERVIEW explains acting for an owner", () => {
+    for (const s of ["Optical-On-Behalf-Of", "Optical-Acting-For", "owner_required", "not_authorised_for_owner",
+      "act_as_unavailable", "delegation_access_lost", "act_as_not_allowed", "feature_disabled", "whoami"]) {
+      expect(API_OVERVIEW, s).toContain(s);
+    }
+  });
+
+  // SR-51 (plan internal design notes §4): act-as work runs
+  // on the caller's own access, never another assistant's.
+  it("API_OVERVIEW says act-as work runs on the caller's own access", () => {
+    expect(API_OVERVIEW).toContain("runs on your own calendar access");
+  });
+});
+
+// SR-01 (plan internal design notes §2, §6): scopes are
+// enforced, and API_OVERVIEW says which operations need which.
+describe("OpenAPI: scope enforcement in API_OVERVIEW", () => {
+  it("explains scheduler:read vs scheduler:write and the 403 shape", () => {
+    for (const s of ["scheduler:read", "scheduler:write", "403 insufficient_scope", "findMeetingTime"]) {
+      expect(API_OVERVIEW, s).toContain(s);
+    }
   });
 });

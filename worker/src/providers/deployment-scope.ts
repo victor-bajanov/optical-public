@@ -7,7 +7,9 @@ import { OPTICAL_BOOKING_KEY, OPTICAL_DEPLOYMENT_KEY, SCHEDULER_CHUNK_ID_KEY } f
  *  offboard, busy exclusion) and a booking-page booking (decline auto-cancel).
  *  Deliberately NOT here: `optical_poll_id`, whose only reader excludes the
  *  event from owned-meeting import — that must hold for every deployment, or
- *  one could relocate another's poll meeting — and `optical_meeting_task_id`,
+ *  one could relocate another's poll meeting — `optical_find`, which freezes
+ *  a found meeting (freezing another deployment's is the safe direction),
+ *  and `optical_meeting_task_id`,
  *  a marker on the user's own meeting that no path trusts (import is keyed on
  *  the D1 row's external_id). */
 const DEPLOYMENT_OWNED_KEYS = [SCHEDULER_CHUNK_ID_KEY, OPTICAL_BOOKING_KEY] as const;

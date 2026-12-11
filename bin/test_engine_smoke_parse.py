@@ -126,13 +126,15 @@ def test_keeps_order_and_separates_names(tmp_path):
 
 def test_ignores_unrelated_lines(tmp_path):
     """Dev's stream is full of other events; none of them may be mistaken for
-    an engine line, and the banner must not crash the parser."""
+    an engine line, and the banner must not crash the parser.
+    `solver_diagnostics` IS parsed (E4: the served line joins the row), but
+    `solver_fetch` and plain-text debug lines are not."""
     path = write_tail(tmp_path, [
         'solver_diagnostics {"status":"OPTIMAL","engine":"container","round_trip_ms":42}',
         'solver_fetch {"attempt":1,"ms":40,"status":200}',
         "dbg_resolve_start plain text, no json at all",
     ])
-    assert engine_smoke.parse_events(path) == []
+    assert [n for n, _ in engine_smoke.parse_events(path)] == ["solver_diagnostics"]
 
 
 def test_reads_a_raw_non_json_capture(tmp_path):
@@ -200,10 +202,16 @@ def test_fallback_rejects_an_uncertified_engine_row():
         engine_smoke.check_fallback(d1_row(status="FEASIBLE"), [])
 
 
-def test_fallback_rejects_a_fallback_line_on_the_happy_path():
-    events = [("solver_fallback", {"reason": "engine_uncertified"})]
-    with pytest.raises(AssertionError, match="solver_fallback"):
-        engine_smoke.check_fallback(d1_row(), events)
+def test_fallback_lines_are_notes_never_joined_to_an_engine_served_row(capsys):
+    """F1 already proved the engine served (engine 'worker', no HTTP call), so
+    row.round_trip_ms is the ENGINE wall; a solver_fallback line carries a
+    container wall and belongs to a container-served resolve. Even one whose
+    wall equals this row's is another resolve: a NOTE, never a failure."""
+    events = [("solver_fallback", {"reason": "engine_uncertified", "container_wall_ms": 3})]
+    engine_smoke.check_fallback(d1_row(), events)
+    out = capsys.readouterr().out
+    assert "NOTE (another resolve) solver_fallback" in out
+    assert "F2 PASS" in out
 
 
 def test_fallback_happy_path_passes():
@@ -216,14 +224,14 @@ def test_shadow_rejects_an_engine_served_row():
 
 
 def test_shadow_rejects_a_swallowed_exception():
-    row = d1_row(engine="container", attempts=1, http_status=200)
+    row = d1_row(engine="container", attempts=1, http_status=200, round_trip_ms=42)
     events = [("solver_shadow", json.loads(SHADOW_CRASH.split(" ", 1)[1]))]
     with pytest.raises(AssertionError, match="swallowed exception"):
         engine_smoke.check_shadow(row, events)
 
 
 def test_shadow_rejects_sat_disagreement():
-    row = d1_row(engine="container", attempts=1, http_status=200)
+    row = d1_row(engine="container", attempts=1, http_status=200, round_trip_ms=42)
     payload = json.loads(SHADOW_OK.split(" ", 1)[1])
     payload["sat_agree"] = False
     with pytest.raises(AssertionError, match="plan-vs-422"):
@@ -239,7 +247,7 @@ def test_shadow_requires_a_line_at_all():
 
 
 def test_shadow_happy_path_passes():
-    row = d1_row(engine="container", attempts=1, http_status=200)
+    row = d1_row(engine="container", attempts=1, http_status=200, round_trip_ms=42)
     engine_smoke.check_shadow(row, [("solver_shadow", json.loads(SHADOW_OK.split(" ", 1)[1]))])
 
 
@@ -402,10 +410,6 @@ def test_wait_for_attach_reports_an_early_exit():
         )
 
 
-if __name__ == "__main__":
-    sys.exit(__import__("pytest").main([__file__, "-v"]))
-
-
 # ---------------------------------------------------------------------------
 # Card H — fan-out phase (engine_fanout / engine_fanout_degraded)
 # ---------------------------------------------------------------------------
@@ -432,6 +436,7 @@ def test_parse_events_separates_fanout_from_its_degraded_sibling(tmp_path):
 
 def _row(status="FEASIBLE", engine="worker"):
     return {
+        "id": "call-1",
         "engine": engine,
         "status": status,
         "n_tasks": 3,
@@ -446,9 +451,19 @@ def _ev(name, payload):
     return [(name, payload)]
 
 
+def _diag(subsolves, round_trip_ms=120, engine="worker"):
+    """The served `solver_diagnostics` line (engine-served branch): joins the
+    row on round_trip_ms and carries the engine's own fanout_subsolves."""
+    return (
+        "solver_diagnostics",
+        {"engine": engine, "round_trip_ms": round_trip_ms, "status": "FEASIBLE",
+         "fanout_subsolves": subsolves},
+    )
+
+
 def test_check_fanout_passes_on_a_fanned_out_uncertified_solve():
     # A flag-true worker-mode deployment always emits the gate line too (FN4).
-    events = [_gate()] + _ev(
+    events = [_gate(), _diag(4)] + _ev(
         "engine_fanout", {"subsolves": 4, "batches": 1, "wall_ms": 10}
     )
     engine_smoke.check_fanout(_row(status="FEASIBLE"), events)
@@ -464,7 +479,7 @@ def test_check_fanout_accepts_a_phase_certified_optimal_with_the_line():
     # the root bound (deadline_soft-style), in which case fan-out DID run and
     # the summary line is present and welcome (code-review finding: the old
     # check false-failed exactly this healthy run).
-    events = [_gate()] + _ev(
+    events = [_gate(), _diag(3)] + _ev(
         "engine_fanout", {"subsolves": 3, "batches": 1, "wall_ms": 7}
     )
     engine_smoke.check_fanout(_row(status="OPTIMAL"), events)
@@ -541,13 +556,13 @@ def test_check_fanout_requires_the_gate_line():
     # The fanout phase deploys SOLVER_ENGINE_FANOUT="true", exactly the
     # configuration that emits the gate line — its absence means the flag (or
     # the mode) is not what the phase assumes.
-    events = _ev("engine_fanout", {"subsolves": 4, "batches": 1, "wall_ms": 10})
+    events = [_diag(4)] + _ev("engine_fanout", {"subsolves": 4, "batches": 1, "wall_ms": 10})
     with pytest.raises(AssertionError, match="FN4"):
         engine_smoke.check_fanout(_row(status="FEASIBLE"), events)
 
 
 def test_check_fanout_fails_on_an_ineligible_gate():
-    events = [_gate(eligible=False)] + _ev(
+    events = [_gate(eligible=False), _diag(4)] + _ev(
         "engine_fanout", {"subsolves": 4, "batches": 1, "wall_ms": 10}
     )
     with pytest.raises(AssertionError, match="FN4"):
@@ -609,7 +624,10 @@ def test_phase_for_posture_rejects_an_unrecognised_flag_value():
 
 
 def test_container_phase_requires_a_container_served_row_and_no_engine_lines():
-    engine_smoke.check_container(d1_row(engine="container", attempts=1, http_status=200), [])
+    engine_smoke.check_container(
+        d1_row(engine="container", attempts=1, http_status=200),
+        [("solver_diagnostics", {"engine": "container", "round_trip_ms": 3})],
+    )
     with pytest.raises(AssertionError, match="engine='container'"):
         engine_smoke.check_container(d1_row(), [])
     with pytest.raises(AssertionError, match="solver_shadow"):
@@ -626,3 +644,331 @@ def test_container_phase_skips_the_log_half_under_no_tail(capsys):
 
 def test_every_phase_has_a_check_including_container():
     assert set(engine_smoke.PHASES) == {"container", "shadow", "fallback", "worker", "fanout"}
+
+
+# =============================================================================
+# 2026-11-07 assertion audit (E1-E6, internal design notes)
+# =============================================================================
+
+# --- E1: seeded demand ------------------------------------------------------
+
+def test_task_bodies_modest_set_is_tagged_and_includes_chunked_deep_tasks():
+    bodies = engine_smoke.task_bodies("r1", "2026-12-07T00:00")
+    assert len(bodies) == 6
+    for i, b in enumerate(bodies):
+        assert b["title"].startswith("[enginesmoke]")
+        assert b["source"] == {"kind": "mcp", "external_id": f"enginesmoke-r1-{i}"}
+        assert b["earliest_start"] == "2026-12-07T00:00"
+        # exactly one of duration_minutes / chunks (schema/task.ts invariant)
+        assert ("chunks" in b) != ("duration_minutes" in b)
+        assert ("group_policy" in b) == ("chunks" in b)
+        assert b["context"] in ("deep", "admin", "physical", "family")
+    chunked = [b for b in bodies if "chunks" in b]
+    assert chunked and all(b["context"] == "deep" and len(b["chunks"]) >= 2 for b in chunked)
+    assert all(engine_smoke.is_enginesmoke_task(b) for b in bodies)
+
+
+def test_task_bodies_crowded_set_matches_the_documented_fanout_week():
+    """Runbook §P: the 2026-08-26 fan-out pass seeded 24 tasks / 36 chunks,
+    ~39 h, twelve 2x60-min chunked deep tasks."""
+    bodies = engine_smoke.task_bodies("r2", "2026-12-07T00:00", crowded=True)
+    assert len(bodies) == 24
+    assert engine_smoke.seeded_chunk_count(bodies) == 36
+    chunked = [b for b in bodies if "chunks" in b]
+    assert len(chunked) == 12
+    assert all(b["context"] == "deep" and [c["duration_minutes"] for c in b["chunks"]] == [60, 60]
+               for b in chunked)
+    minutes = sum(
+        sum(c["duration_minutes"] for c in b["chunks"]) if "chunks" in b else b["duration_minutes"]
+        for b in bodies
+    )
+    assert 36 * 60 <= minutes <= 42 * 60
+    assert len({b["source"]["external_id"] for b in bodies}) == 24
+
+
+def test_is_enginesmoke_task_by_title_or_external_id():
+    assert engine_smoke.is_enginesmoke_task({"title": "[enginesmoke] task 0"})
+    assert engine_smoke.is_enginesmoke_task(
+        {"title": "renamed", "source": {"kind": "mcp", "external_id": "enginesmoke-x-1"}}
+    )
+    assert not engine_smoke.is_enginesmoke_task({"title": "Gym", "source": {"external_id": None}})
+    assert not engine_smoke.is_enginesmoke_task({"title": "[tzsmoke] task 0"})
+
+
+def test_seeded_all_placed_counts_schedule_or_dropped():
+    sched = [{"task_id": "a"}, {"task_id": "a"}, {"task_id": "other"}]
+    dropped = [{"task_id": "b"}]
+    assert engine_smoke.seeded_all_placed(sched, dropped, {"a", "b"})
+    assert not engine_smoke.seeded_all_placed(sched, dropped, {"a", "b", "c"})
+    assert not engine_smoke.seeded_all_placed([], [], {"a"})
+
+
+def test_n_tasks_ok():
+    assert engine_smoke.n_tasks_ok({"n_tasks": 6}, 6)
+    assert engine_smoke.n_tasks_ok({"n_tasks": 9}, 6)
+    assert not engine_smoke.n_tasks_ok({"n_tasks": 0}, 6)
+    assert not engine_smoke.n_tasks_ok({"n_tasks": None}, 6)
+
+
+# --- E6: row scoping + posture ---------------------------------------------
+
+def test_solver_call_sql_scopes_to_owner_and_api_trigger():
+    sql = engine_smoke.solver_call_sql("2026-12-07T00:00", "2026-11-07T00:00:00.000Z", "a@example.com")
+    assert "window_start = '2026-12-07T00:00'" in sql
+    assert "at >= '2026-11-07T00:00:00.000Z'" in sql
+    assert "owner = 'a@example.com'" in sql
+    assert "trigger = 'api'" in sql
+
+
+@pytest.mark.parametrize("pinned,deployed,ok", [
+    ("shadow", {"SOLVER_ENGINE": "shadow"}, True),
+    ("shadow", {"SOLVER_ENGINE": "fallback"}, False),
+    ("container", {}, True),
+    ("worker", {}, False),
+    ("fallback", {"SOLVER_ENGINE": "fallback"}, True),
+])
+def test_posture_matches_plain_phases(pinned, deployed, ok):
+    matched, why = engine_smoke.posture_matches(pinned, deployed)
+    assert matched is ok
+    if not ok:
+        assert "SOLVER_ENGINE" in why
+
+
+def test_posture_matches_fanout_needs_engine_mode_flag_and_threshold():
+    good = {"SOLVER_ENGINE": "worker", "SOLVER_ENGINE_FANOUT": "true",
+            "SOLVER_ENGINE_FANOUT_MIN_CHUNKS": "1"}
+    assert engine_smoke.posture_matches("fanout", good, seeded_chunks=36)[0]
+    assert engine_smoke.posture_matches("fanout", {**good, "SOLVER_ENGINE": "fallback"}, seeded_chunks=36)[0]
+    ok, why = engine_smoke.posture_matches("fanout", {**good, "SOLVER_ENGINE": "shadow"}, seeded_chunks=36)
+    assert not ok and "SOLVER_ENGINE" in why
+    ok, why = engine_smoke.posture_matches("fanout", {**good, "SOLVER_ENGINE_FANOUT": "false"}, seeded_chunks=36)
+    assert not ok and "SOLVER_ENGINE_FANOUT" in why
+    ok, why = engine_smoke.posture_matches(
+        "fanout", {**good, "SOLVER_ENGINE_FANOUT_MIN_CHUNKS": "48"}, seeded_chunks=36)
+    assert not ok and "MIN_CHUNKS" in why
+    # unset MIN_CHUNKS = the runtime default 24, which 36 seeded chunks clear
+    unset = {k: v for k, v in good.items() if k != "SOLVER_ENGINE_FANOUT_MIN_CHUNKS"}
+    assert engine_smoke.posture_matches("fanout", unset, seeded_chunks=36)[0]
+    assert not engine_smoke.posture_matches("fanout", unset, seeded_chunks=8)[0]
+
+
+def test_worker_phase_requires_no_http_call():
+    with pytest.raises(AssertionError, match="W1"):
+        engine_smoke.check_worker(d1_row(attempts=1, http_status=200), [])
+
+
+def test_container_phase_cross_checks_the_served_diagnostics_line():
+    row = d1_row(engine="container", attempts=1, http_status=200, round_trip_ms=88)
+    with pytest.raises(AssertionError, match="C2"):
+        engine_smoke.check_container(row, [])  # no diagnostics line joins the row
+    with pytest.raises(AssertionError, match="C2"):
+        engine_smoke.check_container(
+            row, [("solver_diagnostics", {"engine": "worker", "round_trip_ms": 88})])
+    # another resolve's diagnostics line does not satisfy (or fail) the join
+    engine_smoke.check_container(row, [
+        ("solver_diagnostics", {"engine": "worker", "round_trip_ms": 7}),
+        ("solver_diagnostics", {"engine": "container", "round_trip_ms": 88}),
+    ])
+
+
+# --- E3: join log lines to the row ------------------------------------------
+
+def _shadow(wall, **over):
+    p = json.loads(SHADOW_OK.split(" ", 1)[1])
+    p["container_wall_ms"] = wall
+    p.update(over)
+    return ("solver_shadow", p)
+
+
+def test_shadow_line_for_row_joins_on_container_wall():
+    row = d1_row(engine="container", attempts=1, http_status=200, round_trip_ms=42)
+    line = engine_smoke.shadow_line_for_row([_shadow(17), _shadow(42), _shadow(99)], row)
+    assert line["container_wall_ms"] == 42
+
+
+def test_shadow_line_for_row_rejects_none_or_ambiguous():
+    row = d1_row(engine="container", attempts=1, http_status=200, round_trip_ms=42)
+    with pytest.raises(AssertionError, match="SOLVER_ENGINE"):
+        engine_smoke.shadow_line_for_row([_shadow(17)], row)
+    with pytest.raises(AssertionError, match="ambiguous"):
+        engine_smoke.shadow_line_for_row([_shadow(42), _shadow(42)], row)
+
+
+def test_shadow_ignores_another_resolves_failing_line(capsys):
+    """A cron replan's crash line in the same tail window is a NOTE, not this
+    run's failure."""
+    row = d1_row(engine="container", attempts=1, http_status=200, round_trip_ms=42)
+    crash = json.loads(SHADOW_CRASH.split(" ", 1)[1])
+    crash["container_wall_ms"] = 500
+    engine_smoke.check_shadow(row, [("solver_shadow", crash), _shadow(42)])
+    assert "S2 PASS" in capsys.readouterr().out
+
+
+def test_fallback_ignores_other_resolves_lines():
+    events = [
+        ("solver_fallback", {"reason": "engine_uncertified", "container_wall_ms": 999}),
+        ("solver_engine_disagreement", {"call_id": "other-call"}),
+    ]
+    engine_smoke.check_fallback(d1_row(), events)
+
+
+def test_fallback_rejects_a_disagreement_for_this_call():
+    with pytest.raises(AssertionError, match="disagreement"):
+        engine_smoke.check_fallback(d1_row(), [("solver_engine_disagreement", {"call_id": "call-1"})])
+
+
+# --- E2: shadow objective parity --------------------------------------------
+
+def test_shadow_both_optimal_requires_objective_agreement():
+    row = d1_row(engine="container", attempts=1, http_status=200, round_trip_ms=42)
+    with pytest.raises(AssertionError, match="objective"):
+        engine_smoke.check_shadow(row, [_shadow(
+            42, engine_objective_total=151, objective_agree=False)])
+
+
+def test_shadow_optimal_vs_feasible_objective_difference_is_a_note():
+    row = d1_row(engine="container", attempts=1, http_status=200, round_trip_ms=42)
+    engine_smoke.check_shadow(row, [_shadow(
+        42, engine_status="FEASIBLE", engine_objective_total=151,
+        objective_agree=False, status_agree=False)])
+
+
+def test_shadow_with_seeded_demand_rejects_an_unsat_engine():
+    row = d1_row(engine="container", attempts=1, http_status=200, round_trip_ms=42)
+    with pytest.raises(AssertionError, match="engine_status"):
+        engine_smoke.check_shadow(row, [_shadow(
+            42, engine_status="UNSAT", container_status="UNSAT",
+            engine_objective_total=None, container_objective_total=None,
+            objective_agree=None)])
+
+
+# --- E4: fan-out joined to the served row -----------------------------------
+
+def _fanout_events(subsolves=4, batches=1, diag_subsolves=None, gate_call="call-1"):
+    return [
+        ("engine_fanout_gate", {"call_id": gate_call, "eligible": True, "chunk_count": 36,
+                                "min_chunks": 1, "binding_bound": True}),
+        _diag(subsolves if diag_subsolves is None else diag_subsolves),
+        ("engine_fanout", {"subsolves": subsolves, "batches": batches, "wall_ms": 10}),
+    ]
+
+
+def test_check_fanout_requires_the_gate_for_this_call():
+    with pytest.raises(AssertionError, match="FN4"):
+        engine_smoke.check_fanout(_row(), _fanout_events(gate_call="other-call"))
+
+
+def test_check_fanout_requires_the_served_diagnostics_line():
+    events = [e for e in _fanout_events() if e[0] != "solver_diagnostics"]
+    with pytest.raises(AssertionError, match="solver_diagnostics"):
+        engine_smoke.check_fanout(_row(), events)
+
+
+def test_check_fanout_diag_must_match_a_summary():
+    with pytest.raises(AssertionError, match="fanout_subsolves"):
+        engine_smoke.check_fanout(_row(), _fanout_events(subsolves=4, diag_subsolves=5))
+
+
+def test_check_fanout_batch_bounds():
+    """Batches of <= 8 (fanout.ts DEFAULT_FANOUT_BATCH_CAP), one or more per
+    improvement round, so ceil(subsolves/8) <= batches <= subsolves (the
+    2026-08-26 pass ran 8 sub-solves in 5 batches)."""
+    engine_smoke.check_fanout(_row(), _fanout_events(subsolves=8, batches=5))
+    engine_smoke.check_fanout(_row(), _fanout_events(subsolves=17, batches=3))
+    with pytest.raises(AssertionError, match="batches"):
+        engine_smoke.check_fanout(_row(), _fanout_events(subsolves=17, batches=2))
+    with pytest.raises(AssertionError, match="batches"):
+        engine_smoke.check_fanout(_row(), _fanout_events(subsolves=3, batches=4))
+
+
+def test_check_fanout_subsolve_cap():
+    with pytest.raises(AssertionError, match="cap"):
+        engine_smoke.check_fanout(_row(), _fanout_events(subsolves=25, batches=4))
+
+
+def test_diagnostics_line_is_an_engine_event(tmp_path):
+    assert "solver_diagnostics" in engine_smoke.ENGINE_EVENTS
+
+
+# --- E5: --no-tail terminal line --------------------------------------------
+
+def test_terminal_line_distinguishes_a_no_tail_run():
+    assert engine_smoke.terminal_line([]) == "ALL PASS"
+    assert engine_smoke.terminal_line([("solver_shadow", {})]) == "ALL PASS"
+    assert engine_smoke.terminal_line(None) == "PARTIAL PASS (log checks skipped)"
+
+
+# --- E1 cleanup verification ------------------------------------------------
+
+def test_leftover_tasks_finds_tagged_rows_only():
+    listed = [
+        {"id": "1", "title": "[enginesmoke] task 0"},
+        {"id": "2", "title": "Gym"},
+        {"id": "3", "title": "x", "source": {"kind": "mcp", "external_id": "enginesmoke-r-3"}},
+    ]
+    assert engine_smoke.leftover_task_ids(listed) == ["1", "3"]
+
+
+class _Resp:
+    def __init__(self, status, body=None):
+        self.status_code = status
+        self._body = body or {}
+        self.text = json.dumps(self._body)
+
+    def json(self):
+        return self._body
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(self.status_code)
+
+
+class _FakeSched:
+    """Records calls; `tasks` is what GET /v1/tasks lists, `plan_status` what
+    GET /v1/plans/{hash} answers after the DELETE."""
+    def __init__(self, tasks, plan_status=404):
+        self.tasks = tasks
+        self.plan_status = plan_status
+        self.calls = []
+
+    def request(self, method, path, **_kw):
+        self.calls.append((method, path))
+        if method == "DELETE" and path.startswith("/v1/tasks/"):
+            tid = path.rsplit("/", 1)[1]
+            self.tasks = [t for t in self.tasks if t["id"] != tid]
+            return _Resp(204)
+        if method == "DELETE":
+            return _Resp(204)
+        if path == "/v1/tasks":
+            return _Resp(200, {"tasks": self.tasks})
+        return _Resp(self.plan_status, {})
+
+
+def test_cleanup_deletes_and_verifies_by_relisting(capsys):
+    fake = _FakeSched([{"id": "t1", "title": "[enginesmoke] task 0"}, {"id": "x", "title": "Gym"}])
+    assert engine_smoke.cleanup(fake, ["t1"], "h" * 64)
+    assert ("DELETE", "/v1/plans/" + "h" * 64) in fake.calls
+    assert ("GET", "/v1/plans/" + "h" * 64) in fake.calls
+    assert fake.calls[-1] == ("GET", "/v1/tasks")
+    assert "CLEANUP PASS" in capsys.readouterr().out
+
+
+def test_cleanup_fails_when_a_tagged_task_survives():
+    # a leftover the run did not know about (e.g. a POST whose response was lost)
+    fake = _FakeSched([{"id": "t9", "title": "[enginesmoke] task 9"}])
+    assert not engine_smoke.cleanup(fake, ["t1"], None)
+
+
+def test_cleanup_fails_when_the_plan_still_reads():
+    fake = _FakeSched([], plan_status=200)
+    assert not engine_smoke.cleanup(fake, ["t1"], "h" * 64)
+
+
+def test_sweep_leftovers_deletes_only_tagged_tasks():
+    fake = _FakeSched([{"id": "t1", "title": "[enginesmoke] task 0"}, {"id": "x", "title": "Gym"}])
+    assert engine_smoke.sweep_leftovers(fake) == 1
+    assert [t["id"] for t in fake.tasks] == ["x"]
+
+
+if __name__ == "__main__":
+    sys.exit(__import__("pytest").main([__file__, "-v"]))

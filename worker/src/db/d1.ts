@@ -3,6 +3,8 @@
 // one, so an unscoped call is impossible to write and any caller that forgets
 // the owner is a compile error. Owner is enforced in SQL, not in the handler.
 
+import { BODY_KEEPING_STORED_PLACEMENT_SQL, bodyKeepingStoredPlacementBinds } from "../group-moves/memo-sql";
+
 export function requireOwner(ownerSubject: string): string {
   if (!ownerSubject) throw new Error("owner_scope_missing");
   return ownerSubject;
@@ -87,6 +89,44 @@ export async function putTaskRow<TBody>(
       row.status, row.created_at, row.updated_at,
     )
     .run();
+}
+
+/** SR-02: task rows one owner may create through the API, every status counted
+ *  (nothing prunes done rows). Generous on purpose: the heaviest plausible user
+ *  (30 tasks/week + 5 daily templates) accumulates ≈ 3,400 rows a year, so this
+ *  is ≈ 6 years of that (plan 2026-11-10-secfix-wave-3 §3). The recurrence
+ *  sweep is not held to it (a user at the quota still gets their recurring
+ *  tasks); it is held to RECURRENCE_ROW_CEILING instead. */
+export const TASKS_ROW_QUOTA = 20_000;
+
+/** SR-02: task rows one owner may hold, from any source, before the recurrence
+ *  sweep stops materialising (`runRecurrenceSweep`, checked inside its INSERT).
+ *  The templates quota alone doesn't bound the sweep: resolve accepts a window
+ *  of up to 366 days, so 500 DAILY templates would add ≈ 180,000 rows per
+ *  resolve, repeatably. Twice the API quota, so an owner at the quota keeps
+ *  their recurring tasks for years. */
+export const RECURRENCE_ROW_CEILING = 2 * TASKS_ROW_QUOTA;
+
+/** Insert a NEW task row unless its owner already has `quota` rows. The count
+ *  is evaluated inside the INSERT, so a concurrent burst at the boundary admits
+ *  exactly one row. No upsert clause: the caller mints a fresh id. Returns
+ *  whether the row was written. */
+export async function insertTaskRowWithinQuota<TBody>(
+  db: D1Database, ownerSubject: string, row: TaskRow<TBody>, quota: number = TASKS_ROW_QUOTA,
+): Promise<boolean> {
+  const owner = requireOwner(ownerSubject);
+  const r = await db
+    .prepare(
+      `INSERT INTO tasks (id, owner_subject, body, template_id, project_id, status, created_at, updated_at)
+       SELECT ?,?,?,?,?,?,?,?
+       WHERE (SELECT COUNT(*) FROM tasks WHERE owner_subject = ?) < ?`,
+    )
+    .bind(
+      row.id, owner, JSON.stringify(row.body), row.template_id, row.project_id,
+      row.status, row.created_at, row.updated_at, owner, quota,
+    )
+    .run();
+  return r.meta.changes === 1;
 }
 
 /**
@@ -176,8 +216,10 @@ export function patchTaskRowStmt<TBody>(
   },
 ): D1PreparedStatement {
   const owner = requireOwner(ownerSubject);
-  const sets: string[] = ["body = ?", "updated_at = ?"];
-  const binds: unknown[] = [JSON.stringify(fields.body), fields.updatedAt];
+  // G19: the group-placement memo is taken from the row at write time, not
+  // from the (possibly stale) body the handler read (group-moves/memo.ts).
+  const sets: string[] = [`body = ${BODY_KEEPING_STORED_PLACEMENT_SQL}`, "updated_at = ?"];
+  const binds: unknown[] = [...bodyKeepingStoredPlacementBinds(JSON.stringify(fields.body)), fields.updatedAt];
   if (fields.status !== undefined) { sets.push("status = ?"); binds.push(fields.status); }
   if ("templateId" in fields) { sets.push("template_id = ?"); binds.push(fields.templateId ?? null); }
   if ("projectId" in fields) { sets.push("project_id = ?"); binds.push(fields.projectId ?? null); }

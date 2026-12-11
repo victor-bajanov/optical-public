@@ -20,7 +20,7 @@ export function mountMeetingPolicyRoute(
     operationId: "getMeetingPolicy",
     summary: "Retrieve the caller's effective owned-meeting attendee-enforcement default.",
     description:
-      "Return the account-level default for which attendees' busy times constrain an owned meeting's placement when the meeting itself does not override it. Owner-scoped: the caller's own configured value, else the instance default (not_declined).",
+      "Return the account-level default for which attendees' busy times constrain an owned meeting's placement when the meeting itself does not override it. Owner-scoped: the caller's own configured value, else the instance default (not_declined). Where the deployment enables group-cost moves (GROUP_COST_MOVES_ENABLED), the policy governs only attendees who are not Optical users: Optical attendees the organiser can read are always priced (the meeting's time is chosen for its cost across their weeks) and their hard busy always constrains, whatever the policy says.",
     security: [{ BearerAuth: [] }],
     responses: {
       200: {

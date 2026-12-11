@@ -5,7 +5,15 @@ import { TaskCreate } from "../schema/task";
 
 /** Keys the materialiser owns — task_body must never override these. project_id
  *  is intentionally absent: a template targets a project via task_body.project_id. */
-const RESERVED_TASK_BODY_KEYS = ["template_id", "earliest_start", "pinned_at", "source"] as const;
+export const RESERVED_TASK_BODY_KEYS = ["template_id", "earliest_start", "pinned_at", "source"] as const;
+
+/** A copy of `taskBody` without the materialiser-owned keys. The template
+ *  routes store this (SR-02), so junk under those names is never kept. */
+export function stripReservedTaskBodyKeys<T extends Record<string, unknown>>(taskBody: T): Omit<T, (typeof RESERVED_TASK_BODY_KEYS)[number]> {
+  const out: Record<string, unknown> = { ...taskBody };
+  for (const k of RESERVED_TASK_BODY_KEYS) delete out[k];
+  return out as Omit<T, (typeof RESERVED_TASK_BODY_KEYS)[number]>;
+}
 
 export interface TemplateBody {
   title: string;
@@ -92,8 +100,7 @@ export function materialiseTemplate(
     const earliestStart = pinnedAt
       ?? fromLocalNaiveCompatible(`${occ}T00:00:00` as LocalNaive, homeTz);
 
-    const reservedStripped = { ...(tplBody.task_body ?? {}) };
-    for (const k of RESERVED_TASK_BODY_KEYS) delete reservedStripped[k];
+    const reservedStripped: Record<string, unknown> = stripReservedTaskBodyKeys(tplBody.task_body ?? {});
     // Card E: a pinned_tz template's windows are read in that zone, so its
     // instances carry it on every window without one. Untimezoned templates stay
     // unstamped (their windows follow the user's tz until a change freezes them).

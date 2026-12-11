@@ -5,7 +5,8 @@ import { OpenAPIHono } from "@hono/zod-openapi";
 import {
   acceptLinkAnchorHolds, clearIdentityAnchor, identityAnchorTag, pollStatusLinkAnchorHolds, readRebindTarget,
 } from "../../src/auth/identity-rebind";
-import { storeIdentityTokens } from "../../src/auth/identity-store";
+import { storeIdentityTokens, __setProviderSwitchNoticeForTests } from "../../src/auth/identity-store";
+import type { DelegationNotice } from "../../src/delegations/notices";
 import { signCapability, signCapabilityWithEnv } from "../../src/auth/capability";
 import { capabilityHmacKey, hashingKey } from "../../src/auth/crypto-keys";
 import { mountAcceptRoute } from "../../src/planning/accept";
@@ -17,6 +18,7 @@ import { runMondayResolve } from "../../src/cron/monday-resolve";
 import { runWebhookReplan } from "../../src/webhooks/google-calendar";
 import { hashToken } from "../../src/auth/tokens";
 import { seedMissingDefaultContexts } from "../fixtures/seed-contexts";
+import { DELEGATION_TEST_ALLOWLIST } from "../fixtures/delegation-env";
 
 // What an admin rebind (clearIdentityAnchor) does to the capability links the
 // previous holder of an address may still carry, beyond the sessions, codes and
@@ -117,6 +119,17 @@ describe("clearIdentityAnchor: the stored refresh credential", () => {
 
 describe("clearIdentityAnchor: calendar feeds", () => {
   it("revokes the subject's live feed tokens and no one else's", async () => {
+    const target = await readRebindTarget(env.DB, A);
+    expect(await clearIdentityAnchor(env.DB, A, target!)).toBe(true);
+    expect(await liveFeeds()).toEqual(["other-feed"]);
+  });
+
+  // Decision 37 (0051): a feed A issued for another owner under act-as went
+  // to A, so A's rebind revokes it too.
+  it("revokes a feed the subject issued as a delegate for another owner", async () => {
+    await env.DB.prepare(
+      "INSERT INTO calendar_feed_tokens (id, owner_subject, token_hash, label, reveal_rules, created_at, actor_subject) VALUES ('other-by-a', ?, 'h-oa', 'l-oa', '[]', '2026-01-01T00:00:00Z', ?)",
+    ).bind(OTHER, A).run();
     const target = await readRebindTarget(env.DB, A);
     expect(await clearIdentityAnchor(env.DB, A, target!)).toBe(true);
     expect(await liveFeeds()).toEqual(["other-feed"]);
@@ -322,7 +335,8 @@ describe("identityAnchorTag", () => {
 // (signCapabilityWithEnv's type requires the claim; these pin its value.)
 describe("accept links carry the subject's anchor at every signer", () => {
   const SUBJ = "primary";
-  const anchorOf = (url: string): string | undefined => {
+  const anchorOf = (url: string | undefined): string | undefined => {
+    if (url === undefined) throw new Error("no accept link");
     const t = decodeURIComponent(/[?&]t=([^&\s]+)/.exec(url)![1]!);
     const b64 = t.split(".")[0]!.replace(/-/g, "+").replace(/_/g, "/");
     return (JSON.parse(atob(b64)) as { anchor?: string }).anchor;
@@ -405,5 +419,161 @@ describe("accept links carry the subject's anchor at every signer", () => {
     }, { ...env, AGENT_CONFIRM_CLIENT_IDS: "agent-client", OAUTH_ISSUER: "https://scheduler.example.com" });
     expect(res.status).toBe(202);
     expect(anchorOf(notify.sent[0]!.opts.acceptUrl)).toBe(await identityAnchorTag(env, SUBJ));
+  });
+});
+
+// Delegated access, card T8 test 3 (plan §4.9, scenario H): an admin rebind
+// of either party deletes that subject's delegations rows (as principal and
+// as delegate) and the agent-confirm rows they asked for as an actor, in the
+// same CAS batch; a principal's channel row also forgets the credential that
+// armed it, and channels the subject armed on principals' calendars as a
+// delegate are forgotten (their credential is wiped in the same batch). A
+// provider switch deletes the rows of the other provider and tells the
+// delegate.
+describe("card T8: rebind and provider switch vs delegations", () => {
+  const P = "t8-exec@example.com";
+  const D = "t8-asst@example.com";
+  const X = "t8-other@example.com";
+
+  async function pairRow(owner: string, delegate: string, provider = "google") {
+    await env.DB.prepare(
+      `INSERT INTO delegations (owner_subject, delegate_subject, provider, calendar_target, status, created_at)
+       VALUES (?, ?, ?, ?, 'active', '2026-11-01T00:00:00.000Z')`,
+    ).bind(owner, delegate, provider, owner).run();
+  }
+  async function syncRow(owner: string, credential: string | null) {
+    await env.DB.prepare(
+      `INSERT INTO calendar_sync (owner_subject, calendar_id, next_sync_token, channel_id, channel_token, channel_expires_at, channel_resource_id, channel_callback_url, credential_subject)
+       VALUES (?, 'primary', 'sync', ?, 'tok', '2099-01-01T00:00:00Z', 'res', 'https://cb', ?)`,
+    ).bind(owner, `chan-${owner}`, credential).run();
+  }
+  async function pending(id: string, owner: string, actor: string | null) {
+    await env.DB.prepare(
+      `INSERT INTO pending_actions (id, owner_subject, op, payload, summary, created_at, expires_at, actor_subject)
+       VALUES (?, ?, 'commit', '{}', 's', '2026-11-01T00:00:00Z', '2099-01-01T00:00:00Z', ?)`,
+    ).bind(id, owner, actor).run();
+  }
+  const pairs = async () =>
+    (await env.DB.prepare("SELECT owner_subject || '>' || delegate_subject AS k FROM delegations ORDER BY k").all<{ k: string }>())
+      .results.map((r) => r.k);
+  const pendingIds = async () =>
+    (await env.DB.prepare("SELECT id FROM pending_actions ORDER BY id").all<{ id: string }>()).results.map((r) => r.id);
+  const sync = (owner: string) =>
+    env.DB.prepare("SELECT channel_id, next_sync_token, credential_subject FROM calendar_sync WHERE owner_subject = ?")
+      .bind(owner).first<Record<string, unknown>>();
+
+  beforeEach(async () => {
+    for (const t of ["delegations", "calendar_sync", "pending_actions"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+    await seedIdentity(P, "google", "sub-p");
+    await seedIdentity(D, "google", "sub-d");
+    await seedIdentity(X, "google", "sub-x");
+    await pairRow(P, D);
+    await pairRow(X, D);
+    await pairRow(D, X); // D is also someone's principal
+    await pairRow(X, P);
+  });
+
+  it("rebinding a principal deletes every row naming them, in the CAS batch, and forgets the delegate credential on their channel row", async () => {
+    await syncRow(P, D);
+    await pending("pa-p-by-d", P, D);
+    const target = await readRebindTarget(env.DB, P);
+    expect(await clearIdentityAnchor(env.DB, P, target!)).toBe(true);
+    expect(await pairs()).toEqual([`${D}>${X}`, `${X}>${D}`]);
+    expect(await sync(P)).toEqual({ channel_id: null, next_sync_token: null, credential_subject: null });
+    expect(await pendingIds()).toEqual([]);
+  });
+
+  it("rebinding a delegate deletes their rows on both sides, the confirms they asked for as an actor, and forgets channels their credential armed", async () => {
+    await syncRow(X, D); // D armed X's channel
+    await syncRow(D, null); // D's own channel
+    await pending("pa-x-by-d", X, D);
+    await pending("pa-x-own", X, null);
+    await pending("pa-d-own", D, null);
+    const target = await readRebindTarget(env.DB, D);
+    expect(await clearIdentityAnchor(env.DB, D, target!)).toBe(true);
+    expect(await pairs()).toEqual([`${X}>${P}`]);
+    expect(await pendingIds()).toEqual(["pa-x-own"]);
+    expect(await sync(X)).toEqual({ channel_id: null, next_sync_token: null, credential_subject: null });
+    expect((await sync(D))?.channel_id).toBeNull();
+  });
+
+  it("a rebind that loses its CAS deletes nothing", async () => {
+    await syncRow(X, D);
+    await pending("pa-x-by-d", X, D);
+    const target = await readRebindTarget(env.DB, D);
+    await env.DB.prepare("UPDATE identity_tokens SET provider_subject = 'sub-d2' WHERE account_email = ?").bind(D).run();
+    expect(await clearIdentityAnchor(env.DB, D, target!)).toBe(false);
+    expect(await pairs()).toEqual([`${D}>${X}`, `${P}>${D}`, `${X}>${D}`, `${X}>${P}`]);
+    expect(await pendingIds()).toEqual(["pa-x-by-d"]);
+    expect((await sync(X))?.credential_subject).toBe(D);
+  });
+
+  describe("provider switch (scenario H)", () => {
+    const ON = { ...env, DELEGATION_ENABLED: "true", MEMBERSHIP_ALLOWLIST: DELEGATION_TEST_ALLOWLIST } as typeof env;
+    const tok = { refreshToken: "r", accessToken: "a", expiresIn: 3600, scope: "s" };
+    let notices: DelegationNotice[];
+    beforeEach(() => {
+      notices = [];
+      __setProviderSwitchNoticeForTests(async (_e, n) => { notices.push(n); });
+    });
+    afterEach(() => __setProviderSwitchNoticeForTests(null));
+
+    it("a principal switching to Microsoft loses the Google rows naming them; each delegate is told", async () => {
+      await pairRow(P, "t8-ms-asst@example.com", "microsoft");
+      await storeIdentityTokens(ON, P, tok, "microsoft", "tid:oid-p", P);
+      expect(await pairs()).toEqual([`${D}>${X}`, `${P}>t8-ms-asst@example.com`, `${X}>${D}`]);
+      expect(notices).toEqual([
+        { kind: "provider_mismatch", to: "delegate", principal: P, delegate: D },
+      ]);
+    });
+
+    it("a delegate switching provider forgets the channels their credential armed on principals' calendars", async () => {
+      await syncRow(X, D);
+      await syncRow(P, null);
+      await storeIdentityTokens(ON, D, tok, "microsoft", "tid:oid-d", D);
+      expect(await sync(X)).toEqual({ channel_id: null, next_sync_token: null, credential_subject: null });
+      expect((await sync(P))?.channel_id).toBe(`chan-${P}`);
+    });
+
+    it("a refused switch leaves the channels the account armed alone", async () => {
+      await syncRow(X, D);
+      const REFUSE = { ...ON, REFUSE_PROVIDER_REBIND: "true" } as typeof env;
+      await expect(storeIdentityTokens(REFUSE, D, tok, "microsoft", "tid:oid-d", D)).rejects.toThrow("provider_rebind_refused");
+      expect((await sync(X))?.credential_subject).toBe(D);
+    });
+
+    it("a never-signed-in principal whose first sign-in is the other provider loses those rows too", async () => {
+      const N = "t8-new-exec@example.com";
+      await pairRow(N, D);
+      await storeIdentityTokens(ON, N, tok, "microsoft", "tid:oid-n", N);
+      expect((await pairs()).filter((k) => k.startsWith(N))).toEqual([]);
+      expect(notices).toEqual([{ kind: "provider_mismatch", to: "delegate", principal: N, delegate: D }]);
+    });
+
+    it("a same-provider sign-in keeps every row and tells nobody", async () => {
+      await storeIdentityTokens(ON, P, tok, "google", "sub-p", P);
+      expect(await pairs()).toEqual([`${D}>${X}`, `${P}>${D}`, `${X}>${D}`, `${X}>${P}`]);
+      expect(notices).toEqual([]);
+    });
+
+    it("a switch refused by REFUSE_PROVIDER_REBIND writes nothing and tells nobody", async () => {
+      const REFUSE = { ...ON, REFUSE_PROVIDER_REBIND: "true" } as typeof env;
+      await expect(storeIdentityTokens(REFUSE, P, tok, "microsoft", "tid:oid-p", P)).rejects.toThrow("provider_rebind_refused");
+      expect(await pairs()).toEqual([`${D}>${X}`, `${P}>${D}`, `${X}>${D}`, `${X}>${P}`]);
+      expect(notices).toEqual([]);
+    });
+
+    it("flag on without an allow-list (security fix 1: delegation off): the stale rows go, nobody is mailed", async () => {
+      const noList = { ...ON, MEMBERSHIP_ALLOWLIST: "" } as typeof env;
+      await storeIdentityTokens(noList, P, tok, "microsoft", "tid:oid-p", P);
+      expect((await pairs()).filter((k) => k.startsWith(`${P}>`))).toEqual([]);
+      expect(notices).toEqual([]);
+    });
+
+    it("with DELEGATION_ENABLED off the stale rows still go (they could never route), but nobody is mailed", async () => {
+      await storeIdentityTokens(env, P, tok, "microsoft", "tid:oid-p", P);
+      expect((await pairs()).filter((k) => k.startsWith(`${P}>`))).toEqual([]);
+      expect(notices).toEqual([]);
+    });
   });
 });

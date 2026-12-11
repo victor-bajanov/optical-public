@@ -3,8 +3,9 @@ import type { Env } from "../env";
 import { hashToken } from "../auth/tokens";
 import { hashingKey } from "../auth/crypto-keys";
 import { bumpLastSeenBestEffort, isActivityBumpDue } from "../db/users";
+import { delegationEnabled } from "../auth/credential-route";
 
-type Vars = { clientId: string; scopes: string[]; subject?: string };
+type Vars = { clientId: string; scopes: string[]; subject?: string; actorIsDelegate?: boolean };
 
 /** The OAuth client id requireBearer authenticated this request with, or
  *  undefined when no bearer ran (capability links, public pages, cron). Read
@@ -29,15 +30,22 @@ export const requireBearer: MiddlewareHandler<{ Bindings: Env; Variables: Vars }
   // never authenticate as access tokens (token-confusion / rotation bypass).
   // The LEFT JOIN reads the subject's users row in the same round trip, so the
   // last_seen bump below costs no extra query on the (common) throttled path.
+  // With delegated access on, the same read answers "is the subject anyone's
+  // delegate?" (requireSubject's owner_required rule, decision 25); with it
+  // off the query is exactly today's and never names the delegations table.
+  const delegateColumn = delegationEnabled(c.env)
+    ? `, EXISTS (SELECT 1 FROM delegations d WHERE d.delegate_subject = t.subject) AS is_delegate`
+    : "";
   const row = await c.env.DB.prepare(
     `SELECT t.client_id, t.scopes, t.subject, t.expires_at, t.revoked_at,
             u.is_active AS user_is_active, u.last_seen AS user_last_seen,
-            u.retention_warned_at AS user_retention_warned_at
+            u.retention_warned_at AS user_retention_warned_at${delegateColumn}
        FROM oauth_tokens t LEFT JOIN users u ON u.subject = t.subject
       WHERE t.hashed_token = ? AND t.refresh_of IS NULL`,
   ).bind(hashed).first<{
     client_id: string; scopes: string; subject: string | null; expires_at: string | null; revoked_at: string | null;
     user_is_active: number | null; user_last_seen: string | null; user_retention_warned_at: string | null;
+    is_delegate?: number;
   }>();
   if (!row) return c.json({ error: "invalid_token" }, 401);
   if (row.revoked_at) return c.json({ error: "revoked_token" }, 401);
@@ -46,6 +54,7 @@ export const requireBearer: MiddlewareHandler<{ Bindings: Env; Variables: Vars }
   c.set("scopes", row.scopes.split(" ").filter(Boolean));
   if (row.subject) {
     c.set("subject", row.subject);
+    if (row.is_delegate !== undefined) c.set("actorIsDelegate", row.is_delegate === 1);
     // O10a: authenticated use is activity, so retention (RETENTION_DAYS) never
     // sweeps a user who works only through refreshed bearer tokens. Only an
     // ACTIVE users row is bumped (no row / offboarded: skip; the UPDATE's own

@@ -54,6 +54,12 @@ export async function readRebindTarget(db: D1Database, subject: string): Promise
  * acting on the account once the next identity's credential is behind it.
  * Connected clients must re-authorise.
  *
+ * Delegated access (plan 2026-11-01 §4.9): the same batch deletes every
+ * delegations row naming the subject (as principal or delegate), the
+ * pending_actions they asked for as an actor, and forgets the credential
+ * recorded on their channel row and on any principal's row their credential
+ * armed.
+ *
  * The same batch deletes the subject's pending (uncommitted) proposed_plans,
  * which the previous holder's emailed accept links name, and revokes its live
  * calendar feed tokens, whose URLs would otherwise serve the next identity's
@@ -76,20 +82,35 @@ export async function clearIdentityAnchor(
   const cas = [subject, expected.storedProvider, expected.providerSubject, expected.loginEmail];
   const guard = `EXISTS (SELECT 1 FROM identity_tokens WHERE ${unchanged})`;
   const results = await db.batch([
+    // The subject's own channel row, and (delegated access, 0049) any row on
+    // a principal's calendar the subject's credential armed as a delegate:
+    // that credential is wiped below, so nothing could stop or renew it.
+    // Either way the recorded credential goes too, so the next renewal arms
+    // afresh through the principal's route. The provider channel itself
+    // dies at its expiry; its pushes find no row (404 unknown_channel).
     db.prepare(
       `UPDATE calendar_sync SET next_sync_token = NULL, channel_id = NULL, channel_token = NULL,
-         channel_expires_at = NULL, channel_resource_id = NULL, channel_callback_url = NULL
-       WHERE owner_subject = ? AND ${guard}`,
-    ).bind(subject, ...cas),
+         channel_expires_at = NULL, channel_resource_id = NULL, channel_callback_url = NULL, credential_subject = NULL
+       WHERE (owner_subject = ? OR credential_subject = ?) AND ${guard}`,
+    ).bind(subject, subject, ...cas),
     db.prepare(`UPDATE oauth_tokens SET revoked_at = ? WHERE subject = ? AND revoked_at IS NULL AND ${guard}`)
       .bind(new Date().toISOString(), subject, ...cas),
     db.prepare(`DELETE FROM oauth_codes WHERE subject = ? AND ${guard}`).bind(subject, ...cas),
-    db.prepare(`DELETE FROM pending_actions WHERE owner_subject = ? AND ${guard}`).bind(subject, ...cas),
+    // Agent-confirm links the subject owns, and (0050) those they asked for
+    // as an actor on a principal's state: both went to the previous holder.
+    db.prepare(`DELETE FROM pending_actions WHERE (owner_subject = ? OR actor_subject = ?) AND ${guard}`)
+      .bind(subject, subject, ...cas),
+    // Delegated access (0048, plan §4.9): every pairing naming the subject,
+    // as principal or as delegate. The next act-as rediscovers from the
+    // provider if the sharing still stands for whoever holds the address.
+    db.prepare(`DELETE FROM delegations WHERE (owner_subject = ? OR delegate_subject = ?) AND ${guard}`)
+      .bind(subject, subject, ...cas),
     db.prepare(`DELETE FROM proposed_plans WHERE subject = ? AND committed_at IS NULL AND ${guard}`)
       .bind(subject, ...cas),
     db.prepare(
-      `UPDATE calendar_feed_tokens SET revoked_at = ? WHERE owner_subject = ? AND revoked_at IS NULL AND ${guard}`,
-    ).bind(new Date().toISOString(), subject, ...cas),
+      // 0051: and the feeds the subject issued for an owner as a delegate.
+      `UPDATE calendar_feed_tokens SET revoked_at = ? WHERE (owner_subject = ? OR actor_subject = ?) AND revoked_at IS NULL AND ${guard}`,
+    ).bind(new Date().toISOString(), subject, subject, ...cas),
     // Last: the guard above reads the row this statement changes.
     db.prepare(
       `UPDATE identity_tokens SET provider_subject = NULL, refresh_token_encrypted = X'' WHERE ${unchanged}`,

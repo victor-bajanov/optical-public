@@ -5,6 +5,7 @@ import { defaultCalendarProvider } from "../index-providers";
 import { resolveFeedToken, touchFeedToken } from "../db/calendar-feed-tokens";
 import { loadPinnedTaskIds } from "../db/tasks";
 import { selectBusyEvents, buildBusyIcs } from "./build-busy-ics";
+import { issuerSeesPrivate } from "../delegations/private-access";
 import { guardOutput, OutputLeakError } from "./output-guard";
 import { compileRevealRegexes } from "./reveal-rules";
 import { isActiveMember } from "../auth/membership";
@@ -44,7 +45,12 @@ export function mountCalendarFeedRoute(app: Hono<{ Bindings: Env; Variables: App
 
     const pinned = await loadPinnedTaskIds(c.env.DB, owner);
     const compiled = compileRevealRegexes(resolved.revealRegexes);
-    const { ics, allowedSummaries } = await buildBusyIcs(selectBusyEvents(events, pinned), now, c.env, compiled);
+    // Decision 37: a feed whose secret a delegate issued under act-as (0051)
+    // never reveals a private event's title unless that delegate may see
+    // private events. The owner's own feeds are today's, with no extra read.
+    const hidePrivate = compiled.length > 0 && resolved.actorSubject !== null
+      && !(await issuerSeesPrivate(c.env, owner, resolved.actorSubject));
+    const { ics, allowedSummaries } = await buildBusyIcs(selectBusyEvents(events, pinned), now, c.env, compiled, { hidePrivate });
 
     try {
       guardOutput(ics, allowedSummaries);

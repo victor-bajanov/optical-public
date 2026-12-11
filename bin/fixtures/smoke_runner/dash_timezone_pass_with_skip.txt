@@ -1,0 +1,13 @@
+active account: a@example.com
+STARTUP OK — timezone reset to default (Australia/Sydney); 0 leftover tzsmoke task(s) removed
+Z1 PASS — baseline tz=Australia/Sydney source=default; far zone America/Los_Angeles
+Z1.tz SKIP — CLOUDFLARE_API_TOKEN not set: the deployed SCHEDULER_TZ was not read
+Z2 PASS — PATCH 'Not/AZone' rejected 400 (invalid_timezone); zone unchanged
+Z2b PASS — PATCH 'US/Pacific' stored as America/Los_Angeles; DELETE restored Australia/Sydney
+Z3 PASS — all 3 task(s) placed (3 chunk(s)) over local week of 2026-09-07 inside business hours
+Z4 PASS — PATCH 'america/los_angeles' -> tz=America/Los_Angeles source=user superseded_plans=1; preferred windows stamped
+Z5 PASS — 3 chunk(s) over local week of 2026-09-14 in America/Los_Angeles all inside business hours
+Z6 PASS — DELETE -> tz=Australia/Sydney source=default superseded_plans=1
+CLEANUP OK — 3 task(s) and 2 plan(s) removed; re-list shows none
+Z7 PASS — back to tz=Australia/Sydney source=default; none of the run's tasks or plans remain
+ALL PASS

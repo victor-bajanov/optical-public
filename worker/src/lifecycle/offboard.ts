@@ -11,6 +11,10 @@ import {
 import { revokeUpstreamGrant, type RevokeCapable } from "../auth/upstream-revoke";
 import { OWNER_SCOPED_TABLES } from "./owner-scoped-tables";
 import { SCHEDULER_HORIZON_MS, deletableChunks } from "../planning/scheduler-chunks";
+import { delegationEnabled } from "../auth/credential-route";
+import { listForDelegate } from "../db/delegations";
+import { releaseChannelsArmedBy, stopChannelArmedBy, type ReleaseViaCredential } from "../delegations/channel-release";
+import { sendDelegationNotice, type DelegationNotice } from "../delegations/notices";
 
 interface MinimalCalendar {
   stopChannel(channelId: string, resourceId: string): Promise<void>;
@@ -31,12 +35,31 @@ export interface OffboardOptions {
   // Override the audit source recorded on the offboard action. Defaults to "admin".
   // Pass "cron" when the offboard is triggered by an automated sweep.
   auditSource?: import("../db/audit").AuditSource;
+  // Test seam: the principal's calendar through ONE named credential, for a
+  // channel that credential armed (delegated access, invariant 6). Defaults
+  // to the pinned-credential factory (delegations/channel-release.ts).
+  viaCredential?: ReleaseViaCredential;
+  // Test seam: delegation notices (best-effort). Defaults to
+  // sendDelegationNotice.
+  notify?: (env: Env, notice: DelegationNotice) => Promise<unknown>;
 }
 
 // Hard-delete a subject's CURRENT assets and stop their Google webhook. ORDER IS
 // LOAD-BEARING (Plan 4 brief D):
+//   0. delegate pre-step (delegated access, plan 2026-11-01 §4.9): every
+//      channel the subject's credential armed on a principal's calendar
+//      (calendar_sync.credential_subject = subject) is stopped with that
+//      credential and its row cleared, WHILE the grant and the delegation
+//      rows it needs still exist; each principal the subject could act for
+//      is told (DELEGATION_ENABLED only). Their rows go at step 3
+//      (owner-scoped-tables.ts); principals re-route at the next renewal or
+//      poll tick,
 //   1. read calendar_sync (need channel ids + a live access token),
-//   2. stop the Google channel (tolerate any failure),
+//   2. stop the Google channel (tolerate any failure) with the credential
+//      that armed it: the subject's own, or, for a principal whose channel a
+//      delegate armed, that delegate's (delegations/channel-release.ts). The
+//      calendar provider itself follows the credential route, so a
+//      principal with no grant of their own is swept through a delegate's,
 //   2.5. sweep scheduler-owned chunk events (tolerate any failure),
 //   2.7. revoke the upstream grant when UPSTREAM_REVOKE_ENABLED (tolerate any
 //        failure) — AFTER 2 and 2.5,
@@ -59,6 +82,7 @@ export async function offboardUser(
   opts: OffboardOptions = {},
 ): Promise<void> {
   const calendarFor = opts.calendarFor ?? (async (e, s) => (await defaultCalendarProvider(e, s)) as unknown as MinimalCalendar);
+  const viaCredential = opts.viaCredential;
 
   // Provider construction is itself best-effort ONLY for the kill switch: with
   // MS_PROVIDER_ENABLED flipped off it throws ProviderDisabledError, and that
@@ -85,11 +109,35 @@ export async function offboardUser(
     });
   }
 
+  // 0: the delegate pre-step, after the provider construction above (whose
+  // non-kill-switch failure aborts with nothing changed) and before step 1.
+  // Channel stops are best-effort per row; a D1 failure aborts before
+  // anything is deleted.
+  await releaseChannelsArmedBy(env, subject, { viaCredential });
+  if (delegationEnabled(env)) {
+    const notify = opts.notify ?? ((e: Env, n: DelegationNotice) => sendDelegationNotice(e, n));
+    for (const row of await listForDelegate(env.DB, subject, "active")) {
+      try {
+        await notify(env, { kind: "delegate_offboarded", to: "principal", principal: row.owner_subject, delegate: subject });
+      } catch (e) {
+        console.warn("offboardUser: delegation notice failed (continuing)", { error: e instanceof Error ? e.name : "unknown" });
+      }
+    }
+  }
+
   // 1 + 2: stop the live push channel BEFORE we lose its ids/credential.
   // Microsoft subscriptions store channel_resource_id = "" (Graph has no
   // resourceId), so test for presence with != null, not truthiness.
   const sync = await getCalendarSync(env.DB, subject, PRIMARY_CALENDAR_ID);
-  if (cal && sync?.channel_id != null && sync.channel_resource_id != null) {
+  const armedBy = sync?.credential_subject ?? null;
+  if (armedBy && armedBy !== subject && sync?.channel_id != null && sync.channel_resource_id != null) {
+    // A delegate's credential armed it: only that credential can stop it.
+    try {
+      await stopChannelArmedBy(env, subject, armedBy, sync.channel_id, sync.channel_resource_id, viaCredential);
+    } catch (e) {
+      console.warn("offboardUser: delegated stopChannel failed (continuing)", { error: e instanceof Error ? e.name : "unknown" });
+    }
+  } else if (cal && sync?.channel_id != null && sync.channel_resource_id != null) {
     try {
       await cal.stopChannel(sync.channel_id, sync.channel_resource_id);
     } catch (e) {

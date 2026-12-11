@@ -5,6 +5,9 @@ import { requireOwner } from "../middleware/owner-gate";
 import { PlanResponse } from "../schema/plan-response";
 import { deleteProposedPlan, getPendingPlansForSubject, getProposedPlan, planProducedInTz } from "../planning/proposed-plans";
 import { getHomeTz } from "../db/users";
+import { hidePrivateTaskTitles, hidesPrivate } from "../delegations/private-access";
+import { loadPrivateTaskIds } from "../diff/load-titles";
+import { getExistingTaskIds } from "../db/tasks";
 
 const PendingPlanSummary = z.object({
   plan_hash: z.string().describe("Content hash identifying the plan; feed to GET/DELETE /plans/{plan_hash} or the accept flow."),
@@ -115,6 +118,17 @@ export function mountPlansRoutes(
     // titles ("<summary>: <code>") and is not part of PlanBodySchema either.
     const { render_snapshot: _omit, subject: _owner, window_start: _ws, window_end: _we, window_tz: _wtz, ...rest } = row;
     const { warnings: _warnings, ...body } = rest.body as Record<string, unknown>;
+    // Decision 37: a delegate without private-event access reads a private
+    // task's dropped title as "Busy". A task with no live row counts as
+    // private (fail closed): privacy is read from the row, so a private task
+    // deleted after the plan was made would otherwise show its title (X1).
+    if (Array.isArray(body.dropped) && hidesPrivate(c.var)) {
+      const dropped = body.dropped as Array<{ task_id: string; title?: string }>;
+      const hidden = await loadPrivateTaskIds(c.env.DB, owner);
+      const live = await getExistingTaskIds(c.env.DB, owner, dropped.map((d) => d.task_id));
+      for (const d of dropped) if (!live.has(d.task_id)) hidden.add(d.task_id);
+      body.dropped = hidePrivateTaskTitles(dropped, hidden);
+    }
     return c.json({ ...rest, body } as z.infer<typeof PlanResponse>);
   });
 

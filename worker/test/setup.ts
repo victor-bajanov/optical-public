@@ -47,8 +47,14 @@ import outboundMailCountsSql from "../migrations/0044_outbound_mail_counts.sql?r
 import pendingActionsMailChannelSql from "../migrations/0045_pending_actions_mail_channel.sql?raw";
 import identityLoginEmailSql from "../migrations/0046_identity_login_email.sql?raw";
 import proposedPlansCommitClaimSql from "../migrations/0047_proposed_plans_commit_claim.sql?raw";
+import delegationsSql from "../migrations/0048_delegations.sql?raw";
+import calendarSyncCredentialSubjectSql from "../migrations/0049_calendar_sync_credential_subject.sql?raw";
+import pendingActionsActorSubjectSql from "../migrations/0050_pending_actions_actor_subject.sql?raw";
+import feedActorSubjectSql from "../migrations/0051_calendar_feed_tokens_actor_subject.sql?raw";
+import delegationIndexesSql from "../migrations/0052_delegation_indexes.sql?raw";
 import { OCCURRENCE_UNIQUE_INDEX_DDL } from "../src/recurrence/occurrence-index";
 import { __setSignInSubscriberForTests } from "../src/webhooks/sign-in-subscribe";
+import { __setSignInDiscoveryForTests } from "../src/delegations/sign-in-refresh";
 
 // Every /auth/callback sign-in ensures a push channel in the background
 // (webhooks/sign-in-subscribe.ts). The real subscriber would build a live
@@ -56,6 +62,9 @@ import { __setSignInSubscriberForTests } from "../src/webhooks/sign-in-subscribe
 // unless they install their own (test/oauth-callback.test.ts does).
 beforeEach(() => {
   __setSignInSubscriberForTests(async () => {});
+  // Likewise the flag-gated delegation listing refresh at sign-in
+  // (delegations/sign-in-refresh.ts), which would call the provider.
+  __setSignInDiscoveryForTests(async () => {});
 });
 
 beforeAll(async () => {
@@ -107,5 +116,10 @@ beforeAll(async () => {
     { name: "0045_pending_actions_mail_channel.sql", queries: [pendingActionsMailChannelSql] },
     { name: "0046_identity_login_email.sql", queries: [identityLoginEmailSql] },
     { name: "0047_proposed_plans_commit_claim.sql", queries: [proposedPlansCommitClaimSql] },
+    { name: "0048_delegations.sql", queries: [delegationsSql] },
+    { name: "0049_calendar_sync_credential_subject.sql", queries: [calendarSyncCredentialSubjectSql] },
+    { name: "0050_pending_actions_actor_subject.sql", queries: [pendingActionsActorSubjectSql] },
+    { name: "0051_calendar_feed_tokens_actor_subject.sql", queries: [feedActorSubjectSql] },
+    { name: "0052_delegation_indexes.sql", queries: [delegationIndexesSql] },
   ]);
 });

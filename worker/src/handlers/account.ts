@@ -8,7 +8,6 @@ import type { Context } from "hono";
 import type { Env } from "../env";
 import type { AppVariables } from "../index-providers";
 import { requireOwner } from "../middleware/owner-gate";
-import { requireScope } from "../middleware/require-scope";
 import { offboardUser } from "../lifecycle/offboard";
 import { systemMailer } from "../mail/system-mailer";
 import { accountDeletedEmail } from "../mail/lifecycle-templates";
@@ -21,8 +20,6 @@ import { registerConfirmableOp } from "../confirm/registry";
 import { ownerNotificationEmail } from "../db/owner-email";
 
 type Ctx = Context<{ Bindings: Env; Variables: AppVariables }>;
-
-const REQUIRED_SCOPE = "scheduler:write";
 
 const DeleteAccountBody = z
   .object({
@@ -97,16 +94,17 @@ registerConfirmableOp(DELETE_ACCOUNT_OP, {
 
 export function mountAccountRoutes(v1: OpenAPIHono<{ Bindings: Env; Variables: AppVariables }>) {
   // Order is load-bearing, and all of it runs before the zod body validator:
-  // flag off -> 404 (the route doesn't exist, whoever asks), then 401/403 from
-  // the owner gate, then 403 without scheduler:write. Only then is the body
-  // looked at, so neither a disabled deployment nor an unauthorised caller
-  // learns anything from a malformed body.
+  // flag off -> 404 (the route doesn't exist, whoever asks), then the owner
+  // gate: 401 bearer, 403 insufficient_scope without scheduler:write (every
+  // non-GET /v1 op, middleware/owner-gate.ts), then its 403 subject/act-as
+  // refusals. Only then is the body looked at, so neither a disabled
+  // deployment nor an unauthorised caller learns anything from a malformed body.
   v1.use("/account", async (c: Ctx, next) => {
     if (!selfServeDeleteEnabled(c.env)) return c.json({ error: "not_found" }, 404);
-    const owner = await requireOwner(c);
+    // Only ever the caller's own account: a header naming anyone else is 403
+    // act_as_not_allowed (decision 21); exempt from owner_required.
+    const owner = await requireOwner(c, { selfOnly: "act_as_not_allowed" });
     if (owner instanceof Response) return owner;
-    const denied = await requireScope(REQUIRED_SCOPE)(c as any, async () => undefined as any);
-    if (denied) return denied as unknown as Response;
     await next();
     return;
   });
@@ -124,7 +122,7 @@ export function mountAccountRoutes(v1: OpenAPIHono<{ Bindings: Env; Variables: A
       200: { content: { "application/json": { schema: DeleteAccountResponse } }, description: "Account deleted; the bearer used is now invalid." },
       400: json("validation_failed (confirm missing, not a string, or an unknown key) or confirmation_mismatch (confirm is not the caller's email). Nothing is deleted."),
       401: json("Missing/invalid bearer."),
-      403: json("no_subject (token carries no subject) or insufficient_scope (bearer lacks scheduler:write)."),
+      403: json("no_subject (token carries no subject), insufficient_scope (bearer lacks scheduler:write), or act_as_not_allowed (an Optical-On-Behalf-Of header named someone other than the caller: an account is only ever deleted by its own holder)."),
       404: json("not_found: self-serve deletion is not enabled on this deployment (SELF_SERVE_DELETE_ENABLED is not \"true\")."),
       ...confirmationResponses,
     },

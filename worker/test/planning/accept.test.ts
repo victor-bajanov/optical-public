@@ -10,13 +10,13 @@ import { signCapability } from "../../src/auth/capability";
 import { attachRenderSnapshot } from "../../src/planning/proposed-plans";
 import { hashToken } from "../../src/auth/tokens";
 
-async function seedBearer(token: string, subject: string) {
+async function seedBearer(token: string, subject: string, scopes = "scheduler:read scheduler:write") {
   const hashed = await hashToken(token, env.TOKEN_HASH_PEPPER);
   await env.DB
     .prepare(
-      "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler.write', NULL, NULL, NULL, ?)",
+      "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', ?, NULL, NULL, NULL, ?)",
     )
-    .bind(hashed, subject)
+    .bind(hashed, scopes, subject)
     .run();
 }
 
@@ -231,6 +231,21 @@ describe("POST /v1/plans/:hash/accept", () => {
     expect(cal.getCreated()).toHaveLength(1);
     const row = await env.DB.prepare("SELECT committed_at FROM proposed_plans WHERE plan_hash = 'h1'").first<{ committed_at: string | null }>();
     expect(row?.committed_at).not.toBeNull();
+  });
+
+  it("SR-01: POST via a scheduler:read bearer is 403 insufficient_scope and commits nothing", async () => {
+    await seedBearer("ro", "operator@example.com", "scheduler:read");
+    const cal = new MockCalendarProvider();
+    const res = await makeApp(cal).request(
+      "/v1/plans/h1/accept",
+      { method: "POST", headers: { Authorization: "Bearer ro" } },
+      { ...env, OAUTH_ISSUER: "https://scheduler.example.com" },
+    );
+    expect(res.status).toBe(403);
+    expect(await res.json()).toEqual({ error: "insufficient_scope", required: "scheduler:write" });
+    expect(cal.getCreated()).toHaveLength(0);
+    const row = await env.DB.prepare("SELECT committed_at FROM proposed_plans WHERE plan_hash = 'h1'").first<{ committed_at: string | null }>();
+    expect(row?.committed_at).toBeNull();
   });
 
   it("POST race (HTML): superseded while the page was open re-renders the new plan with a banner and commits nothing", async () => {
@@ -1068,3 +1083,101 @@ async function committedAtOf(hash: string): Promise<string | null> {
   const r = await env.DB.prepare("SELECT committed_at FROM proposed_plans WHERE plan_hash = ?").bind(hash).first<{ committed_at: string | null }>();
   return r?.committed_at ?? null;
 }
+
+describe("POST /v1/plans/:hash/accept: a group move (G-D17)", () => {
+  beforeEach(async () => {
+    await env.DB.prepare("DELETE FROM proposed_plans").run();
+    await env.DB.prepare("DELETE FROM tasks").run();
+  });
+
+  it("lands a move onto busy the decision's snapshot covers (an attendee's movable chunk)", async () => {
+    const { participantTag } = await import("../../src/group-moves/memo");
+    const to = "2026-05-19T13:00:00.000Z";
+    const chunk: [string, string] = [to, "2026-05-19T13:30:00.000Z"];
+    const memo = {
+      at: "2026-05-18T01:00:00.000Z", kind: "fit", from: "2026-05-19T09:00:00.000Z", to,
+      fingerprint: "fp", certified: true, attendees: 1, optical: 1,
+      recheck: [{ p: await participantTag(env, "alice@x.com"), busy: [chunk] }],
+    };
+    await env.DB.prepare(
+      "INSERT INTO tasks (id, owner_subject, body, status, created_at, updated_at) VALUES ('task-g', 'operator@example.com', ?, 'pending', '2026-05-17T00:00:00Z', '2026-05-17T00:00:00Z')",
+    ).bind(JSON.stringify({ id: "task-g", title: "Sync", context: "meeting", source: { kind: "meeting", external_id: "evt-g" }, group_placement: memo })).run();
+    await env.DB.prepare(
+      "INSERT INTO proposed_plans (plan_hash, body, created_at, expires_at, committed_at, subject, window_start, window_end) VALUES ('hg', ?, '2026-05-18T00:00:00Z', '2099-01-01T00:00:00Z', NULL, 'operator@example.com', ?, ?)",
+    ).bind(JSON.stringify({
+      schedule: [{ task_id: "task-g", chunk_id: "task-g#0", start: to, end: "2026-05-19T14:00:00.000Z", context: "meeting" }],
+      dropped: [],
+      window: W1,
+    }), W1.start, W1.end).run();
+    await seedBearer("fake", "operator@example.com");
+    const cal = new MockCalendarProvider({
+      events: [{
+        id: "evt-g", summary: "Sync", start: "2026-05-19T09:00:00.000Z", end: "2026-05-19T10:00:00.000Z",
+        organizer: { email: "operator@example.com", self: true },
+        attendees: [{ email: "operator@example.com", self: true, responseStatus: "accepted" }, { email: "alice@x.com", responseStatus: "accepted" }],
+        extendedProperties: {},
+      }],
+      freeBusy: { "alice@x.com": { busy: [{ start: chunk[0], end: chunk[1] }] } },
+    });
+    const res = await makeApp(cal).request(
+      "/v1/plans/hg/accept",
+      { method: "POST", headers: { Authorization: "Bearer fake" } },
+      { ...env, OAUTH_ISSUER: "https://scheduler.example.com", GROUP_COST_MOVES_ENABLED: "true" },
+    );
+    expect(res.status).toBe(200);
+    expect(cal.getUpdated()).toEqual([{ eventId: "evt-g", changes: { start: to, end: "2026-05-19T14:00:00.000Z" } }]);
+  });
+
+  // G23: accept runs commit with GROUP_COST_MOVES_ENABLED read the same way.
+  async function seedHold(): Promise<{ cal: MockCalendarProvider; memo: Record<string, unknown> }> {
+    const from = "2026-05-19T09:00:00.000Z";
+    const memo = { at: "2026-05-18T01:00:00.000Z", kind: "fit", from, to: from, fingerprint: "fp", certified: true, attendees: 1, optical: 1 };
+    await env.DB.prepare(
+      "INSERT INTO tasks (id, owner_subject, body, status, created_at, updated_at) VALUES ('task-g', 'operator@example.com', ?, 'pending', '2026-05-17T00:00:00Z', '2026-05-17T00:00:00Z')",
+    ).bind(JSON.stringify({ id: "task-g", title: "Sync", context: "meeting", source: { kind: "meeting", external_id: "evt-g" }, group_placement: memo })).run();
+    await env.DB.prepare(
+      "INSERT INTO proposed_plans (plan_hash, body, created_at, expires_at, committed_at, subject, window_start, window_end) VALUES ('hh', ?, '2026-05-18T00:00:00Z', '2099-01-01T00:00:00Z', NULL, 'operator@example.com', ?, ?)",
+    ).bind(JSON.stringify({
+      schedule: [{ task_id: "task-g", chunk_id: "task-g#0", start: "2026-05-19T13:00:00.000Z", end: "2026-05-19T14:00:00.000Z", context: "meeting" }],
+      dropped: [],
+      window: W1,
+    }), W1.start, W1.end).run();
+    await seedBearer("fake", "operator@example.com");
+    const cal = new MockCalendarProvider({
+      events: [{
+        id: "evt-g", summary: "Sync", start: from, end: "2026-05-19T10:00:00.000Z",
+        organizer: { email: "operator@example.com", self: true },
+        attendees: [{ email: "operator@example.com", self: true, responseStatus: "accepted" }, { email: "alice@x.com", responseStatus: "accepted" }],
+        extendedProperties: {},
+      }],
+    });
+    return { cal, memo };
+  }
+  const acceptHold = (cal: MockCalendarProvider, flag: string) =>
+    makeApp(cal).request(
+      "/v1/plans/hh/accept",
+      { method: "POST", headers: { Authorization: "Bearer fake" } },
+      { ...env, OAUTH_ISSUER: "https://scheduler.example.com", GROUP_COST_MOVES_ENABLED: flag },
+    );
+  const bodyMemo = async () =>
+    JSON.parse((await env.DB.prepare("SELECT body FROM tasks WHERE id = 'task-g'").first<{ body: string }>())!.body).group_placement;
+
+  it("flag on: a hold memo skips the organiser-only move and is cleared", async () => {
+    const { cal } = await seedHold();
+    const res = await acceptHold(cal, "true");
+    expect(res.status).toBe(200);
+    expect(cal.getUpdated()).toEqual([]);
+    expect(await bodyMemo()).toBeUndefined();
+  });
+
+  it("flag off: the move commits as on main, the memo untouched", async () => {
+    const { cal, memo } = await seedHold();
+    const warn = vi.spyOn(console, "warn");
+    const res = await acceptHold(cal, "false");
+    expect(res.status).toBe(200);
+    expect(cal.getUpdated()).toEqual([{ eventId: "evt-g", changes: { start: "2026-05-19T13:00:00.000Z", end: "2026-05-19T14:00:00.000Z" } }]);
+    expect(warn.mock.calls.find((c) => c[0] === "commit_group_move_stale")).toBeUndefined();
+    warn.mockRestore();
+    expect(await bodyMemo()).toEqual(memo);
+  });
+});

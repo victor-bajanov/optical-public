@@ -15,11 +15,18 @@ Steps, each checked in D1 (columns per worker/src/auth/identity-rebind.ts):
 
   I1  preflight: A and B whoami; A an active admin, B not; B's
       identity_tokens row anchored (provider_subject) with an undrifted
-      login_email. Read-only (this is all --dry-run does).
+      login_email; the deployment's raw-token flag on; whether the mail-read
+      flag is (I8 SKIPs when it isn't) and BOOKING_PAGE_ENABLED is (I7
+      SKIPs when it isn't). Read-only
+      (this is all --dry-run does).
   I2  seed B: a done marker task, a push channel, a pending_actions row, an
-      oauth_codes row, a pending (uncommitted) proposed_plans row and a live
-      calendar_feed_tokens row, so the session purge, the accept-link and
-      feed kill, and the data keep are observable.
+      oauth_codes row, a pending (uncommitted) proposed_plans row, a live
+      calendar_feed_tokens row, a delegations row (B the principal of a fake
+      delegate), and a pending_actions row and a feed of A's with B as the
+      actor; a pending probe task, replan-now as B and the emailed accept
+      link read from B's own mailbox (it opens: 200); B's booking page
+      published. So the session purge, the accept-link and feed kill, the
+      delegation and actor-row deletes, and the data keep are observable.
   I3  refusals: missing/blank subject and a non-JSON body (400
       validation_failed), an unknown subject (404 unknown_subject), B's
       non-admin bearer (403 forbidden_not_admin), and a drifted login_email
@@ -29,26 +36,42 @@ Steps, each checked in D1 (columns per worker/src/auth/identity-rebind.ts):
       length; the account is idle until the next sign-in), sync token and
       channel reset, every B token revoked (and nobody else's), codes and
       pending actions gone,
-      B's pending plans gone and no live feed left, one identity_rebind audit
-      row with actor A, B's data kept; B's old bearer
-      401s, its old refresh token is refused, A still works.
-  I6  re-mint B (interactive browser sign-in via bin/mu-smoke-login.py): the
-      same IdP identity re-anchors (provider_subject as before), a refresh
-      credential stored again, login_email recorded, data kept, B sees its
+      B's pending plans gone and no live feed left, B's delegations and the
+      rows naming B as actor gone (A's other rows untouched), one
+      identity_rebind audit row with actor A, B's data kept; B's old bearer
+      401s, its old refresh token is refused, A still works. The emailed
+      accept link is dead (page 400, form POST 401 invalid_token); B's
+      booking page is still up but its one slots read answers 502
+      calendar_unavailable (idle until the next sign-in).
+  I6  re-mint B (interactive browser sign-in via bin/mu-smoke-login.py; headless
+      --local under SMOKE_TARGET=local), with
+      login_email NULLed first so the sign-in must write it: the same IdP
+      identity re-anchors (provider_subject as before, of the provider's
+      shape), a refresh credential stored again, login_email recorded, one
+      push channel re-armed with a callback URL, data kept, B sees its
       marker task.
+  I7  B's booking page slots answer 200 again (a loud SKIP, never a PASS,
+      when BOOKING_PAGE_ENABLED is off).
+  I8  the accept-link verdict: PASS when I2 and I5 ran those checks, a loud
+      SKIP when the provider's mail-read flag is off (no probe task, no
+      replan-now, no mail read then; the rest of the ladder runs).
 
-Cleanup always runs: login_email restored if the drift step couldn't confirm
-it, seeded rows and the marker task removed, B's push channel re-subscribed
-with the new bearer. The shell's B tokens are revoked by the run, so re-mint
+Cleanup always runs: login_email restored if the drift step or I6 couldn't
+confirm it, seeded rows, the marker and probe tasks removed, B's booking-page
+row put back as it was, B's push channel re-subscribed with the new bearer
+(subscribed must be true), then one D1 read must find no seed left; any
+cleanup problem makes the exit code 1. The shell's B tokens are revoked by the run, so re-mint
 B afterwards; so are any calendar feeds B had, so re-create those too. `--provider microsoft` runs the same steps with A and B as
 Microsoft accounts.
 """
 from __future__ import annotations
 
 import argparse
+import base64
+import html
 import importlib.util
 import os
-import subprocess
+import re
 import sys
 import time
 import uuid
@@ -73,12 +96,25 @@ assert_env_consistent = _smoke_lib.assert_env_consistent
 d1_for_db_id = _smoke_lib.d1_for_db_id
 sql_str = _smoke_lib.sql_str
 safe_json_body = _smoke_lib.safe_json_body
+default_remint = _smoke_lib.default_remint
+Step = _smoke_lib.Step
+StepResult = _smoke_lib.StepResult
+run_steps = _smoke_lib.run_steps
+format_summary = _smoke_lib.format_summary
+Skip = _smoke_lib.Skip
 
-MU_LOGIN = Path(__file__).resolve().parent / "mu-smoke-login.py"
+
+# What a green run destroys (bin/local-smoke.py's cleanup diff): I4's rebind
+# revokes B's sessions and I6 signs B in again, so B's credential and a
+# session are back, but the cast's B bearer, the pre-rebind one, is dead
+# (re-mint B). Exact, no glob.
+LOCAL_SMOKE_DESTROYS = (
+    "bearer:whoami:removed:{B}/B_BEARER",
+)
 
 REBIND_PATH = "/admin/identity-rebind"
 TASK_PREFIX = "id-smoke"
-STEPS = ("I1", "I2", "I3", "I4", "I5", "I6")
+STEPS = ("I1", "I2", "I3", "I4", "I5", "I6", "I7", "I8")
 # The registry's single selectable level (bin/_smoke_registry.py); the steps
 # depend on each other, so they aren't separately selectable.
 LEVELS = ("rebind",)
@@ -87,6 +123,21 @@ LEVELS = ("rebind",)
 ATTEMPTS = 6
 DELAY_S = 2.0
 SEED_TTL = timedelta(hours=1)
+# B's replan email lands in B's Sent mail within seconds; poll for 2 minutes.
+MAIL_ATTEMPTS = 24
+MAIL_DELAY_S = 5.0
+# The sign-in arms the push channel too (a Graph subscription validates
+# against the worker first), so I6's D1 check waits longer.
+REMINT_ATTEMPTS = 15
+# The mailbox read I2 needs (B's own raw provider token), per provider.
+MAIL_READ_FLAG = {"google": "GOOGLE_GMAIL_READ_SCOPE_ENABLED", "microsoft": "MICROSOFT_MAIL_READ_SCOPE_ENABLED"}
+# identity_tokens.provider_subject per provider: Google's userinfo id is
+# digits; Microsoft's is "tid:oid", two GUIDs (migration 0037).
+ANCHOR_SHAPES = {
+    "google": re.compile(r"\d+"),
+    "microsoft": re.compile(r"[0-9a-f-]{36}:[0-9a-f-]{36}"),
+}
+_ACCEPT_URL_RE = r"https?://[^\s\"'<>]+/v1/plans/{hash}/accept\?t=[^\s\"'<>]+"
 
 REBIND_KEYS = {"ok", "subject", "previous_provider", "previous_provider_subject", "login_email", "forced"}
 # B's data the rebind and the re-sign-in must keep. tasks isn't counted (the
@@ -95,7 +146,7 @@ REBIND_KEYS = {"ok", "subject", "previous_provider", "previous_provider_subject"
 # B's feeds (revoked_at) but keeps the rows; b_live_feeds checks the revoke.
 FINGERPRINT_COUNT_TABLES = (
     "task_templates", "config_business_hours", "config_weights", "config_contexts",
-    "calendar_feed_tokens",
+    "calendar_feed_tokens", "config_booking_page",
 )
 FINGERPRINT_KEYS = (
     "b_role", "b_active", "b_created_at", "b_home_tz", "b_done_color_id",
@@ -105,6 +156,14 @@ FINGERPRINT_KEYS = (
 _SYNC_COLUMNS = (
     "next_sync_token", "channel_id", "channel_token", "channel_expires_at",
     "channel_resource_id", "channel_callback_url",
+)
+# The rebind NULLs these six and credential_subject (identity-rebind.ts).
+_DIRTY_COLUMNS = (*_SYNC_COLUMNS, "credential_subject")
+# What cleanup must leave at zero (read_state aliases).
+CLEANUP_KEYS = (
+    "marker_present", "probe_task_present", "replan_plan_present", "seeded_pending_present",
+    "seeded_code_present", "seeded_plan_present", "seeded_feed_rows", "seeded_delegation_present",
+    "seeded_actor_pending_present", "seeded_actor_feed_rows", "seeded_booking_page",
 )
 
 
@@ -157,10 +216,15 @@ def _present(sql_from_where: str | None, alias: str) -> str:
 
 def state_sql(a: str, b: str, marker_id: str | None = None, pending_id: str | None = None,
               code_hash: str | None = None, plan_hash: str | None = None,
-              feed_id: str | None = None) -> str:
+              feed_id: str | None = None, *, delegate: str | None = None,
+              actor_pending_id: str | None = None, actor_feed_id: str | None = None,
+              booking_slug: str | None = None, probe_task_id: str | None = None,
+              replan_hash: str | None = None) -> str:
     sa, sb = sql_str(a), sql_str(b)
     ident = f"FROM identity_tokens WHERE account_email = {sb}"
-    dirty = " OR ".join(f"{c} IS NOT NULL" for c in _SYNC_COLUMNS)
+    dirty = " OR ".join(f"{c} IS NOT NULL" for c in _DIRTY_COLUMNS)
+    not_seeded_pa = "" if actor_pending_id is None else f" AND id != {sql_str(actor_pending_id)}"
+    not_seeded_feed = "" if actor_feed_id is None else f" AND id != {sql_str(actor_feed_id)}"
     cols = [
         f"(SELECT role FROM users WHERE subject = {sa}) AS a_role",
         f"(SELECT is_active FROM users WHERE subject = {sa}) AS a_active",
@@ -184,6 +248,16 @@ def state_sql(a: str, b: str, marker_id: str | None = None, pending_id: str | No
         f"(SELECT COUNT(*) FROM calendar_sync WHERE owner_subject = {sb}) AS b_sync_rows",
         f"(SELECT COUNT(*) FROM calendar_sync WHERE owner_subject = {sb} AND ({dirty})) AS b_sync_dirty",
         f"(SELECT COUNT(*) FROM calendar_sync WHERE owner_subject = {sb} AND channel_id IS NOT NULL) AS b_channels",
+        f"(SELECT COUNT(*) FROM calendar_sync WHERE owner_subject = {sb} AND channel_callback_url IS NOT NULL) "
+        f"AS b_callback_urls",
+        f"(SELECT COUNT(*) FROM delegations WHERE (owner_subject = {sb} OR delegate_subject = {sb})) AS b_delegations",
+        f"(SELECT COUNT(*) FROM pending_actions WHERE actor_subject = {sb}) AS b_actor_pending",
+        f"(SELECT COUNT(*) FROM calendar_feed_tokens WHERE actor_subject = {sb} AND revoked_at IS NULL) "
+        f"AS b_actor_live_feeds",
+        # A's own rows outside the seeds: rebinding B must leave them be.
+        f"(SELECT COUNT(*) FROM pending_actions WHERE owner_subject = {sa}{not_seeded_pa}) AS a_pending_other",
+        f"(SELECT COUNT(*) FROM calendar_feed_tokens WHERE owner_subject = {sa} AND revoked_at IS NULL"
+        f"{not_seeded_feed}) AS a_live_feeds_other",
         f"(SELECT COUNT(*) FROM audit_log WHERE subject = {sb} "
         f"AND action IN ('identity_rebind', 'identity_rebind_forced')) AS b_rebind_audits",
         *(f"(SELECT COUNT(*) FROM {t} WHERE owner_subject = {sb}) AS fp_{t}" for t in FINGERPRINT_COUNT_TABLES),
@@ -198,6 +272,26 @@ def state_sql(a: str, b: str, marker_id: str | None = None, pending_id: str | No
         _present(None if feed_id is None
                  else f"FROM calendar_feed_tokens WHERE id = {sql_str(feed_id)} AND revoked_at IS NULL",
                  "seeded_feed_live"),
+        _present(None if feed_id is None
+                 else f"FROM calendar_feed_tokens WHERE id = {sql_str(feed_id)}", "seeded_feed_rows"),
+        _present(None if delegate is None
+                 else f"FROM delegations WHERE owner_subject = {sb} AND delegate_subject = {sql_str(delegate)}",
+                 "seeded_delegation_present"),
+        _present(None if actor_pending_id is None
+                 else f"FROM pending_actions WHERE id = {sql_str(actor_pending_id)}", "seeded_actor_pending_present"),
+        _present(None if actor_feed_id is None
+                 else f"FROM calendar_feed_tokens WHERE id = {sql_str(actor_feed_id)} AND revoked_at IS NULL",
+                 "seeded_actor_feed_live"),
+        _present(None if actor_feed_id is None
+                 else f"FROM calendar_feed_tokens WHERE id = {sql_str(actor_feed_id)}", "seeded_actor_feed_rows"),
+        _present(None if booking_slug is None
+                 else f"FROM config_booking_page WHERE owner_subject = {sb} AND slug = {sql_str(booking_slug)}",
+                 "seeded_booking_page"),
+        _present(None if probe_task_id is None
+                 else f"FROM tasks WHERE id = {sql_str(probe_task_id)} AND owner_subject = {sb}", "probe_task_present"),
+        _present(None if replan_hash is None
+                 else f"FROM proposed_plans WHERE plan_hash = {sql_str(replan_hash)} AND subject = {sb}",
+                 "replan_plan_present"),
     ]
     return "SELECT " + ", ".join(cols)
 
@@ -278,7 +372,11 @@ def check_drift_untouched(before: dict, after: dict, drift_email: str) -> list[s
         errs.append("drift refusal wrote an identity_rebind audit row")
     for key, table in (("b_live_tokens", "oauth_tokens"), ("b_pending", "pending_actions"),
                        ("b_codes", "oauth_codes"), ("b_sync_dirty", "calendar_sync"),
-                       ("b_pending_plans", "proposed_plans"), ("b_live_feeds", "calendar_feed_tokens")):
+                       ("b_pending_plans", "proposed_plans"), ("b_live_feeds", "calendar_feed_tokens"),
+                       ("b_delegations", "delegations"), ("b_actor_pending", "pending_actions (actor B)"),
+                       ("b_actor_live_feeds", "calendar_feed_tokens (actor B)"),
+                       ("a_pending_other", "A's pending_actions"),
+                       ("a_live_feeds_other", "A's calendar_feed_tokens")):
         if after.get(key) != before.get(key):
             errs.append(f"drift refusal changed {table} ({before.get(key)!r} -> {after.get(key)!r})")
     return errs
@@ -335,6 +433,15 @@ def check_after_rebind(before: dict, after: dict) -> list[str]:
         errs.append("pending (uncommitted) proposed_plans of B not deleted")
     if after.get("b_live_feeds") or after.get("seeded_feed_live"):
         errs.append(f"{after.get('b_live_feeds')} calendar_feed_tokens row(s) of B still live (not revoked)")
+    if after.get("b_delegations") or after.get("seeded_delegation_present"):
+        errs.append(f"{after.get('b_delegations')} delegations row(s) naming B (owner or delegate) not deleted")
+    if after.get("b_actor_pending") or after.get("seeded_actor_pending_present"):
+        errs.append(f"{after.get('b_actor_pending')} pending_actions row(s) with B as actor not deleted")
+    if after.get("b_actor_live_feeds") or after.get("seeded_actor_feed_live"):
+        errs.append(f"{after.get('b_actor_live_feeds')} calendar_feed_tokens row(s) with B as actor still live")
+    for key, what in (("a_pending_other", "A's pending_actions"), ("a_live_feeds_other", "A's calendar_feed_tokens")):
+        if after.get(key) != before.get(key):
+            errs.append(f"{what} changed ({before.get(key)!r} -> {after.get(key)!r}): the rebind touched A's rows")
     if after.get("b_rebind_audits") != (before.get("b_rebind_audits") or 0) + 1:
         errs.append(f"expected exactly one new identity_rebind audit row "
                     f"({before.get('b_rebind_audits')!r} -> {after.get('b_rebind_audits')!r})")
@@ -369,12 +476,20 @@ def check_old_refresh_refusal(status: int, body: dict) -> str | None:
             f"{body.get('error')!r} {body.get('error_description')!r}")
 
 
-def check_after_remint(before: dict, after: dict, b_email: str) -> list[str]:
+def check_after_remint(before: dict, after: dict, b_email: str, provider: str) -> list[str]:
     """`before` is B's state just before the rebind."""
     errs: list[str] = []
+    anchor = after.get("b_provider_subject")
     if after.get("b_provider_subject") != before.get("b_provider_subject"):
         errs.append(f"provider_subject {after.get('b_provider_subject')!r} is not the "
                     f"pre-rebind anchor {before.get('b_provider_subject')!r}")
+    shape = ANCHOR_SHAPES.get(provider)
+    if isinstance(anchor, str) and shape is not None and not shape.fullmatch(anchor):
+        errs.append(f"provider_subject {anchor!r} is not the {provider} anchor shape ({shape.pattern})")
+    if after.get("b_channels") != 1:
+        errs.append(f"expected exactly one push channel re-armed by the sign-in, found {after.get('b_channels')!r}")
+    if not after.get("b_callback_urls"):
+        errs.append("calendar_sync.channel_callback_url is NULL after the sign-in re-armed the channel")
     if after.get("b_provider") != before.get("b_provider"):
         errs.append(f"provider changed ({before.get('b_provider')!r} -> {after.get('b_provider')!r})")
     if not _same(after.get("b_login_email"), b_email):
@@ -388,6 +503,145 @@ def check_after_remint(before: dict, after: dict, b_email: str) -> list[str]:
     return errs
 
 
+def deployment_problems(deployed: dict, provider: str) -> list[str]:
+    """Hard requirements on the deployment. The mail-read flag is soft
+    (mail_read_enabled): without it only the accept-link checks SKIP."""
+    errs: list[str] = []
+    if deployed.get("CALENDAR_RAW_TOKEN_ENABLED") != "true":
+        errs.append('CALENDAR_RAW_TOKEN_ENABLED is not "true" on this deployment: I2 reads B\'s mailbox '
+                    "through GET /v1/calendar-access-token")
+    return errs
+
+
+def mail_read_enabled(deployed: dict, provider: str) -> bool:
+    """Whether I2 can read the emailed accept link from B's own mailbox (a
+    Google run where GOOGLE_GMAIL_READ_SCOPE_ENABLED is off can't)."""
+    return deployed.get(MAIL_READ_FLAG[provider]) == "true"
+
+
+def booking_page_enabled(deployed: dict) -> bool:
+    return deployed.get("BOOKING_PAGE_ENABLED") == "true"
+
+
+def check_replan_sent(status: int, body: dict) -> tuple[str | None, str | None]:
+    """replan-now as B produced a plan and emailed its accept link.
+    Returns (error, plan_hash). The body's render model is never echoed."""
+    if status != 200:
+        return f"replan-now as B: expected 200, got {status} {body.get('error')!r}", None
+    if body.get("replanned") is not True:
+        why = {k: body.get(k) for k in ("reason", "unsat", "solver_error") if k in body}
+        return (f"replan-now as B produced no plan ({why}): the probe task must change B's current week "
+                f"(run Mon-Thu, when the week has room)"), None
+    plan_hash = body.get("plan_hash")
+    if not isinstance(plan_hash, str) or not plan_hash:
+        return "replan-now as B: replanned but no plan_hash in the body", None
+    if body.get("email_sent") is not True:
+        return f"replan-now as B sent no email (email_skipped={body.get('email_skipped')!r})", None
+    return None, plan_hash
+
+
+def find_accept_url(text: str | None, plan_hash: str) -> str | None:
+    m = re.search(_ACCEPT_URL_RE.format(hash=re.escape(plan_hash)), html.unescape(text or ""))
+    return m.group(0) if m else None
+
+
+def _addr(value: str | None) -> str:
+    m = re.search(r"<([^>]+)>", value or "")
+    return (m.group(1) if m else (value or "")).strip().casefold()
+
+
+def gmail_fields(msg: dict) -> dict:
+    """A Gmail users.messages.get (format=full) as {to, subject, text}."""
+    payload = msg.get("payload") or {}
+    hdrs = {h.get("name", "").lower(): h.get("value", "") for h in payload.get("headers") or []}
+    texts: list[str] = []
+
+    def walk(part: dict) -> None:
+        data = (part.get("body") or {}).get("data")
+        if data and str(part.get("mimeType", "")).startswith("text/"):
+            texts.append(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)).decode("utf-8", errors="replace"))
+        for sub in part.get("parts") or []:
+            walk(sub)
+
+    walk(payload)
+    return {"to": [_addr(x) for x in hdrs.get("to", "").split(",") if x.strip()],
+            "subject": hdrs.get("subject", ""), "text": "\n".join(texts)}
+
+
+def graph_fields(msg: dict) -> dict:
+    """A Graph message resource as {to, subject, text}."""
+    return {"to": [_addr((r.get("emailAddress") or {}).get("address")) for r in msg.get("toRecipients") or []],
+            "subject": msg.get("subject") or "", "text": (msg.get("body") or {}).get("content") or ""}
+
+
+def sent_mail_since(sched, provider: str, epoch: int) -> list[dict]:
+    """The bearer holder's sent mail since `epoch`, as {to, subject, text}.
+    The replan email goes from B's mailbox to B, so it is in B's Sent mail."""
+    if provider == "microsoft":
+        g = _smoke_lib.GraphMailClient(sched)
+        try:
+            return [graph_fields(m) for m in g.list_sent_since(epoch)]
+        finally:
+            g.close()
+    gm = _smoke_lib.GmailClient(sched)
+    try:
+        return [gmail_fields(gm.get_message(m["id"])) for m in gm.list_messages(f"in:sent after:{epoch}")[:25]]
+    finally:
+        gm.close()
+
+
+def check_accept_page_dead(status: int) -> str | None:
+    """The GET confirm page renders an error page (400) once the link's
+    identity anchor no longer holds (planning/accept.ts)."""
+    if status == 400:
+        return None
+    return f"the emailed accept link's page: expected 400 (link no longer valid) after the rebind, got {status}"
+
+
+def check_accept_link_dead(status: int, body: dict) -> str | None:
+    """The emailed form's POST: refused 401 invalid_token before any commit."""
+    if status == 401 and body.get("error") == "invalid_token":
+        return None
+    return f"the emailed accept link's POST: expected 401 invalid_token after the rebind, got {status} {body.get('error')!r}"
+
+
+def check_slots_idle(status: int, body: dict) -> str | None:
+    """While B's credential is wiped the page's calendar read fails."""
+    if status == 502 and body.get("error") == "calendar_unavailable":
+        return None
+    return f"booking page slots while B is idle: expected 502 calendar_unavailable, got {status} {body.get('error')!r}"
+
+
+def check_slots_live(status: int, body: dict) -> str | None:
+    if status == 200 and isinstance(body.get("slots"), list):
+        return None
+    return f"booking page slots after B's sign-in: expected 200 with a slots list, got {status} {body.get('error')!r}"
+
+
+def check_cleanup(state: dict) -> list[str]:
+    return [f"cleanup left {k}={state.get(k)!r} (expected 0)" for k in CLEANUP_KEYS if state.get(k) != 0]
+
+
+def booking_restore_sql(b: str, slug: str, prior: dict | None) -> str:
+    """Undo I2's publish, guarded on the slug I2 set: delete the row when B
+    had none, else put B's own slug and body back."""
+    where = f"WHERE owner_subject = {sql_str(b)} AND slug = {sql_str(slug)}"
+    if prior is None:
+        return f"DELETE FROM config_booking_page {where}"
+    old_slug = "NULL" if prior.get("slug") is None else sql_str(prior["slug"])
+    return f"UPDATE config_booking_page SET slug = {old_slug}, body = {sql_str(prior.get('body') or '{}')} {where}"
+
+
+def exit_code(results: list[StepResult], labels: list[str], cleanup_errors: list[str]) -> int:
+    ok = len(results) == len(labels) and all(r.passed for r in results)
+    return 0 if ok and not cleanup_errors else 1
+
+
+def summary_lines(results: list[StepResult], labels: list[str] | tuple[str, ...] = STEPS) -> list[str]:
+    """Skip-aware: I7's SKIP is counted as a skip, never a pass."""
+    return format_summary(results, list(labels), skip_aware=True)
+
+
 def eventually(check: Callable[[], list[str]], attempts: int = ATTEMPTS, delay: float = DELAY_S,
                sleep: Callable[[float], None] = time.sleep) -> list[str]:
     errs = check()
@@ -397,49 +651,6 @@ def eventually(check: Callable[[], list[str]], attempts: int = ATTEMPTS, delay: 
         sleep(delay)
         errs = check()
     return errs
-
-
-# =============================================================================
-# Re-mint — bin/mu-smoke-login.py does the browser sign-in and its own whoami
-# check; its stdout (the exports) is captured, never printed or stored
-# =============================================================================
-
-
-class RemintFailed(RuntimeError):
-    pass
-
-
-def remint_argv(url: str, provider: str, a_email: str, b_email: str, client_id: str) -> list[str]:
-    argv = [str(MU_LOGIN), "B", "--url", url, "--provider", provider,
-            "--email-a", a_email, "--email-b", b_email, "--no-config"]
-    if client_id != "smoke-cli":
-        argv += ["--client-id", client_id]
-    return argv
-
-
-def parse_login_exports(stdout: str, letter: str, provider: str) -> tuple[str, str]:
-    prefix = "MS_" if provider == "microsoft" else ""
-    found: dict[str, str] = {}
-    for line in stdout.splitlines():
-        for suffix in ("BEARER", "REFRESH"):
-            head = f"export {prefix}{letter}_{suffix}="
-            if line.startswith(head):
-                found[suffix] = line[len(head):]
-    if not found.get("BEARER") or not found.get("REFRESH"):
-        raise ValueError(f"mu-smoke-login printed no {prefix}{letter}_BEARER/_REFRESH pair")
-    return found["BEARER"], found["REFRESH"]
-
-
-def default_remint(url: str, provider: str, a_email: str, b_email: str, client_id: str,
-                   run=subprocess.run) -> tuple[str, str]:
-    proc = run(remint_argv(url, provider, a_email, b_email, client_id),
-               stdout=subprocess.PIPE, text=True)
-    if proc.returncode != 0:
-        raise RemintFailed(f"mu-smoke-login exited {proc.returncode}")
-    try:
-        return parse_login_exports(proc.stdout, "B", provider)
-    except ValueError as e:
-        raise RemintFailed(str(e)) from None
 
 
 # =============================================================================
@@ -460,13 +671,24 @@ def _unknown_subject() -> str:
     return f"{TASK_PREFIX}-unknown-{uuid.uuid4().hex[:12]}@example.invalid"
 
 
+def signin_prompt(b_email: str, environ=os.environ) -> str:
+    """I6's line before the re-mint: a browser sign-in live, headless (the
+    fake IdP) under SMOKE_TARGET=local."""
+    if _smoke_lib.is_local_target(environ):
+        return f"\n>>> Signing B ({b_email}) in again headlessly (local fake IdP)."
+    return (f"\n>>> Sign in as B ({b_email}) in the browser window that opens "
+            f"(switch accounts or use a private window so you don't reuse A's session).")
+
+
 def _require(errs: list[str]) -> None:
     if errs:
         raise AssertionError("; ".join(errs))
 
 
 class IdentitySmoke:
-    def __init__(self, env: SmokeEnv, d1, sa, sb, http, remint, sleep=time.sleep):
+    def __init__(self, env: SmokeEnv, d1, sa, sb, http, remint, sleep=time.sleep,
+                 deployed_vars: Callable[[], dict] | None = None,
+                 read_sent_mail: Callable[[int], list[dict]] | None = None):
         self.env = env
         self.d1 = d1
         self.sa = sa
@@ -480,8 +702,28 @@ class IdentitySmoke:
         self.code_hash: str | None = None
         self.plan_hash: str | None = None
         self.feed_id: str | None = None
+        # I2's other seeds: a delegations row naming B as the principal of a
+        # fake delegate, A's pending action and feed with B as the actor, the
+        # probe task, its replan's plan and accept link, B's booking page.
+        self.delegate: str | None = None
+        self.actor_pending_id: str | None = None
+        self.actor_feed_id: str | None = None
+        self.probe_task_id: str | None = None
+        self.replan_hash: str | None = None
+        self.accept_url: str | None = None
+        self.booking_slug: str | None = None
+        self.booking_prior: dict | None = None
+        self.booking_duration: int | None = None
+        self.booking_enabled: bool | None = None
+        # Set in I1; off = the accept-link checks don't run and I8 SKIPs.
+        self.mail_read_enabled: bool | None = None
+        self.accept_link_dead_checked = False
+        self.deployed_vars = deployed_vars
+        self.read_sent_mail = read_sent_mail
         # (subject, drift value) while a drift UPDATE may still be in D1.
         self.login_email_to_restore: tuple[str, str] | None = None
+        # True from I6's NULL until the sign-in is seen writing it back.
+        self.login_email_nulled = False
         self.original_login_email: str | None = None
         self.rebind_attempted = False
         self.old_b_tokens: tuple[str, str] | None = None
@@ -498,12 +740,15 @@ class IdentitySmoke:
         return self.env.b.expected_email
 
     def read_state(self) -> dict:
-        rows = self.d1.query(state_sql(self.a_email, self.b_email, self.marker_id,
-                                       self.pending_id, self.code_hash, self.plan_hash, self.feed_id))
+        rows = self.d1.query(state_sql(
+            self.a_email, self.b_email, self.marker_id, self.pending_id, self.code_hash, self.plan_hash,
+            self.feed_id, delegate=self.delegate, actor_pending_id=self.actor_pending_id,
+            actor_feed_id=self.actor_feed_id, booking_slug=self.booking_slug, probe_task_id=self.probe_task_id,
+            replan_hash=self.replan_hash))
         return rows[0] if rows else {}
 
-    def _eventually(self, check: Callable[[], list[str]]) -> list[str]:
-        return eventually(check, sleep=self.sleep)
+    def _eventually(self, check: Callable[[], list[str]], attempts: int = ATTEMPTS) -> list[str]:
+        return eventually(check, attempts=attempts, sleep=self.sleep)
 
     def _rebind(self, sched, **kw):
         r = sched.request("POST", REBIND_PATH, **kw)
@@ -528,6 +773,18 @@ class IdentitySmoke:
         self.before = self.read_state()
         _require(check_preflight(self.before, self.b_email, self.env.provider))
         self.original_login_email = self.before["b_login_email"]
+        if self.deployed_vars is None:
+            raise AssertionError("no reader for the deployment's vars")
+        deployed = self.deployed_vars()
+        _require(deployment_problems(deployed, self.env.provider))
+        self.booking_enabled = booking_page_enabled(deployed)
+        self.mail_read_enabled = mail_read_enabled(deployed, self.env.provider)
+        if not self.mail_read_enabled:
+            print(f'identity: {MAIL_READ_FLAG[self.env.provider]} is not "true" here: the accept-link checks '
+                  "will not run and I8 reports SKIP", file=sys.stderr)
+        if not self.booking_enabled:
+            print('identity: BOOKING_PAGE_ENABLED is not "true" here: the booking-page checks will not run '
+                  "and I7 reports SKIP", file=sys.stderr)
 
     # -- I2 -------------------------------------------------------------------
 
@@ -587,6 +844,35 @@ class IdentitySmoke:
             f"VALUES ({sql_str(self.feed_id)}, {sql_str(self.b_email)}, {sql_str(f'{TASK_PREFIX}-feed-hash-{tag}')}, "
             f"{sql_str(f'{TASK_PREFIX}-{tag}')}, '[]', {sql_str(created)})"
         )
+        # B as the principal of a delegate that doesn't exist (.invalid): the
+        # rebind deletes every pair naming B, either way round.
+        self.delegate = f"{TASK_PREFIX}-del-{tag}@example.invalid"
+        self.d1.execute(
+            "INSERT INTO delegations (owner_subject, delegate_subject, provider, calendar_target, status, created_at) "
+            f"VALUES ({sql_str(self.b_email)}, {sql_str(self.delegate)}, {sql_str(self.env.provider)}, "
+            f"{sql_str(self.b_email)}, 'active', {sql_str(created)})"
+        )
+        # The actor branches (0050/0051): a confirm link and a feed of A's
+        # that B issued acting for A. The rebind deletes and revokes them;
+        # A's own rows stay (a_pending_other / a_live_feeds_other).
+        self.actor_pending_id = f"{TASK_PREFIX}-apa-{tag}"
+        self.d1.execute(
+            "INSERT INTO pending_actions (id, owner_subject, actor_subject, op, payload, summary, created_at, "
+            f"expires_at, consumed_at) VALUES ({sql_str(self.actor_pending_id)}, {sql_str(self.a_email)}, "
+            f"{sql_str(self.b_email)}, 'identity-smoke.noop', '{{}}', '{{}}', {sql_str(created)}, "
+            f"{sql_str(expires)}, NULL)"
+        )
+        self.actor_feed_id = f"{TASK_PREFIX}-afeed-{tag}"
+        self.d1.execute(
+            "INSERT INTO calendar_feed_tokens (id, owner_subject, actor_subject, token_hash, label, reveal_rules, "
+            f"created_at) VALUES ({sql_str(self.actor_feed_id)}, {sql_str(self.a_email)}, {sql_str(self.b_email)}, "
+            f"{sql_str(f'{TASK_PREFIX}-afeed-hash-{tag}')}, {sql_str(f'{TASK_PREFIX}-{tag}')}, '[]', "
+            f"{sql_str(created)})"
+        )
+        if self.mail_read_enabled:
+            self._seed_accept_link(tag)
+        if self.booking_enabled:
+            self._publish_booking_page(tag)
 
         def seeded() -> list[str]:
             self.before = self.read_state()
@@ -604,9 +890,79 @@ class IdentitySmoke:
                 errs.append("seeded proposed_plans row missing")
             if not s.get("seeded_feed_live"):
                 errs.append("seeded calendar_feed_tokens row missing or not live")
+            if not s.get("seeded_delegation_present"):
+                errs.append("seeded delegations row missing")
+            if not s.get("seeded_actor_pending_present"):
+                errs.append("seeded pending_actions row (actor B) missing")
+            if not s.get("seeded_actor_feed_live"):
+                errs.append("seeded calendar_feed_tokens row (actor B) missing or not live")
+            if self.probe_task_id and not s.get("probe_task_present"):
+                errs.append("probe task not in D1")
+            if self.replan_hash and not s.get("replan_plan_present"):
+                errs.append("the replan's pending plan not in D1")
+            if self.booking_slug and not s.get("seeded_booking_page"):
+                errs.append("B's booking page row (the seeded slug) missing")
             return errs
 
         _require(self._eventually(seeded))
+
+    def _seed_accept_link(self, tag: str) -> None:
+        """A pending probe task, replan-now as B, and the accept link the
+        replan email carries, read from B's own mailbox. It opens now; I5
+        checks the rebind killed it."""
+        r = self.sb.request("POST", "/v1/tasks", json={
+            "title": f"[{TASK_PREFIX}] accept-link probe", "context": "deep", "priority": 10,
+            "earliest_start": f"{date.today().isoformat()}T00:00", "deadline": None,
+            "preferred_windows": [], "dependencies": [], "pinned_at": None, "duration_minutes": 15,
+            "source": {"kind": "mcp", "external_id": f"{TASK_PREFIX}-acc-{tag}"},
+        })
+        if r.status_code not in (200, 201):
+            raise AssertionError(f"probe task: {r.status_code} {r.text[:200]}")
+        self.probe_task_id = r.json()["id"]
+        since = int(time.time()) - 5
+        r = self.sb.request("POST", "/v1/replan-now", params={"force": "true"})
+        err, plan_hash = check_replan_sent(r.status_code, safe_json_body(r))
+        if err:
+            raise AssertionError(err)
+        self.replan_hash = plan_hash
+        self.accept_url = self._await_accept_url(plan_hash, since)
+        r = self.http.get(self.accept_url)
+        if r.status_code != 200:
+            raise AssertionError(f"the emailed accept link answered {r.status_code} before the rebind (expected 200)")
+
+    def _await_accept_url(self, plan_hash: str, since: int) -> str:
+        if self.read_sent_mail is None:
+            raise AssertionError("no reader for B's mailbox")
+        for attempt in range(MAIL_ATTEMPTS):
+            for m in self.read_sent_mail(since):
+                url = find_accept_url(m.get("text"), plan_hash)
+                if url:
+                    if self.b_email.casefold() not in [t.casefold() for t in m.get("to") or []]:
+                        raise AssertionError(f"the accept link for plan {plan_hash} was mailed to "
+                                             f"{m.get('to')}, not B ({self.b_email})")
+                    return url
+            if attempt < MAIL_ATTEMPTS - 1:
+                self.sleep(MAIL_DELAY_S)
+        raise AssertionError(f"no mail in B's Sent mail carries the accept link for plan {plan_hash} "
+                             f"({MAIL_ATTEMPTS * MAIL_DELAY_S:.0f}s)")
+
+    def _publish_booking_page(self, tag: str) -> None:
+        """Publish B's booking page under a run-unique slug, remembering B's
+        own row (if any) so cleanup puts it back."""
+        rows = self.d1.query(f"SELECT slug, body FROM config_booking_page WHERE owner_subject = {sql_str(self.b_email)}")
+        self.booking_prior = rows[0] if rows else None
+        self.booking_slug = f"{TASK_PREFIX}-{tag}"
+        r = self.sb.request("PUT", "/v1/booking-page", json={"enabled": True, "slug": self.booking_slug})
+        if r.status_code == 202:
+            raise AssertionError("publishing B's booking page waits for an emailed confirmation: B's client is "
+                                 "listed in AGENT_CONFIRM_CLIENT_IDS on this deployment")
+        body = safe_json_body(r)
+        if r.status_code != 200:
+            raise AssertionError(f"publish B's booking page: {r.status_code} {body.get('error')!r}")
+        durations = body.get("durations_minutes")
+        if not isinstance(durations, list) or not durations:
+            raise AssertionError(f"B's booking page offers no durations ({durations!r})")
+        self.booking_duration = durations[0]
 
     # -- I3 -------------------------------------------------------------------
 
@@ -652,20 +1008,30 @@ class IdentitySmoke:
             raise AssertionError("could not confirm login_email was restored after the drift case")
 
     def _restore_login_email(self) -> None:
-        if self.login_email_to_restore is None:
-            return
-        subject, drift = self.login_email_to_restore
-        # CAS on the drift value: a sign-in that landed meanwhile wrote the
-        # real address, which must not be clobbered.
-        self.d1.execute(f"UPDATE identity_tokens SET login_email = {sql_str(self.original_login_email or subject)} "
-                        f"WHERE account_email = {sql_str(subject)} AND login_email = {sql_str(drift)}")
+        if self.login_email_to_restore is not None:
+            subject, drift = self.login_email_to_restore
+            # CAS on the drift value: a sign-in that landed meanwhile wrote the
+            # real address, which must not be clobbered.
+            self.d1.execute(f"UPDATE identity_tokens SET login_email = {sql_str(self.original_login_email or subject)} "
+                            f"WHERE account_email = {sql_str(subject)} AND login_email = {sql_str(drift)}")
 
-        def restored() -> list[str]:
-            got = self.read_state().get("b_login_email")
-            return [] if got != drift else ["login_email still the drift value"]
+            def restored() -> list[str]:
+                got = self.read_state().get("b_login_email")
+                return [] if got != drift else ["login_email still the drift value"]
 
-        if not self._eventually(restored):
-            self.login_email_to_restore = None
+            if not self._eventually(restored):
+                self.login_email_to_restore = None
+        if self.login_email_nulled:
+            # CAS on NULL: a sign-in that landed wrote the verified address.
+            self.d1.execute(f"UPDATE identity_tokens SET login_email = "
+                            f"{sql_str(self.original_login_email or self.b_email)} WHERE account_email = "
+                            f"{sql_str(self.b_email)} AND login_email IS NULL")
+
+            def back() -> list[str]:
+                return [] if self.read_state().get("b_login_email") is not None else ["login_email still NULL"]
+
+            if not self._eventually(back):
+                self.login_email_nulled = False
 
     def refusals(self) -> None:
         self.check_refusals()
@@ -724,13 +1090,65 @@ class IdentitySmoke:
         err, _warning = _smoke_lib.check_whoami_body(safe_json_body(r), self.a_email, self.env.provider, "A")
         if r.status_code != 200 or err:
             raise AssertionError(f"A after the rebind: {r.status_code} {err}")
+        if self.mail_read_enabled:
+            self._check_accept_link_dead()
+        if self.booking_enabled:
+            self._check_booking_idle()
+
+    def _check_accept_link_dead(self) -> None:
+        """The link emailed in I2: its page is an error page and its form
+        POST (as the browser sends it: no Authorization, same-origin) is
+        refused before any commit. Never POSTed before the rebind."""
+        if not self.accept_url:
+            raise AssertionError("no accept link recorded in I2: nothing to prove dead")
+        r = self.http.get(self.accept_url)
+        err = check_accept_page_dead(r.status_code)
+        if err:
+            raise AssertionError(err)
+        token = httpx.URL(self.accept_url).params.get("t")
+        r = self.http.post(self.accept_url.split("?", 1)[0], data={"t": token},
+                           headers={"Sec-Fetch-Site": "same-origin", "Accept": "application/json"})
+        body = safe_json_body(r)
+        err = check_accept_link_dead(r.status_code, body if isinstance(body, dict) else {})
+        if err:
+            raise AssertionError(err)
+        self.accept_link_dead_checked = True
+
+    def _check_booking_idle(self) -> None:
+        """The page stays published for the next holder, but with B's
+        credential wiped its one calendar read fails. One slots read only:
+        a second could be answered by the public read cache."""
+        if not self.booking_slug:
+            raise AssertionError("BOOKING_PAGE_ENABLED is on but I2 published no booking page")
+        r = self.http.get(f"{self.env.url}/book/{self.booking_slug}")
+        if r.status_code != 200:
+            raise AssertionError(f"B's booking page /book/{self.booking_slug}: expected 200 (it stays "
+                                 f"published), got {r.status_code}")
+        r = self.http.get(f"{self.env.url}/book/{self.booking_slug}/slots", params={"duration": self.booking_duration})
+        body = safe_json_body(r)
+        err = check_slots_idle(r.status_code, body if isinstance(body, dict) else {})
+        if err:
+            raise AssertionError(err)
 
     # -- I6 -------------------------------------------------------------------
 
+    def _null_login_email(self) -> None:
+        """NULL B's login_email (CAS on the value I1 read), so I6 proves the
+        sign-in writes it: the rebind itself keeps the column."""
+        original = self.original_login_email or self.b_email
+        self.login_email_nulled = True
+        self.d1.execute(f"UPDATE identity_tokens SET login_email = NULL WHERE account_email = "
+                        f"{sql_str(self.b_email)} AND login_email = {sql_str(original)}")
+
+        def nulled() -> list[str]:
+            got = self.read_state().get("b_login_email")
+            return [] if got is None else [f"login_email still {got!r} after NULLing it before the sign-in"]
+
+        _require(self._eventually(nulled))
+
     def remint_b(self) -> None:
-        print(f"\n>>> Sign in as B ({self.b_email}) in the browser window that opens "
-              f"(switch accounts or use a private window so you don't reuse A's session).",
-              file=sys.stderr, flush=True)
+        self._null_login_email()
+        print(signin_prompt(self.b_email), file=sys.stderr, flush=True)
         bearer, refresh = self.remint(self.env.url, self.env.provider, self.a_email, self.b_email,
                                       self.env.b.client_id)
         client = self.make_client(Identity(self.env.url, bearer, refresh, self.b_email, self.env.b.client_id))
@@ -740,14 +1158,57 @@ class IdentitySmoke:
             raise AssertionError(f"re-minted B whoami: {r.status_code} {err}")
         # Only a verified B: cleanup deletes the marker and re-subscribes through it.
         self.sb2 = client
-        _require(self._eventually(lambda: check_after_remint(self.before, self.read_state(), self.b_email)))
+        _require(self._eventually(
+            lambda: check_after_remint(self.before, self.read_state(), self.b_email, self.env.provider),
+            attempts=REMINT_ATTEMPTS))
+        self.login_email_nulled = False
         r = self.sb2.request("GET", f"/v1/tasks/{self.marker_id}")
         if r.status_code != 200:
             raise AssertionError(f"re-minted B can't read its marker task: {r.status_code}")
 
+    # -- I7 -------------------------------------------------------------------
+
+    def booking_after_signin(self) -> None:
+        if not self.booking_enabled:
+            raise Skip('BOOKING_PAGE_ENABLED is not "true" on this deployment: B\'s booking page was not '
+                       "published, so neither the idle check in I5 nor this one ran")
+        if not self.booking_slug:
+            raise AssertionError("BOOKING_PAGE_ENABLED is on but I2 published no booking page")
+        r = self.http.get(f"{self.env.url}/book/{self.booking_slug}/slots", params={"duration": self.booking_duration})
+        body = safe_json_body(r)
+        err = check_slots_live(r.status_code, body if isinstance(body, dict) else {})
+        if err:
+            raise AssertionError(err)
+
+    # -- I8 -------------------------------------------------------------------
+
+    def accept_link_verdict(self) -> None:
+        """The accept-link checks run inside I2 and I5; this step reports
+        whether they did, so a deployment that can't read B's mail shows a
+        SKIP rather than a silent pass."""
+        flag = MAIL_READ_FLAG[self.env.provider]
+        if not self.mail_read_enabled:
+            raise Skip(f'{flag} is not "true" on this deployment: B\'s mailbox can\'t be read, so the '
+                       "accept-link checks (I2: the emailed link opens; I5: it is dead) did not run")
+        if not (self.accept_url and self.accept_link_dead_checked):
+            raise AssertionError("the accept-link checks did not run although B's mail is readable")
+
     # -- cleanup ----------------------------------------------------------------
 
-    def cleanup(self) -> None:
+    def _seeded_anything(self) -> bool:
+        return any(v is not None for v in (
+            self.marker_id, self.pending_id, self.code_hash, self.plan_hash, self.feed_id, self.delegate,
+            self.actor_pending_id, self.actor_feed_id, self.probe_task_id, self.replan_hash, self.booking_slug))
+
+    def cleanup(self) -> list[str]:
+        """Undo every seed, then verify in one D1 read that none is left.
+        Returns the problems (empty = clean); each is printed as it's found."""
+        problems: list[str] = []
+
+        def problem(msg: str) -> None:
+            print(msg, file=sys.stderr)
+            problems.append(msg)
+
         steps: list[tuple[str, Callable[[], None]]] = [("login_email", self._restore_login_email)]
         if self.pending_id:
             steps.append(("pending_actions", lambda: self.d1.execute(
@@ -763,75 +1224,77 @@ class IdentitySmoke:
             steps.append(("calendar_feed_tokens", lambda: self.d1.execute(
                 f"DELETE FROM calendar_feed_tokens WHERE id = {sql_str(self.feed_id)} "
                 f"AND owner_subject = {sql_str(self.b_email)}")))
+        if self.delegate:
+            steps.append(("delegations", lambda: self.d1.execute(
+                f"DELETE FROM delegations WHERE owner_subject = {sql_str(self.b_email)} "
+                f"AND delegate_subject = {sql_str(self.delegate)}")))
+        if self.actor_pending_id:
+            steps.append(("pending_actions (actor B)", lambda: self.d1.execute(
+                f"DELETE FROM pending_actions WHERE id = {sql_str(self.actor_pending_id)}")))
+        if self.actor_feed_id:
+            steps.append(("calendar_feed_tokens (actor B)", lambda: self.d1.execute(
+                f"DELETE FROM calendar_feed_tokens WHERE id = {sql_str(self.actor_feed_id)} "
+                f"AND owner_subject = {sql_str(self.a_email)}")))
+        if self.replan_hash:
+            # Gone already when the rebind ran; a run stopped before it
+            # leaves the replan's plan pending (its emailed link still live).
+            steps.append(("the replan's pending plan", lambda: self.d1.execute(
+                f"DELETE FROM proposed_plans WHERE plan_hash = {sql_str(self.replan_hash)} "
+                f"AND subject = {sql_str(self.b_email)} AND committed_at IS NULL")))
+        if self.booking_slug:
+            steps.append(("booking page", lambda: self.d1.execute(
+                booking_restore_sql(self.b_email, self.booking_slug, self.booking_prior))))
         if self.marker_id:
-            steps.append(("marker task", self._delete_marker))
+            steps.append(("marker task", lambda: self._delete_task(self.marker_id)))
+        if self.probe_task_id:
+            steps.append(("probe task", lambda: self._delete_task(self.probe_task_id)))
         if self.sb2 is not None:
-            steps.append(("push channel", lambda: self.sb2.request("POST", "/v1/webhook/subscribe")))
+            steps.append(("push channel", self._resubscribe))
         for what, fn in steps:
             try:
                 fn()
             except Exception as e:
-                print(f"cleanup: {what} failed: {type(e).__name__}: {e}", file=sys.stderr)
+                problem(f"cleanup: {what} failed: {type(e).__name__}: {e}")
         if self.login_email_to_restore is not None:
             subject, drift = self.login_email_to_restore
-            print(f"cleanup: login_email may still be {drift!r}; run: UPDATE identity_tokens SET "
-                  f"login_email = {sql_str(self.original_login_email or subject)} WHERE account_email = "
-                  f"{sql_str(subject)} AND login_email = {sql_str(drift)}", file=sys.stderr)
+            problem(f"cleanup: login_email may still be {drift!r}; run: UPDATE identity_tokens SET "
+                    f"login_email = {sql_str(self.original_login_email or subject)} WHERE account_email = "
+                    f"{sql_str(subject)} AND login_email = {sql_str(drift)}")
+        if self.login_email_nulled:
+            problem(f"cleanup: login_email may still be NULL; run: UPDATE identity_tokens SET login_email = "
+                    f"{sql_str(self.original_login_email or self.b_email)} WHERE account_email = "
+                    f"{sql_str(self.b_email)} AND login_email IS NULL")
+        if self._seeded_anything():
+            try:
+                for err in self._eventually(lambda: check_cleanup(self.read_state())):
+                    problem(f"cleanup: {err}")
+            except Exception as e:
+                problem(f"cleanup: verification read failed: {type(e).__name__}: {e}")
+        return problems
 
-    def _delete_marker(self) -> None:
+    def _delete_task(self, task_id: str) -> None:
         if self.sb2 is not None:
-            r = self.sb2.request("DELETE", f"/v1/tasks/{self.marker_id}")
+            r = self.sb2.request("DELETE", f"/v1/tasks/{task_id}")
             if r.status_code in (200, 204):
                 return
-        self.d1.execute(f"DELETE FROM tasks WHERE id = {sql_str(self.marker_id)} "
+        self.d1.execute(f"DELETE FROM tasks WHERE id = {sql_str(task_id)} "
                         f"AND owner_subject = {sql_str(self.b_email)}")
 
-    def steps(self) -> list[tuple[str, Callable[[], None]]]:
-        return list(zip(STEPS, (self.preflight, self.seed, self.refusals, self.rebind_b,
-                                self.after_rebind, self.remint_b)))
+    def _resubscribe(self) -> None:
+        r = self.sb2.request("POST", "/v1/webhook/subscribe")
+        body = safe_json_body(r)
+        if r.status_code != 200 or not isinstance(body, dict) or body.get("subscribed") is not True:
+            raise AssertionError(f"re-subscribe answered {r.status_code} {body}: B has no working push channel")
+
+    def steps(self) -> list[Step]:
+        return [Step(label, "", fn) for label, fn in zip(STEPS, (
+            self.preflight, self.seed, self.refusals, self.rebind_b, self.after_rebind, self.remint_b,
+            self.booking_after_signin, self.accept_link_verdict))]
 
 
 # =============================================================================
 # Sequencing and output (the smoke runner's colon grammar)
 # =============================================================================
-
-
-@dataclass(frozen=True)
-class StepResult:
-    label: str
-    passed: bool
-    seconds: float
-    notes: str = ""
-
-
-def run_steps(steps: list[tuple[str, Callable[[], None]]],
-              clock: Callable[[], float] = time.monotonic) -> list[StepResult]:
-    """Run in order; stop at the first failure (every step builds on the last)."""
-    results: list[StepResult] = []
-    for label, fn in steps:
-        print(f"{label} starting...", file=sys.stderr, flush=True)
-        started = clock()
-        try:
-            fn()
-            results.append(StepResult(label, True, clock() - started))
-        except AssertionError as e:
-            results.append(StepResult(label, False, clock() - started, str(e)))
-            break
-        except Exception as e:
-            results.append(StepResult(label, False, clock() - started, f"{type(e).__name__}: {e}"))
-            break
-    return results
-
-
-def format_summary(results: list[StepResult], total: int) -> list[str]:
-    lines = [f"  {r.label}: {'PASS' if r.passed else 'FAIL'}  ({r.seconds:.1f}s)  {r.notes}".rstrip()
-             for r in results]
-    done = {r.label for r in results}
-    not_run = [s for s in STEPS[:total] if s not in done]
-    if not_run:
-        lines.append(f"not run: {', '.join(not_run)}")
-    lines.append(f"TOTAL {sum(r.passed for r in results)}/{total}")
-    return lines
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -843,7 +1306,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="The one level, for the smoke runner; the steps aren't separately selectable.")
     p.add_argument("--dry-run", action="store_true",
                    help="run the read-only preflight (I1) only; no writes, no rebind")
+    p.add_argument("--summary-file", default=os.environ.get("SMOKE_SUMMARY_PATH") or None, metavar="PATH",
+                   help="also write the summary lines here (default: $SMOKE_SUMMARY_PATH; the smoke runner "
+                        "sets it, since it can't capture an interactive run)")
     return p.parse_args(argv)
+
+
+def emit_summary(lines: list[str], path: str | None) -> None:
+    """Print the summary and, for the smoke runner (which hands this
+    interactive harness the real TTY and so captures nothing), write the same
+    lines to `path` (--summary-file / SMOKE_SUMMARY_PATH). The file lands on
+    disk, so every line is token-scrubbed before it is written."""
+    for line in lines:
+        print(line)
+    if path:
+        scrub = sys.modules.get("_smoke_identity_scrub")
+        if scrub is None:
+            spec = importlib.util.spec_from_file_location(
+                "_smoke_identity_scrub", str(Path(__file__).resolve().parent / "_smoke_identity.py"))
+            scrub = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = scrub  # its dataclasses resolve through sys.modules
+            spec.loader.exec_module(scrub)
+        Path(path).write_text("".join(f"{scrub.scrub_secrets(line)}\n" for line in lines), encoding="utf-8")
+
+
+def read_deployed_vars(wrangler_env: str, environ=os.environ, fetch=None, fetch_local=None) -> dict:
+    """The deployment's plain-text vars I1 checks. Live: the Workers settings
+    API, which needs CLOUDFLARE_API_TOKEN. SMOKE_TARGET=local: the launcher's
+    /__local/vars (no token, no account)."""
+    if _smoke_lib.is_local_target(environ):
+        return (fetch_local or _smoke_lib.fetch_local_vars)(environ=environ)
+    token = environ.get("CLOUDFLARE_API_TOKEN")
+    if not token:
+        raise AssertionError("CLOUDFLARE_API_TOKEN is not set (pass it in with op run): I1 reads the "
+                             "deployment's flags")
+    account = environ.get("CLOUDFLARE_ACCOUNT_ID") or _smoke_lib.DEFAULT_ACCOUNT_ID
+    return (fetch or _smoke_lib.fetch_deployed_vars)(account, _smoke_lib.script_name_for(wrangler_env), token)
+
+
+def remint_reminder(url: str, provider: str, environ=os.environ) -> str | None:
+    """After a rebind the shell's B tokens are dead. Under SMOKE_TARGET=local
+    each job mints its own, so there is nothing to re-mint."""
+    if _smoke_lib.is_local_target(environ):
+        return None
+    return (f"B's tokens from before the run are revoked: re-mint B in your shell "
+            f'(eval "$(bin/mu-smoke-login.py B --provider {provider} --url {url})").')
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -852,26 +1359,33 @@ def main(argv: list[str] | None = None) -> int:
     d1 = d1_for_db_id(env.db_id, env.repo_root)
     sa, sb = SchedulerClient(env.a), SchedulerClient(env.b)
     http = httpx.Client(timeout=30.0)
-    smoke = IdentitySmoke(env, d1=d1, sa=sa, sb=sb, http=http, remint=default_remint)
+
+    smoke = IdentitySmoke(env, d1=d1, sa=sa, sb=sb, http=http, remint=default_remint,
+                          deployed_vars=lambda: read_deployed_vars(d1.env_name, os.environ),
+                          read_sent_mail=lambda epoch: sent_mail_since(sb, env.provider, epoch))
     print(f"A={env.a.expected_email} (admin)  B={env.b.expected_email} (rebound)  "
           f"provider={env.provider}  url={env.url}", file=sys.stderr)
     steps = smoke.steps()[:1] if args.dry_run else smoke.steps()
+    labels = [s.label for s in steps]
+    cleanup_errors: list[str] = []
     try:
         results = run_steps(steps)
     finally:
         if not args.dry_run:
-            smoke.cleanup()
+            cleanup_errors = smoke.cleanup()
         for c in (sa, sb, smoke.sb2):
             if c is not None:
                 c.close()
         http.close()
-    for line in format_summary(results, total=len(steps)):
-        print(line)
-    if smoke.rebind_attempted:
-        print(f"B's tokens from before the run are revoked: re-mint B in your shell "
-              f'(eval "$(bin/mu-smoke-login.py B --provider {env.provider} --url {env.url})").',
-              file=sys.stderr)
-    return 0 if len(results) == len(steps) and all(r.passed for r in results) else 1
+    out = summary_lines(results, labels)
+    if cleanup_errors:
+        out += [f"  - {problem}" for problem in cleanup_errors]
+        out.append(f"cleanup: FAIL ({len(cleanup_errors)} problem(s) above)")
+    emit_summary(out, args.summary_file)
+    reminder = remint_reminder(env.url, env.provider, os.environ) if smoke.rebind_attempted else None
+    if reminder:
+        print(reminder, file=sys.stderr)
+    return exit_code(results, labels, cleanup_errors)
 
 
 if __name__ == "__main__":

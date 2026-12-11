@@ -109,6 +109,18 @@ name = "PUBLIC_READ_TARGET_LIMITER"
 namespace_id = "1002"
 simple = { limit = 120, period = 60 }
 
+# SR-02: the per-subject /v1 write budget (middleware/write-limit.ts). Every
+# non-GET /v1 call by a bearer spends one unit keyed on its subject (the actor
+# under act-as); over it: 429 {"error":"rate_limited"} + Retry-After: 60.
+# 600 / 60 s is ≥ 20× the largest harness burst (plan
+# internal design notes §3). Every env block repeats it with
+# its own namespace_id. Deliberately NOT mirrored in vitest.workspace.ts (the
+# suite writes far faster as one fixture subject); the wiring test pins both.
+[[ratelimits]]
+name = "V1_WRITE_LIMITER"
+namespace_id = "1003"
+simple = { limit = 600, period = 60 }
+
 [vars]
 ACCESS_TEAM_DOMAIN = "https://your-team.cloudflareaccess.com"
 ACCESS_POLICY_AUD = "REPLACE_WITH_YOUR_ACCESS_AUD"
@@ -209,6 +221,29 @@ SELF_SERVE_DELETE_ENABLED = "false"
 # Raw provider-token route GET /v1/calendar-access-token (env.ts): off here.
 # Only the smoke deployments turn it on; flag off is a 404 before auth.
 CALENDAR_RAW_TOKEN_ENABLED = "false"
+# Delegated access (env.ts DELEGATION_ENABLED): an assistant operating an
+# executive whose calendar the provider shares with them. Exactly "true"
+# enables; "false" is the kill switch. Never on the hosted trial.
+DELEGATION_ENABLED = "false"
+# Poll-mode cadence for delegated principals with no live push channel
+# (env.ts DELEGATION_POLL_MINUTES): unset -> 15, 1-4 -> 5, "0" = off.
+DELEGATION_POLL_MINUTES = "15"
+# Internal meeting find (env.ts MEETING_FIND_ENABLED): findMeetingTime /
+# bookMeetingTime. Exactly "true" enables; anything else is 403
+# feature_disabled. Off in prod until the smoke deployments have soaked it.
+# The other MEETING_FIND_* tunables are left to the code defaults
+# (meeting-find/config.ts).
+MEETING_FIND_ENABLED = "false"
+MEETING_FIND_COST_POLICY = "normalised_sum"
+# Per-person fan-out (env.ts MEETING_FIND_FANOUT): exactly "true" prices each
+# Optical participant over ENGINE_RPC (EngineRpc.pricePerson). Ships dark.
+MEETING_FIND_FANOUT = "false"
+# Group-cost meeting moves (group-moves/config.ts): exactly "true" enables,
+# and only with OWNED_MEETINGS_ENABLED = "true"; "false" is the kill switch.
+# They price with MEETING_FIND_COST_POLICY but need neither
+# MEETING_FIND_ENABLED nor a migration. The GROUP_MOVE_* tunables and
+# FOUND_MEETING_MIN_NOTICE_MINUTES are left to the code defaults.
+GROUP_COST_MOVES_ENABLED = "false"
 SYSTEM_MAIL_ENABLED = "false"
 
 # Secrets pushed via bin/bootstrap-secrets.sh:
@@ -336,6 +371,11 @@ name = "PUBLIC_READ_TARGET_LIMITER"
 namespace_id = "2002"
 simple = { limit = 120, period = 60 }
 
+[[env.dev.ratelimits]]
+name = "V1_WRITE_LIMITER"
+namespace_id = "2003"
+simple = { limit = 600, period = 60 }
+
 [env.dev.vars]
 ACCESS_TEAM_DOMAIN = "https://your-team.cloudflareaccess.com"
 # Dev verifies the ISOLATED dev Access app's AUD (infra: cloudflare_zero_trust_
@@ -456,6 +496,34 @@ SELF_SERVE_DELETE_ENABLED = "false"
 # Raw provider-token route GET /v1/calendar-access-token (env.ts): on here
 # for the smoke harnesses (bin/_smoke_lib.py token fetchers). Smoke envs only.
 CALENDAR_RAW_TOKEN_ENABLED = "true"
+# Delegated access (env.ts DELEGATION_ENABLED): an assistant operating an
+# executive whose calendar the provider shares with them. Exactly "true"
+# enables; "false" is the kill switch. Never on the hosted trial. On in dev
+# for the delegation smoke (needs the MEMBERSHIP_ALLOWLIST above).
+DELEGATION_ENABLED = "true"
+# Agent-confirm gate: only the delegation smoke's own client (A mints with
+# --client-id smoke-cli-delegation, A_CLIENT_ID), so other ladders on dev,
+# which mint as smoke-cli, stay ungated.
+AGENT_CONFIRM_CLIENT_IDS = "smoke-cli-delegation"
+# Poll-mode cadence for delegated principals with no live push channel
+# (env.ts DELEGATION_POLL_MINUTES): unset -> 15, 1-4 -> 5, "0" = off.
+DELEGATION_POLL_MINUTES = "15"
+# Internal meeting find (env.ts MEETING_FIND_ENABLED): findMeetingTime /
+# bookMeetingTime. Exactly "true" enables; anything else is 403
+# feature_disabled. On in dev for the meeting-find smoke.
+# The other MEETING_FIND_* tunables are left to the code defaults
+# (meeting-find/config.ts).
+MEETING_FIND_ENABLED = "true"
+MEETING_FIND_COST_POLICY = "normalised_sum"
+# Per-person fan-out (env.ts MEETING_FIND_FANOUT): exactly "true" prices each
+# Optical participant over ENGINE_RPC (EngineRpc.pricePerson). Ships dark.
+MEETING_FIND_FANOUT = "false"
+# Group-cost meeting moves (group-moves/config.ts): exactly "true" enables,
+# and only with OWNED_MEETINGS_ENABLED = "true"; "false" is the kill switch.
+# They price with MEETING_FIND_COST_POLICY but need neither
+# MEETING_FIND_ENABLED nor a migration. The GROUP_MOVE_* tunables and
+# FOUND_MEETING_MIN_NOTICE_MINUTES are left to the code defaults.
+GROUP_COST_MOVES_ENABLED = "true"
 SYSTEM_MAIL_ENABLED = "false"
 
 # Three crons: daily cleanup (also keeps the dev Google push channel renewed —

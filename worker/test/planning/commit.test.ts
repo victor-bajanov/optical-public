@@ -16,7 +16,7 @@ type Vars = { calendarProvider: CalendarProvider; notificationProvider: Notifica
 async function seedBearer(token: string, subject = "primary") {
   const hashed = await hashToken(token, env.TOKEN_HASH_PEPPER);
   await env.DB.prepare(
-    "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler.write', NULL, NULL, NULL, ?)",
+    "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler:read scheduler:write', NULL, NULL, NULL, ?)",
   )
     .bind(hashed, subject)
     .run();
@@ -746,7 +746,7 @@ describe("POST /v1/commit", () => {
     // Seed a bearer with a NULL subject.
     const hashed = await hashToken("nosub", env.TOKEN_HASH_PEPPER);
     await env.DB.prepare(
-      "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler.write', NULL, NULL, NULL, NULL)",
+      "INSERT OR REPLACE INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler:read scheduler:write', NULL, NULL, NULL, NULL)",
     ).bind(hashed).run();
 
     const cal = new MockCalendarProvider();
@@ -1366,5 +1366,113 @@ describe("POST /v1/commit", () => {
         [OPTICAL_DEPLOYMENT_KEY]: ME,
       });
     });
+  });
+});
+
+describe("POST /v1/commit: a group move (G-D17)", () => {
+  beforeEach(async () => {
+    await env.DB.prepare("DELETE FROM proposed_plans").run();
+    await env.DB.prepare("DELETE FROM tasks").run();
+    await env.DB.prepare("DELETE FROM oauth_tokens").run();
+    await seedBearer("fake");
+  });
+
+  it("lands a move onto busy the decision's snapshot covers (an attendee's movable chunk)", async () => {
+    const { participantTag } = await import("../../src/group-moves/memo");
+    const to = "2026-05-19T13:00:00.000Z";
+    const chunk: [string, string] = [to, "2026-05-19T13:30:00.000Z"];
+    const memo = {
+      at: "2026-05-18T01:00:00.000Z", kind: "fit", from: "2026-05-19T09:00:00.000Z", to,
+      fingerprint: "fp", certified: true, attendees: 1, optical: 1,
+      recheck: [{ p: await participantTag(env, "alice@x.com"), busy: [chunk] }],
+    };
+    await env.DB.prepare(
+      "INSERT INTO tasks (id, owner_subject, body, status, created_at, updated_at) VALUES ('task-g', 'primary', ?, 'pending', '2026-05-17T00:00:00Z', '2026-05-17T00:00:00Z')",
+    ).bind(JSON.stringify({ id: "task-g", title: "Sync", context: "meeting", source: { kind: "meeting", external_id: "evt-g" }, group_placement: memo })).run();
+    await env.DB.prepare(
+      "INSERT INTO proposed_plans (plan_hash, body, created_at, expires_at, committed_at, subject) VALUES ('hg', ?, '2026-05-18T00:00:00Z', '2099-01-01T00:00:00Z', NULL, 'primary')",
+    ).bind(JSON.stringify({
+      schedule: [{ task_id: "task-g", chunk_id: "task-g#0", start: to, end: "2026-05-19T14:00:00.000Z", context: "meeting" }],
+      dropped: [],
+      window: { start: "2026-05-18T00:00:00Z", end: "2026-05-25T00:00:00Z" },
+    })).run();
+    const cal = new MockCalendarProvider({
+      events: [{
+        id: "evt-g", summary: "Sync", start: "2026-05-19T09:00:00.000Z", end: "2026-05-19T10:00:00.000Z",
+        organizer: { email: "primary", self: true },
+        attendees: [{ email: "primary", self: true, responseStatus: "accepted" }, { email: "alice@x.com", responseStatus: "accepted" }],
+        extendedProperties: {},
+      }],
+      freeBusy: { "alice@x.com": { busy: [{ start: chunk[0], end: chunk[1] }] } },
+    });
+    const res = await makeApp(cal).request(
+      "/v1/commit",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: "Bearer fake" },
+        body: JSON.stringify({ plan_hash: "hg" }),
+      },
+      { ...env, GROUP_COST_MOVES_ENABLED: "true" },
+    );
+    expect(res.status).toBe(200);
+    expect(cal.getUpdated()).toEqual([{ eventId: "evt-g", changes: { start: to, end: "2026-05-19T14:00:00.000Z" } }]);
+  });
+
+  // G23: the route reads GROUP_COST_MOVES_ENABLED (group-moves/config.ts). A
+  // hold memo the plan's organiser-only move disagrees with skips the move
+  // with the flag on, and is never consulted with it off.
+  async function seedHold(): Promise<{ cal: MockCalendarProvider; memo: Record<string, unknown> }> {
+    const from = "2026-05-19T09:00:00.000Z";
+    const memo = { at: "2026-05-18T01:00:00.000Z", kind: "fit", from, to: from, fingerprint: "fp", certified: true, attendees: 1, optical: 1 };
+    await env.DB.prepare(
+      "INSERT INTO tasks (id, owner_subject, body, status, created_at, updated_at) VALUES ('task-g', 'primary', ?, 'pending', '2026-05-17T00:00:00Z', '2026-05-17T00:00:00Z')",
+    ).bind(JSON.stringify({ id: "task-g", title: "Sync", context: "meeting", source: { kind: "meeting", external_id: "evt-g" }, group_placement: memo })).run();
+    await env.DB.prepare(
+      "INSERT INTO proposed_plans (plan_hash, body, created_at, expires_at, committed_at, subject) VALUES ('hh', ?, '2026-05-18T00:00:00Z', '2099-01-01T00:00:00Z', NULL, 'primary')",
+    ).bind(JSON.stringify({
+      schedule: [{ task_id: "task-g", chunk_id: "task-g#0", start: "2026-05-19T13:00:00.000Z", end: "2026-05-19T14:00:00.000Z", context: "meeting" }],
+      dropped: [],
+      window: { start: "2026-05-18T00:00:00Z", end: "2026-05-25T00:00:00Z" },
+    })).run();
+    const cal = new MockCalendarProvider({
+      events: [{
+        id: "evt-g", summary: "Sync", start: from, end: "2026-05-19T10:00:00.000Z",
+        organizer: { email: "primary", self: true },
+        attendees: [{ email: "primary", self: true, responseStatus: "accepted" }, { email: "alice@x.com", responseStatus: "accepted" }],
+        extendedProperties: {},
+      }],
+    });
+    return { cal, memo };
+  }
+  const commitHold = (cal: MockCalendarProvider, flag: string) =>
+    makeApp(cal).request(
+      "/v1/commit",
+      {
+        method: "POST",
+        headers: { "content-type": "application/json", Authorization: "Bearer fake" },
+        body: JSON.stringify({ plan_hash: "hh" }),
+      },
+      { ...env, GROUP_COST_MOVES_ENABLED: flag },
+    );
+  const bodyMemo = async () =>
+    JSON.parse((await env.DB.prepare("SELECT body FROM tasks WHERE id = 'task-g'").first<{ body: string }>())!.body).group_placement;
+
+  it("flag on: a hold memo skips the organiser-only move and is cleared", async () => {
+    const { cal } = await seedHold();
+    const res = await commitHold(cal, "true");
+    expect(res.status).toBe(200);
+    expect(cal.getUpdated()).toEqual([]);
+    expect(await bodyMemo()).toBeUndefined();
+  });
+
+  it("flag off: the move commits as on main, the memo untouched", async () => {
+    const { cal, memo } = await seedHold();
+    const warn = vi.spyOn(console, "warn");
+    const res = await commitHold(cal, "false");
+    expect(res.status).toBe(200);
+    expect(cal.getUpdated()).toEqual([{ eventId: "evt-g", changes: { start: "2026-05-19T13:00:00.000Z", end: "2026-05-19T14:00:00.000Z" } }]);
+    expect(warn.mock.calls.find((c) => c[0] === "commit_group_move_stale")).toBeUndefined();
+    warn.mockRestore();
+    expect(await bodyMemo()).toEqual(memo);
   });
 });

@@ -195,7 +195,7 @@ def test_expand_filter_pins_every_private_property_the_worker_writes():
     # Mirrors worker expandOpticalProperties (microsoft-calendar-provider.ts):
     # Graph returns only the named properties a read asks for.
     want = {"scheduler_chunk_id", "optical_meeting_task_id", "optical_poll_id",
-            "optical_deployment", "optical_booking"}
+            "optical_deployment", "optical_booking", "optical_find"}
     assert set(lib._GRAPH_PRIVATE_PROPS) == want
     for name in want:
         assert lib.graph_prop_id(name) in lib.GraphCalendarClient._EXPAND
@@ -1022,7 +1022,10 @@ def test_done_marking_env_override_wins_for_done_only(monkeypatch):
 _OTHER_ENV = "staging"
 
 
-def test_dev_d1_command_is_env_parameterised():
+def test_dev_d1_command_is_env_parameterised(monkeypatch):
+    # The env is a parameter; DevD1 accepts only smoke envs (INF-02), so
+    # register the stand-in env for this check.
+    monkeypatch.setattr(lib, "SMOKE_WRANGLER_ENVS", lib.SMOKE_WRANGLER_ENVS | {_OTHER_ENV})
     d = lib.DevD1(repo_root=pathlib.Path("/repo"), env_name=_OTHER_ENV)
     cmd = d._cmd("SELECT 1")
     assert cmd[:4] == ["npx", "wrangler", "d1", "execute"]
@@ -1090,12 +1093,22 @@ def test_regsmoke_smoke_dbs_allowed_and_d1_read_env(monkeypatch):
     rs = _load_regsmoke()
     assert lib.DEV_DB_ID in rs.ALLOWED_DEV_DB_IDS
     assert lib.PROD_DB_ID not in rs.ALLOWED_DEV_DB_IDS
+    # L8's D1 read resolves its wrangler env the way every other D1 read does
+    # (_wrangler_env -> d1_for_db_id: the env owning D1_DATABASE_ID; an
+    # explicit SMOKE_WRANGLER_ENV that disagrees with it is refused, INF-02)
+    # and passes it to _d1_read_task_cmd.
+    env = rs.Env(scheduler_url="https://x.example", scheduler_bearer="b",
+                 scheduler_refresh_token="r", d1_database_id=lib.DEV_DB_ID,
+                 expected_test_account="a@example.com")
     monkeypatch.delenv("SMOKE_WRANGLER_ENV", raising=False)
-    cmd = rs._d1_read_task_cmd("abc")
+    cmd = rs._d1_read_task_cmd("abc", rs._wrangler_env(env))
+    assert cmd[cmd.index("--env") + 1] == "dev" and "DB" in cmd
+    monkeypatch.setenv("SMOKE_WRANGLER_ENV", "dev")
+    cmd = rs._d1_read_task_cmd("abc", rs._wrangler_env(env))
     assert cmd[cmd.index("--env") + 1] == "dev" and "DB" in cmd
     monkeypatch.setenv("SMOKE_WRANGLER_ENV", _OTHER_ENV)
-    cmd = rs._d1_read_task_cmd("abc")
-    assert cmd[cmd.index("--env") + 1] == _OTHER_ENV and "DB" in cmd
+    with pytest.raises(SystemExit):
+        rs._wrangler_env(env)
 
 
 def test_reset_smoke_env_has_provider_flag(monkeypatch):

@@ -28,8 +28,12 @@ import { AwaitingConfirmationResponse, confirmationResponses } from "../confirm/
 import { sendPlanAcceptEmailOnce } from "../confirm/plan-mail";
 import { computePlanDiff, type PlanBody } from "../diff/compute-diff";
 import { buildReplanEmailModel, type ReplanEmailModel } from "../diff/email-model";
-import { loadTitleMap } from "../diff/load-titles";
+import { loadTitleMap, replanModelInputs } from "../diff/load-titles";
+import { redactPrivate } from "../diff/redact-snapshot";
+import { hidesPrivate } from "../delegations/private-access";
 import { getHomeTz } from "../db/users";
+import { ownerNotificationEmail } from "../db/owner-email";
+import { flattenControl } from "../util/control-chars";
 import { ACCEPT_TTL_SECONDS } from "./accept-ttl";
 import { attachPendingRenderSnapshot, getCommittedDroppedForWeek, type ProposedPlanRow } from "./proposed-plans";
 import type { ResolveResult } from "./resolve-internal";
@@ -56,7 +60,7 @@ export const planConfirmResponses = {
             "The plan_hash of the plan the user was emailed to accept (the same plan_hash the request named). The plan is committed only through the emailed link; re-sending this request while it waits returns this same 202 without a second email.",
           ),
         }).describe(
-          "Returned instead of committing when the calling OAuth client is listed in AGENT_CONFIRM_CLIENT_IDS: the user is emailed this plan's accept email, and the plan is committed only if they accept it on that email's page before expires_at (the plan's own expiry or the 72-hour link, whichever is first). action_id is the plan_hash.",
+          "Returned instead of committing when the calling OAuth client is listed in AGENT_CONFIRM_CLIENT_IDS: the user is emailed this plan's accept email, and the plan is committed only if they accept it on that email's page before expires_at (the plan's own expiry or the 72-hour link, whichever is first). action_id is the plan_hash. Under Optical-On-Behalf-Of the email goes to you (the acting account), not to the owner; the plan is still the owner's.",
         ),
       },
     },
@@ -84,18 +88,26 @@ function isReviewable(snap: unknown): snap is ReplanEmailModel {
 }
 
 /** Defers a commit of `plan` (already through checkPlanCommittable, so owned,
- *  pending, current-tz and unexpired) by emailing its accept email. */
+ *  pending, current-tz and unexpired) by emailing its accept email. Under
+ *  act-as (delegated access, invariant 10) it goes to the actor who asked,
+ *  from the actor's own mailbox; the link stays bound to the owner's plan and
+ *  anchor, and the marker counts against the actor's limits. */
 export async function deferPlanCommit(c: Ctx, plan: ProposedPlanRow, owner: string, op: PlanCommitOp): Promise<Response> {
   // The accept page offers no Accept button for an empty or missing snapshot,
   // so mailing one would leave the agent waiting on something no one can do.
   if (!isReviewable(plan.render_snapshot)) {
     return c.json({ error: "plan_not_reviewable" as const }, 409);
   }
+  const actor = c.var.delegateSubject ?? undefined;
+  // Mail to the actor names the owner (email intro, page, system copy).
+  const forOwner = actor ? await ownerNotificationEmail(c.env.DB, owner) : undefined;
   const window = plan.body.window as { start: string; end: string };
   const token = await signCapabilityWithEnv(
     {
       purpose: "accept", planHash: plan.plan_hash, subject: owner, ttlSeconds: ACCEPT_TTL_SECONDS, window,
       anchor: await identityAnchorTag(c.env, owner),
+      // The link lives only while this delegation does (accept.ts).
+      ...(actor ? { actor } : {}),
     },
     c.env,
   );
@@ -104,27 +116,35 @@ export async function deferPlanCommit(c: Ctx, plan: ProposedPlanRow, owner: stri
   // owner's live pending actions capped (confirm/plan-mail.ts).
   const acceptUrl = `${c.env.OAUTH_ISSUER}/v1/plans/${encodeURIComponent(plan.plan_hash)}/accept?t=${encodeURIComponent(token)}`;
   // The stored (unredacted) snapshot is the user's own email, framed as their
-  // assistant's request whatever produced the plan.
-  const model: ReplanEmailModel = { ...plan.render_snapshot, trigger: "api" };
+  // assistant's request whatever produced the plan. Mailed to a delegate
+  // without the owner's private-event access, the owner's private events
+  // read "Busy" (decision 37).
+  const framed: ReplanEmailModel = { ...plan.render_snapshot, trigger: "api" };
+  const model = actor && hidesPrivate(c.var)
+    ? (redactPrivate(framed) as ReplanEmailModel)
+    : framed;
 
   const mailed = await sendPlanAcceptEmailOnce(c.env, {
     owner,
+    ...(actor ? { actor, mailTo: "actor" as const } : {}),
     planHash: plan.plan_hash,
     expiresAt,
     logOp: op,
     viaProvider: async (to) => {
-      const notify = c.var.notificationProvider ?? await defaultNotificationProvider(c.env, owner);
-      await notify.sendReplanNotification(to, model, { acceptUrl, planHash: plan.plan_hash });
+      const notify = c.var.notificationProvider ?? await defaultNotificationProvider(c.env, actor ?? owner);
+      await notify.sendReplanNotification(to, model, { acceptUrl, planHash: plan.plan_hash, ...(forOwner ? { forOwner } : {}) });
     },
     // Static copy and the link only: the plan's titles stay off the
     // third-party system mailer, and the page behind the link shows them.
     viaSystem: {
       subject: "Confirm: apply a plan to your calendar",
       text:
-        "Your assistant asked Optical to apply a plan to your calendar.\n\n" +
+        (forOwner
+          ? `An AI agent connected to your Optical account asked to apply a plan to the calendar of ${flattenControl(forOwner).trim()}, which you manage.\n\n`
+          : "An AI agent connected to your Optical account asked to apply a plan to your calendar.\n\n") +
         "Nothing has changed yet. Review the plan and accept it here:\n" +
         `${acceptUrl}\n\n` +
-        "If you didn't ask your assistant for this, ignore this email and nothing will change.\n",
+        "If you didn't ask an AI agent for this, ignore this email and nothing will change.\n",
     },
   });
   if (mailed.kind === "duplicate") {
@@ -171,6 +191,8 @@ export async function attachAgentReviewSnapshot(
     trigger: "api",
     warnings: result.body.warnings ?? [],
     meetingTaskIds: result.meetingTaskIds,
+    meetingFindEnabled: env.MEETING_FIND_ENABLED === "true",
+    ...(await replanModelInputs(env, owner, result)),
   });
   await attachPendingRenderSnapshot(env.DB, result.planHash, owner, model);
 }

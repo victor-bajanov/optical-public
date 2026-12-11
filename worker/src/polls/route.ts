@@ -19,7 +19,7 @@ import {
   getPoll,
   getPollForSubject,
   getInviteeByTokenHash,
-  insertInvitee,
+  insertGuestInvitee,
   newInviteeId,
   listInvitees,
   replaceResponses,
@@ -29,7 +29,6 @@ import {
   setInviteeTokenHash,
   aggregateResponses,
   recordJoinAttempt,
-  countRecentJoinAttempts,
   type Poll,
   type PollInvitee,
   type ResponseState,
@@ -77,6 +76,8 @@ import {
 } from "../web/poll-status-page";
 import { isActiveMember } from "../auth/membership";
 import { ownerNotificationEmail } from "../db/owner-email";
+import { inviteeTokenExpiry } from "./invitee-token";
+import { parsePublicAddress } from "../util/public-address";
 
 /** Fallback hours when neither the poll's owner nor the instance has a
  *  config_business_hours row — mirrors booking/availability.ts's own
@@ -525,11 +526,6 @@ const MAX_RESPONSE_NAME_LENGTH = 100;
  *  save itself is never affected — this only gates the notification. */
 const RESPONSE_NOTIFY_COOLDOWN_MS = 15 * 60_000;
 const MAX_JOIN_NAME_LENGTH = 120;
-const MAX_JOIN_EMAIL_LENGTH = 254;
-/** Same shape as booking/route.ts's EMAIL_RE (not exported there — see that
- *  file's comment for the reasoning: excludes the characters that make an
- *  address dangerous downstream rather than merely invalid). */
-const JOIN_EMAIL_RE = /^[^@\s<>"',;]+@[^@\s.<>"',;]+\.[^@\s<>"',;]+$/;
 /** Poll-scoped circuit breaker on guest joins — counts non-dropped guests
  *  only (a dropped guest's row stays, so counting it would let the
  *  organiser's own abuse remedy ratchet the poll toward a permanent 429).
@@ -537,12 +533,12 @@ const JOIN_EMAIL_RE = /^[^@\s<>"',;]+@[^@\s.<>"',;]+\.[^@\s<>"',;]+$/;
  *  (0033's ip_hash/created_at columns) — Turnstile is the primary,
  *  fail-closed gate; this just bounds total live guests on one poll
  *  regardless of how many distinct IPs contribute them. */
-const MAX_GUESTS_PER_POLL = 20;
+export const MAX_GUESTS_PER_POLL = 20;
 /** Real per-IP rate limit (0033) — booking/turnstile.ts's
  *  MAX_CLAIMS_PER_IP_24H shape, reproduced here rather than imported: that
  *  constant lives in booking's own file, and a poll join is a different
  *  action with its own tuning, not booking's claim flow under another name. */
-const MAX_POLL_JOINS_PER_IP_24H = 5;
+export const MAX_POLL_JOINS_PER_IP_24H = 5;
 const POLL_JOIN_RATE_WINDOW_HOURS = 24;
 
 interface ResponseBody {
@@ -920,12 +916,16 @@ export function mountPollRoutes(app: Hono<{ Bindings: Env; Variables: AppVariabl
     // the resurrection block below, and a case-variant of a LIVE invitee
     // created a silent duplicate (which, since every invitee is a required
     // attendee, can never respond and permanently blocks all-in booking).
-    const trimmedEmail = email.trim().toLowerCase();
+    //
+    // The address rule is the booking claim's (SR-32, util/public-address):
+    // printable ASCII only, so no control, zero-width or bidi character can
+    // reach the invitee row, the invite email or the booked event.
+    const parsedEmail = parsePublicAddress(email);
+    const trimmedEmail = parsedEmail === null ? "" : parsedEmail.toLowerCase();
     if (
       trimmedName.length === 0 ||
       trimmedName.length > MAX_JOIN_NAME_LENGTH ||
-      trimmedEmail.length > MAX_JOIN_EMAIL_LENGTH ||
-      !JOIN_EMAIL_RE.test(trimmedEmail)
+      parsedEmail === null
     ) {
       return fail({ error: "invalid_body" }, 400, "Can't join this poll", "Please check your name and email address.");
     }
@@ -947,9 +947,6 @@ export function mountPollRoutes(app: Hono<{ Bindings: Env; Variables: AppVariabl
     }
     const ipHash = await hashToken(ip, hashingKey(c.env));
     const rateWindowStart = new Date(nowMs - POLL_JOIN_RATE_WINDOW_HOURS * 3600_000).toISOString();
-    if ((await countRecentJoinAttempts(c.env.DB, pollId, ipHash, rateWindowStart)) >= MAX_POLL_JOINS_PER_IP_24H) {
-      return fail({ error: "rate_limited" }, 429, "Too many attempts", "Please try again later.");
-    }
     // Record this ATTEMPT now, before branching on what kind of attempt it
     // is (R1-F1/R4-H2 fix). The already-invited and dropped-invitee arms
     // below never insert a poll_invitees row, so recording only on insert
@@ -957,7 +954,17 @@ export function mountPollRoutes(app: Hono<{ Bindings: Env; Variables: AppVariabl
     // could re-issue-and-email any known invitee's link without limit. This
     // call is unconditional: new guest, already-invited, dropped, and
     // at-cap all consume the same budget.
-    await recordJoinAttempt(c.env.DB, pollId, ipHash, new Date(nowMs).toISOString());
+    //
+    // The count and the record are ONE statement (SR-30): a separate count
+    // read first let joins in flight together all pass it. A capped attempt
+    // is not recorded.
+    const recorded = await recordJoinAttempt(c.env.DB, pollId, ipHash, new Date(nowMs).toISOString(), {
+      max: MAX_POLL_JOINS_PER_IP_24H,
+      sinceIso: rateWindowStart,
+    });
+    if (!recorded) {
+      return fail({ error: "rate_limited" }, 429, "Too many attempts", "Please try again later.");
+    }
 
     const notification = c.get("notificationProvider") ?? await defaultNotificationProvider(c.env, poll.subject);
     // The organiser name invitees see: the owner's current address, never the
@@ -990,9 +997,9 @@ export function mountPollRoutes(app: Hono<{ Bindings: Env; Variables: AppVariabl
       // so a capped send never kills the invitee's existing link (a guest-
       // link holder re-joining as a known invitee at the cap changes nothing).
       if (!reserved && !(await reserveOrSkip(toEmail))) return;
-      const ttlSeconds = Math.max(60, Math.floor((Date.parse(poll!.deadlineUtc) + 7 * 86_400_000 - nowMs) / 1000));
+      const expiresAt = inviteeTokenExpiry(poll!.deadlineUtc, new Date(nowMs));
       const capToken = await signCapabilityWithEnv(
-        { purpose: "poll-response", pollId, inviteeId, subject: poll!.subject, ttlSeconds },
+        { purpose: "poll-response", pollId, inviteeId, subject: poll!.subject, expiresAt },
         c.env,
       );
       await setInviteeTokenHash(c.env.DB, inviteeId, await hashToken(capToken, hashingKey(c.env)));
@@ -1038,6 +1045,10 @@ export function mountPollRoutes(app: Hono<{ Bindings: Env; Variables: AppVariabl
     // dropping an abusive guest RAISE the count toward it (the row stays,
     // only `dropped` flips), eventually pinning the poll at a permanent
     // block — the organiser's only remedy making the problem worse.
+    //
+    // This read is only the cheap pre-check (it saves the reservation and
+    // pseudonym work below); the cap is enforced inside insertGuestInvitee's
+    // INSERT (SR-30), since joins in flight together all pass this read.
     const guestCount = existing.filter((i) => i.kind === "guest" && !i.dropped).length;
     if (guestCount >= MAX_GUESTS_PER_POLL) {
       // R1-F3: a distinguishable "guest limit reached" response re-opened
@@ -1070,7 +1081,7 @@ export function mountPollRoutes(app: Hono<{ Bindings: Env; Variables: AppVariabl
     const inviteeId = newInviteeId();
     const placeholderTokenHash = await hashToken(`${inviteeId}:pending`, hashingKey(c.env));
     try {
-      await insertInvitee(c.env.DB, {
+      const inserted = await insertGuestInvitee(c.env.DB, {
         id: inviteeId,
         pollId,
         email: trimmedEmail,
@@ -1085,7 +1096,13 @@ export function mountPollRoutes(app: Hono<{ Bindings: Env; Variables: AppVariabl
         pseudonym,
         now: new Date().toISOString(),
         ipHash,
+        guestCap: MAX_GUESTS_PER_POLL,
       });
+      // Refused at the cap by a concurrent join that took the last place:
+      // the same silent success as the pre-check's at-cap arm above (R1-F3),
+      // creating and emailing nothing. The mail reservation already taken is
+      // spent, as on the UNIQUE race below.
+      if (!inserted) return succeed();
     } catch (err) {
       if (err instanceof Error && /UNIQUE constraint failed/.test(err.message)) {
         // Race: another request inserted this email between the `existing`
@@ -1176,7 +1193,9 @@ export function mountPollRoutes(app: Hono<{ Bindings: Env; Variables: AppVariabl
     // should surface it rather than showing a stale "No candidate times
     // yet." until status flips back to open.
     if (poll.status === "open" || poll.status === "needs_attention") {
-      const cal = c.get("calendarProvider") ?? await defaultCalendarProvider(c.env, poll.subject);
+      // SR-51: the bearer branch under act-as reads with the actor's own
+      // credential; the ?t= link sets no actor (the principal's route).
+      const cal = c.get("calendarProvider") ?? await defaultCalendarProvider(c.env, poll.subject, undefined, { actor: c.get("actorSubject") });
       try {
         // Imported from handlers/polls.ts (T15's file) rather than
         // reimplemented here: the organiser status page's top candidates
