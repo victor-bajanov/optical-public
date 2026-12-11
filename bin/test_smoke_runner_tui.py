@@ -179,10 +179,10 @@ def staging_target(monkeypatch) -> str:
 
 
 def interactive_poll_smoke(monkeypatch) -> None:
-    """Re-flag poll-smoke as interactive=True for one test — the interactive
-    machinery (App.suspend hand-off, no captured output) is kept for a future
-    harness, but no registered harness uses it any more (poll-smoke is
-    captured like everything else since 2026-09-02)."""
+    """Re-flag poll-smoke as interactive=True for one test (the spawn-failure
+    path). The registered interactive harnesses are identity-smoke and
+    delegation-smoke; their summary-file path is pinned by the
+    test_run_next_interactive_* tests above."""
     monkeypatch.setitem(reg.HARNESSES, "poll-smoke",
                         dataclasses.replace(reg.HARNESSES["poll-smoke"], interactive=True))
 
@@ -195,9 +195,13 @@ def fail_interactive_execute(argv, env, cwd):
     raise AssertionError(f"interactive_execute should not have been called: {argv!r}")
 
 
+def fail_remint_execute(argv, env, cwd):
+    raise AssertionError(f"remint_execute should not have been called: {argv!r}")
+
+
 def make_core(tmp_path: Path, *, execute=fail_execute, interactive_execute=fail_interactive_execute,
               clock=None, environ=None, cfg=None, probe=None, log_prune_n=200,
-              config_path=None) -> "sr.RunnerCore":
+              config_path=None, remint_execute=fail_remint_execute) -> "sr.RunnerCore":
     cfg = cfg if cfg is not None else make_cfg()
     environ = environ if environ is not None else make_environ(cfg)
     probe = probe if probe is not None else make_probe({})
@@ -218,6 +222,7 @@ def make_core(tmp_path: Path, *, execute=fail_execute, interactive_execute=fail_
         config_path=config_path,
         probe=probe,
         log_prune_n=log_prune_n,
+        remint_execute=remint_execute,
     )
 
 
@@ -228,6 +233,16 @@ async def wait_until(predicate, timeout: float = 5.0, interval: float = 0.02) ->
             return
         await asyncio.sleep(interval)
     raise AssertionError("timed out waiting for condition")
+
+
+def screen_up(app, cls) -> bool:
+    """`cls` is the active screen AND it has mounted. push_screen puts the
+    screen on the stack at once but composes and mounts it on a later
+    message-loop turn, so isinstance alone can be true while the screen
+    has no widgets yet (its text reads "" and a key can arrive before its
+    bindings matter). Wait on this, never on isinstance alone."""
+    screen = app.screen
+    return isinstance(screen, cls) and screen.is_mounted
 
 
 def identity_pane_text(app) -> str:
@@ -268,7 +283,7 @@ def test_run_next_produces_scrubbed_log_and_runs_jsonl_record(tmp_path):
         assert cwd == str(BIN.parent)
         line_sink(f"leaked token {leaked} in this line")
         line_sink("C1 PASS")
-        line_sink("C7 PASS (note: unsat)")
+        line_sink("C7 PASS — plan weights churn=400; curve took effect")
         line_sink("ALL PASS")
         return 0
 
@@ -301,7 +316,7 @@ def test_run_next_produces_scrubbed_log_and_runs_jsonl_record(tmp_path):
     assert rec["log_path"] == str(completed.log_path)
     assert rec["levels_detail"] == [
         {"label": "C1", "status": "PASS", "notes": ""},
-        {"label": "C7", "status": "PASS", "notes": ""},
+        {"label": "C7", "status": "PASS", "notes": "plan weights churn=400; curve took effect"},
     ]
     assert rec["duration_s"] >= 0
 
@@ -441,62 +456,133 @@ def test_run_next_reprobes_identities_after_run(tmp_path):
     assert "expiry unknown" in status.detail
 
 
-def test_run_next_interactive_harness_skips_tee_and_uses_interactive_execute(tmp_path, monkeypatch):
-    interactive_poll_smoke(monkeypatch)
-    cfg = make_cfg(poll_invitee_a_set="binv@example.com", poll_invitee_b_set="cinv@example.com")
-    environ = make_environ(cfg)
-    calls = []
+def identity_environ(cfg: ident.RunnerConfig) -> dict[str, str]:
+    """A and B (google) seeded — identity-smoke's cast."""
+    env = make_environ(cfg)
+    env["B_BEARER"] = token("qB")
+    env["B_REFRESH"] = token("rB")
+    env["B_EXPECTED_EMAIL"] = cfg.google["b"]
+    return env
+
+
+IDENTITY_SUMMARY_PASS = "\n".join([
+    "  I1: PASS  (1.0s)", "  I2: PASS  (1.0s)", "  I3: PASS  (1.0s)", "  I4: PASS  (1.0s)",
+    "  I5: PASS  (1.0s)", "  I6: PASS  (1.0s)", "  I7: PASS  (0.2s)  SKIP: mail-read flag off",
+    "  I8: PASS  (1.0s)", "TOTAL pass=7 skipped=1 of 8",
+]) + "\n"
+
+
+def test_run_next_interactive_harness_classifies_its_summary_file(tmp_path):
+    # R1: the interactive child gets SMOKE_SUMMARY_PATH (under state/logs),
+    # writes its summary there, and the runner classifies that text like any
+    # captured stream — the file is the run's log.
+    cfg = make_cfg()
+    environ = identity_environ(cfg)
+    seen = {}
 
     def fake_interactive_execute(argv, env, cwd):
-        calls.append(argv)
-        assert argv[:3] == ("uv", "run", "bin/poll-smoke.py")
+        seen["path"] = Path(env["SMOKE_SUMMARY_PATH"])
+        assert argv[:3] == ("uv", "run", "bin/identity-smoke.py")
+        seen["path"].write_text(IDENTITY_SUMMARY_PASS + f"leaked {token('LEAK')}\n", encoding="utf-8")
         return 0
 
     core = make_core(tmp_path, execute=fail_execute, interactive_execute=fake_interactive_execute,
-                      environ=environ, cfg=cfg, probe=make_probe({environ["A_BEARER"]: cfg.google["a"]}))
-    core.enqueue(sr.QueuedRun(harness="poll-smoke", mode="default", target="dev"))
+                      environ=environ, cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.QueuedRun(harness="identity-smoke", mode="default", target="dev"))
     completed = core.run_next()
 
-    assert len(calls) == 1
-    assert completed.log_path is None
-    assert completed.exit_code == 0
-    assert completed.outcome.status == "PASS"
-    assert completed.outcome.detail == "interactive run — output not captured"
-    assert completed.outcome.levels == ()
+    assert seen["path"].parent == tmp_path / "state" / "logs"
+    assert completed.log_path == seen["path"]
+    assert completed.outcome.status == "PARTIAL"  # I7 skipped
+    assert {lv.label: lv.status for lv in completed.outcome.levels}["I7"] == "SKIP"
+    content = completed.log_path.read_text(encoding="utf-8")
+    assert token("LEAK") not in content  # scrubbed like a captured log
+    rec = json.loads((tmp_path / "state" / "runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert rec["log_path"] == str(seen["path"])
+    assert rec["status"] == "PARTIAL"
 
-    runs_jsonl = tmp_path / "state" / "runs.jsonl"
-    rec = json.loads(runs_jsonl.read_text(encoding="utf-8").splitlines()[0])
-    assert rec["log_path"] is None
 
-
-def test_run_next_interactive_harness_all_skipped_on_exit_2(tmp_path, monkeypatch):
-    interactive_poll_smoke(monkeypatch)
-    cfg = make_cfg(poll_invitee_a_set="binv@example.com", poll_invitee_b_set="cinv@example.com")
-    environ = make_environ(cfg)
+def test_run_next_interactive_harness_without_a_summary_file_is_never_pass(tmp_path):
+    cfg = make_cfg()
+    environ = identity_environ(cfg)
 
     def fake_interactive_execute(argv, env, cwd):
-        return 2
+        return 0
 
     core = make_core(tmp_path, execute=fail_execute, interactive_execute=fake_interactive_execute,
-                      environ=environ, cfg=cfg, probe=make_probe({environ["A_BEARER"]: cfg.google["a"]}))
-    core.enqueue(sr.QueuedRun(harness="poll-smoke", mode="default", target="dev"))
+                      environ=environ, cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.QueuedRun(harness="identity-smoke", mode="default", target="dev"))
     completed = core.run_next()
-    assert completed.outcome.status == "ALL_SKIPPED"
+    assert completed.outcome.status == "SUSPECT"
+    assert "no summary file" in completed.outcome.detail
+    assert "see log" not in completed.outcome.detail  # there is no log to see
+    assert completed.log_path is None
 
 
-def test_run_next_interactive_harness_fail_on_nonzero_exit(tmp_path, monkeypatch):
-    interactive_poll_smoke(monkeypatch)
-    cfg = make_cfg(poll_invitee_a_set="binv@example.com", poll_invitee_b_set="cinv@example.com")
-    environ = make_environ(cfg)
+def test_run_next_interactive_harness_failing_without_a_summary_file_points_at_the_terminal(tmp_path):
+    cfg = make_cfg()
+    environ = identity_environ(cfg)
+    core = make_core(tmp_path, execute=fail_execute, interactive_execute=lambda argv, env, cwd: 2,
+                      environ=environ, cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.QueuedRun(harness="identity-smoke", mode="default", target="dev"))
+    completed = core.run_next()
+    assert completed.outcome.status == "FAIL"
+    assert "see log" not in completed.outcome.detail
+    assert "terminal" in completed.outcome.detail and "exit code 2" in completed.outcome.detail
+
+
+def test_run_next_interactive_harness_fail_keeps_its_levels(tmp_path):
+    cfg = make_cfg()
+    environ = identity_environ(cfg)
 
     def fake_interactive_execute(argv, env, cwd):
+        Path(env["SMOKE_SUMMARY_PATH"]).write_text(
+            "  I1: PASS  (1.0s)\n  I2: FAIL  (1.0s)  boom\nnot run: I3\nTOTAL pass=1 skipped=0 of 3\n",
+            encoding="utf-8")
         return 1
 
     core = make_core(tmp_path, execute=fail_execute, interactive_execute=fake_interactive_execute,
-                      environ=environ, cfg=cfg, probe=make_probe({environ["A_BEARER"]: cfg.google["a"]}))
-    core.enqueue(sr.QueuedRun(harness="poll-smoke", mode="default", target="dev"))
+                      environ=environ, cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.QueuedRun(harness="identity-smoke", mode="default", target="dev"))
     completed = core.run_next()
     assert completed.outcome.status == "FAIL"
+    assert [lv.label for lv in completed.outcome.levels] == ["I1", "I2"]
+
+
+def test_run_next_interactive_summary_path_is_not_inherited_from_the_shell(tmp_path):
+    # A stale SMOKE_SUMMARY_PATH in the runner's own environment is scrubbed
+    # (SMOKE_* is a smoke var) and replaced by this run's path.
+    cfg = make_cfg()
+    environ = identity_environ(cfg)
+    environ["SMOKE_SUMMARY_PATH"] = "/tmp/stale-summary.log"
+    seen = {}
+
+    def fake_interactive_execute(argv, env, cwd):
+        seen["path"] = env["SMOKE_SUMMARY_PATH"]
+        return 0
+
+    core = make_core(tmp_path, execute=fail_execute, interactive_execute=fake_interactive_execute,
+                      environ=environ, cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.QueuedRun(harness="identity-smoke", mode="default", target="dev"))
+    core.run_next()
+    assert seen["path"] != "/tmp/stale-summary.log"
+    assert Path(seen["path"]).parent == tmp_path / "state" / "logs"
+
+
+def test_run_next_passes_mode_levels_and_extra_args_to_classification(tmp_path):
+    # R3: a multiuser subset run is classified against ITS levels, not the
+    # registry default.
+    cfg = make_cfg()
+    environ = identity_environ(cfg)
+
+    def fake_execute(argv, env, cwd, line_sink):
+        for line in ("  M7: PASS  (1.0s)  ", "TOTAL 1/1"):
+            line_sink(line)
+        return 0
+
+    core = make_core(tmp_path, execute=fake_execute, environ=environ, cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.QueuedRun(harness="multiuser-smoke", mode="default", target="dev", levels=("7",)))
+    assert core.run_next().outcome.status == "PASS"
 
 
 def test_run_next_appends_extra_args_to_argv(tmp_path):
@@ -514,7 +600,41 @@ def test_run_next_appends_extra_args_to_argv(tmp_path):
                               extra_args=("--dry-run",)))
     completed = core.run_next()
     assert seen["argv"][-1] == "--dry-run"
-    assert completed.outcome.status == "PASS"  # parser "none": exit 0 -> PASS
+    # R5: a dry run with no "would seed" line proves nothing — never PASS.
+    assert completed.outcome.status == "SUSPECT"
+
+
+def test_run_next_reset_dry_run_is_recorded_as_dry_run_with_its_flags(tmp_path):
+    cfg = make_cfg()
+    environ = make_environ(cfg)
+
+    def fake_execute(argv, env, cwd, line_sink):
+        line_sink("would seed 80 events (16/week × 5 weeks)")
+        return 0
+
+    core = make_core(tmp_path, execute=fake_execute, environ=environ, cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.QueuedRun(harness="reset-smoke-env", mode="google", target="dev",
+                              extra_args=("--clear-all", "--dry-run")))
+    completed = core.run_next()
+    assert completed.outcome.status == "DRY_RUN"
+    rec = json.loads((tmp_path / "state" / "runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert rec["status"] == "DRY_RUN"
+    assert rec["extra_args"] == ["--clear-all", "--dry-run"]
+
+
+def test_run_next_reset_live_run_needs_its_seeded_line(tmp_path):
+    cfg = make_cfg()
+    environ = make_environ(cfg)
+
+    def fake_execute(argv, env, cwd, line_sink):
+        line_sink("seeded 80 events across 2026-09-07 → 2026-10-05")
+        return 0
+
+    core = make_core(tmp_path, execute=fake_execute, environ=environ, cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.QueuedRun(harness="reset-smoke-env", mode="google", target="dev"))
+    assert core.run_next().outcome.status == "PASS"
+    rec = json.loads((tmp_path / "state" / "runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert rec["extra_args"] == []
 
 
 def test_rescan_reseeds_from_environ(tmp_path):
@@ -672,6 +792,10 @@ async def test_blocked_run_renders_blocked_class_with_reason(tmp_path):
         sl.focus()
         await pilot.press("space")
         await pilot.press("r")
+        # the run completes Blocked; the sign-in is offered when the queue
+        # drains, and declining leaves it Blocked
+        await wait_until(lambda: screen_up(app, sr.SignInOfferModal))
+        await pilot.press("n")
         await wait_until(lambda: not app._worker_active)
         await pilot.pause()
         rows = list(app.query(".run-result"))
@@ -2125,7 +2249,7 @@ def test_probe_workers_declare_exit_on_error_false():
         line for line in src.splitlines()
         if "run_worker(self._probe_and_render" in line
     ]
-    assert len(calls) == 3  # on_mount, action_probe_now, action_rescan_env
+    assert len(calls) == 4  # on_mount, action_probe_now, action_rescan_env, _remint_slots
     for line in calls:
         assert "exit_on_error=False" in line, line
 
@@ -2303,6 +2427,23 @@ async def test_settings_modal_apply_preserves_the_microsoft_letter_cast(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_settings_modal_apply_preserves_local_parallel(tmp_path):
+    """[defaults].local_parallel has no form field: applying the modal must
+    keep the configured value, not reset it to the default."""
+    cfg = make_cfg(local_parallel=3)
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("s")
+        await wait_until(lambda: screen_up(app, sr.SettingsModal))
+        await pilot.press("enter")
+        await wait_until(lambda: not isinstance(app.screen, sr.SettingsModal))
+        assert ident.load_config(core.config_path).local_parallel == 3
+        assert core.cfg.local_parallel == 3
+
+
+@pytest.mark.asyncio
 async def test_settings_modal_rejects_invalid_microsoft_primary_and_stays_open(tmp_path):
     """BLOCKING (review round 2): a junk microsoft primary ("d") used to
     reach _smoke_identity.RunnerConfig fine (it's just a str field) and
@@ -2471,8 +2612,8 @@ async def test_history_screen_row_select_opens_log_viewer(tmp_path):
 # =============================================================================
 
 
-def _qr(harness: str, levels=None, mode: str = "default") -> "sr.QueuedRun":
-    return sr.QueuedRun(harness=harness, mode=mode, target="dev", levels=levels)
+def _qr(harness: str, levels=None, mode: str = "default", extra_args=()) -> "sr.QueuedRun":
+    return sr.QueuedRun(harness=harness, mode=mode, target="dev", levels=levels, extra_args=extra_args)
 
 
 def test_plan_queue_splits_multiuser_and_defers_m7_to_the_end():
@@ -2521,8 +2662,67 @@ def test_plan_queue_final_run_still_split_when_destructive_not_at_its_tail():
     ]
 
 
+def test_plan_queue_defers_an_empty_selection_identity_run():
+    # levels=() runs identity-smoke's default rebind, which kills B's tokens:
+    # it must still go last.
+    planned = sr.plan_queue([_qr("identity-smoke", levels=()), _qr("config-smoke")])
+    assert [(r.harness, r.levels) for r in planned] == [
+        ("config-smoke", None),
+        ("identity-smoke", ("rebind",)),
+    ]
+
+
 def test_plan_queue_empty_batch():
     assert sr.plan_queue([]) == []
+
+
+# -- D3 (2026-11-12): reset first, safe runs in selection order, destructive
+# parts last in a greedy order that keeps the most runs runnable.
+
+def test_plan_queue_puts_reset_first():
+    reset = _qr("reset-smoke-env", mode="google")
+    planned = sr.plan_queue([_qr("config-smoke"), reset, _qr("feed-smoke")])
+    assert [r.harness for r in planned] == ["reset-smoke-env", "config-smoke", "feed-smoke"]
+
+
+def test_plan_queue_orders_destructive_parts_so_the_most_still_run():
+    # Greedy: pick the part whose destroyed slots the fewest other remaining
+    # parts need. meeting-find destroys C, which no other destructive part
+    # needs: first. M7, the rebind and delegation each destroy B, which the
+    # other two need (2 each): selection order breaks the tie, M7. Then the
+    # rebind and delegation need each other's victim (1 each): the rebind.
+    runs = [
+        _qr("multiuser-smoke", levels=("7",)),
+        _qr("identity-smoke"),
+        _qr("delegation-smoke"),
+        _qr("meeting-find-smoke"),
+        _qr("meeting-smoke", mode="2-account"),     # safe, needs B and C
+        _qr("reset-smoke-env", mode="google"),
+    ]
+    planned = sr.plan_queue(runs, make_cfg())
+    assert [(r.harness, r.levels) for r in planned] == [
+        ("reset-smoke-env", None),
+        ("meeting-smoke", None),
+        ("meeting-find-smoke", ("ladder",)),
+        ("multiuser-smoke", ("7",)),
+        ("identity-smoke", ("rebind",)),
+        ("delegation-smoke", ("ladder",)),
+    ]
+
+
+def test_plan_queue_greedy_defers_a_part_that_kills_what_a_later_part_needs():
+    # Delegation kills A and B, which meeting-find needs; meeting-find kills
+    # only C, which delegation doesn't need: meeting-find runs first even
+    # though delegation was selected first.
+    planned = sr.plan_queue([_qr("delegation-smoke"), _qr("meeting-find-smoke")], make_cfg())
+    assert [r.harness for r in planned] == ["meeting-find-smoke", "delegation-smoke"]
+
+
+def test_plan_queue_keeps_the_single_destructive_tail_exemption_with_reset_first():
+    runs = [_qr("reset-smoke-env", mode="google"), _qr("config-smoke"), _qr("multiuser-smoke")]
+    assert sr.plan_queue(runs, make_cfg()) == runs
+    moved = [_qr("config-smoke"), _qr("multiuser-smoke"), _qr("reset-smoke-env", mode="google")]
+    assert sr.plan_queue(moved, make_cfg()) == [moved[2], moved[0], moved[1]]
 
 
 @pytest.mark.asyncio
@@ -2556,7 +2756,11 @@ async def test_run_selected_defers_m7_behind_other_selected_harnesses(tmp_path):
         await pilot.press("down")
         await pilot.press("space")        # select config-smoke
         await pilot.press("r")
-        await wait_until(lambda: len(calls) == 3 and not app._worker_active)
+        # The trailing M7 run revokes B, so once the queue drains the runner
+        # offers its sign-in; decline it and the drain finishes.
+        await wait_until(lambda: len(calls) == 3 and offer_up(app))
+        await pilot.press("n")
+        await wait_until(lambda: not app._worker_active)
         await pilot.pause()
 
         assert [c[2] for c in calls] == [
@@ -2579,6 +2783,27 @@ async def test_run_selected_defers_m7_behind_other_selected_harnesses(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_queued_row_label_shows_extra_args(tmp_path):
+    # R5: a --dry-run reset row must be tellable apart from a real one.
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["reset-smoke-env"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        wid = await app._mount_queued_row(_qr("reset-smoke-env", mode="google",
+                                              extra_args=("--clear-all", "--dry-run")))
+        row = app.query_one(f"#{wid}", Static)
+        assert "--clear-all --dry-run" in str(row.content)
+
+
+def test_partial_and_dry_run_statuses_have_a_symbol_and_class():
+    for status in ("PARTIAL", "DRY_RUN"):
+        assert status in sr._STATUS_SYMBOL and status in sr._STATUS_CLASS
+    assert sr._STATUS_SYMBOL["PARTIAL"] != sr._STATUS_SYMBOL["PASS"]
+    assert sr._STATUS_CLASS["DRY_RUN"] != sr._STATUS_CLASS["PASS"]
+
+
+@pytest.mark.asyncio
 async def test_queued_row_label_shows_explicit_levels(tmp_path):
     cfg = make_cfg()
     core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
@@ -2592,8 +2817,8 @@ async def test_queued_row_label_shows_explicit_levels(tmp_path):
 
 @pytest.mark.asyncio
 async def test_queued_row_names_the_concrete_token_destructive_slot_per_mode(tmp_path):
-    """WP1.5: the M7 re-mint advisory (Harness.advisories' generic "re-mint
-    the slot named by token_destructive_slots" prose) is rendered as a
+    """WP1.5: the M7 re-mint advisory (Harness.advisories' generic "offers
+    to re-mint the slot named by token_destructive_slots" prose) is rendered as a
     CONCRETE slot per mode — google:b for multiuser-smoke's "default" mode,
     microsoft:b for its "microsoft" mode — computed via
     _smoke_registry.token_destructive_slots, not hardcoded."""
@@ -2666,6 +2891,50 @@ async def test_mark_row_running_carries_the_token_destructive_note(tmp_path):
         row = app.query_one(f"#{wid}", Static)
         assert "⏳" in str(row.content)
         assert "google:b" in str(row.content)
+
+
+@pytest.mark.asyncio
+async def test_rows_name_their_target_in_every_state(tmp_path):
+    """After LocalFirstModal's "run the local twins first", the results pane
+    held a local twin and its live run with identical labels: nothing said
+    which row ran on the local stack and which on a live target. Every row state
+    (queued, running, completed, blocked) leads with the run's target, and
+    the running row keeps the mode."""
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["booking-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        local = sr.QueuedRun(harness="booking-smoke", mode="microsoft-base", target="local")
+        live = sr.QueuedRun(harness="booking-smoke", mode="microsoft-base", target="ms")
+        wid_local = await app._mount_queued_row(local)
+        wid_live = await app._mount_queued_row(live)
+
+        def text(wid):
+            return str(app.query_one(f"#{wid}", Static).content)
+
+        assert text(wid_local).startswith("local · booking-smoke (microsoft-base)")
+        assert text(wid_live).startswith("ms · booking-smoke (microsoft-base)")
+        assert text(wid_local).endswith("— queued")
+
+        app._mark_row_running(None)
+        assert text(wid_local).startswith("local · booking-smoke (microsoft-base) ⏳ running…")
+        assert text(wid_live).startswith("ms · ")  # still queued
+
+        app._handle_completed(sr.CompletedRun(
+            queued=local, outcome=reg.RunOutcome("PASS", (), "9/9"),
+            blocked_reason=None, advisory=False, exit_code=0, log_path=None, duration_s=1.0, started_at=START,
+        ))
+        assert text(wid_local).startswith("local · booking-smoke (microsoft-base) ")
+        assert "9/9" in text(wid_local)
+
+        app._mark_row_running(None)
+        assert text(wid_live).startswith("ms · booking-smoke (microsoft-base) ⏳ running…")
+        app._handle_completed(sr.CompletedRun(
+            queued=live, outcome=None, blocked_reason="not signed in",
+            advisory=False, exit_code=None, log_path=None, duration_s=0.0, started_at=START,
+        ))
+        assert text(wid_live).startswith("ms · booking-smoke (microsoft-base) BLOCKED — not signed in")
 
 
 # =============================================================================
@@ -2864,13 +3133,20 @@ async def test_op_secrets_badge_names_the_current_targets_turnstile_secret(tmp_p
     environ = make_environ(cfg)  # TURNSTILE_SECRET_DEV + CLOUDFLARE_API_TOKEN
     core = make_core(tmp_path, environ=environ, cfg=cfg, probe=make_probe({}))
     app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
-    next_target = list(reg.TARGETS)[1]  # `t` cycles TARGETS in order
+    # `t` cycles TARGETS in order; the first live target after dev (local
+    # asks for no secret, and the public tree has no other live env, so
+    # staging_target may come after it).
+    order = list(reg.TARGETS)
+    next_target = next(t for t in order[order.index("dev") + 1:] if not reg.is_local(t))
     next_var = f"TURNSTILE_SECRET_{reg.TARGETS[next_target].wrangler_env.upper()}"
     async with app.run_test() as pilot:
         await pilot.pause()
         assert app._op_secrets_missing() == []
-        await pilot.press("t")
-        await pilot.pause()
+        for _ in range(len(order)):
+            await pilot.press("t")
+            await pilot.pause()
+            if app.core.cfg.target == next_target:
+                break
         assert app.core.cfg.target == next_target
         assert app._op_secrets_missing() == [next_var]
         badge = app.query_one("#op-secrets-badge")
@@ -2920,10 +3196,6 @@ async def test_settings_modal_apply_refreshes_the_op_secrets_badge(tmp_path, sta
         assert "✗" in str(badge.content)
 
 
-if __name__ == "__main__":
-    sys.exit(__import__("pytest").main([__file__, "-v"]))
-
-
 # =============================================================================
 # 2026-09-02: poll-smoke is captured like every other harness; the child's
 # stdin is detached so a harness that would prompt (poll-smoke's mailbox-miss
@@ -2958,8 +3230,8 @@ def test_run_next_poll_smoke_is_captured_like_every_other_harness(tmp_path):
     def fake_execute(argv, env, cwd, line_sink):
         calls.append(argv)
         assert argv[:3] == ("uv", "run", "bin/poll-smoke.py")
-        line_sink("T1 PASS — poll created")
-        line_sink("T2 PASS — booked")
+        line_sink("P1 PASS — poll created")
+        line_sink("P2 PASS — booked")
         line_sink("ALL PASS")
         return 0
 
@@ -2971,7 +3243,7 @@ def test_run_next_poll_smoke_is_captured_like_every_other_harness(tmp_path):
     assert len(calls) == 1
     assert completed.log_path is not None and completed.log_path.exists()
     assert completed.outcome.status == "PASS"
-    assert [lv.label for lv in completed.outcome.levels] == ["T1", "T2"]
+    assert [lv.label for lv in completed.outcome.levels] == ["P1", "P2"]
     rec = json.loads((tmp_path / "state" / "runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert rec["log_path"] == str(completed.log_path)
 
@@ -3112,3 +3384,1719 @@ async def test_log_viewer_o_opens_the_log_in_the_pager_under_suspend(tmp_path, m
         await pilot.press("o")
         await pilot.pause()
     assert events == ["suspend-enter", ("pager", ("my-pager", "--flag", str(log))), "suspend-exit"]
+
+
+# =============================================================================
+# The MSA slot (2026-11-03): [microsoft].msa shows as its own identity row,
+# is probed against the Microsoft host, and survives a settings apply.
+# =============================================================================
+
+
+def test_all_config_slots_includes_the_msa_slot_when_configured():
+    cfg = make_cfg(microsoft={"a": "msa@example.com"}, microsoft_msa="me@outlook.example")
+    slots = sr._all_config_slots(cfg)
+    assert "microsoft:msa" in slots
+    assert slots.index("microsoft:msa") > slots.index("microsoft:a")
+    assert "microsoft:msa" not in sr._all_config_slots(make_cfg())
+
+
+def test_msa_slot_is_probed_and_logged_in_against_the_microsoft_host():
+    assert sr._target_name_for_slot("microsoft:msa", "dev") == MICROSOFT_TARGET
+
+
+@pytest.mark.asyncio
+async def test_settings_modal_apply_preserves_the_msa(tmp_path):
+    cfg = make_cfg(microsoft_msa="me@outlook.example")
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("s")
+        await pilot.pause()
+        assert app.screen.query_one("#settings-ms-msa", Input).value == "me@outlook.example"
+        await pilot.press("enter")  # apply unchanged
+        await pilot.pause()
+    assert ident.load_config(core.config_path).microsoft_msa == "me@outlook.example"
+
+
+@pytest.mark.asyncio
+async def test_failures_only_filter_keeps_partial_rows_visible(tmp_path):
+    # A PARTIAL run is not a full pass: "failures only" must still show it.
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["engine-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        rows = {}
+        for status in ("PARTIAL", "PASS"):
+            run = sr.QueuedRun(harness="engine-smoke", mode="auto", target="dev")
+            wid = await app._mount_queued_row(run)
+            app._handle_completed(sr.CompletedRun(
+                queued=run, outcome=reg.RunOutcome(status, (), "x"), blocked_reason=None, advisory=False,
+                exit_code=0, log_path=None, duration_s=1.0, started_at=START,
+            ))
+            rows[status] = app.query_one(f"#{wid}", Static)
+        app.action_toggle_failures_only()
+        assert "hidden" not in rows["PARTIAL"].classes
+        assert "hidden" in rows["PASS"].classes
+
+
+
+# =============================================================================
+# In-runner re-mint (internal design notes, T2):
+# `m` on a focused identity row, the post-run offer modal, and the
+# no-token-anywhere guarantee. Every re-mint goes through a fake
+# remint_execute and a recording suspend factory — never a real
+# mu-smoke-login.py, a real terminal hand-off or the network.
+# =============================================================================
+
+
+def remint_stdout(stem: str, bearer: str, refresh: str, *, email: str | None = None) -> str:
+    """mu-smoke-login.py's export block for one letter, built from token()
+    values in code (never a high-entropy literal: gitleaks scans bin/)."""
+    minted = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    lines = [
+        f"export SCHEDULER_URL={reg.TARGETS['dev'].scheduler_url}",
+        f"export {stem}_BEARER={bearer}",
+        f"export {stem}_REFRESH={refresh}",
+        f"export {stem}_MINTED_AT={minted}",
+    ]
+    if email:
+        lines.append(f"export {stem}_EXPECTED_EMAIL={email}")
+    return "\n".join(lines) + "\n"
+
+
+class FakeRemint:
+    """A remint_execute fake: hands back `results` in order (the last one
+    repeats), each a (code, stdout) pair or an exception to raise. Logs
+    ("remint", letter) into the shared `events` list so a test can pin the
+    order against suspend and execute."""
+
+    def __init__(self, results, events: list | None = None):
+        self.results = list(results)
+        self.events = events if events is not None else []
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, env, cwd):
+        self.calls.append(list(argv))
+        self.events.append(("remint", argv[3]))
+        result = self.results.pop(0) if len(self.results) > 1 else self.results[0]
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+def recording_suspend(events: list):
+    @contextlib.contextmanager
+    def factory():
+        events.append("suspend-enter")
+        try:
+            yield
+        finally:
+            events.append("suspend-exit")
+    return factory
+
+
+def capture_notices(app) -> list[tuple[str, str]]:
+    notices: list[tuple[str, str]] = []
+
+    def fake_notify(message, *args, **kwargs):
+        notices.append((str(message), kwargs.get("severity", "information")))
+
+    app.notify = fake_notify
+    return notices
+
+
+def row_text(app, slot: str) -> str:
+    """"" while the pane is mid-rebuild (remove_children → mount)."""
+    try:
+        return str(identity_row(app, slot).content)
+    except Exception:
+        return ""
+
+
+def screen_text(screen) -> str:
+    return " ".join(str(w.content) for w in screen.query(Static))
+
+
+def b_environ(cfg) -> dict[str, str]:
+    return make_environ(cfg, B_BEARER=token("qB"), B_REFRESH=token("rB"),
+                        B_EXPECTED_EMAIL=cfg.google["b"])
+
+
+def two_harness_execute(events: list):
+    """multiuser-smoke prints a passing M7 line, anything else passes too."""
+    def execute(argv, env, cwd, line_sink):
+        events.append(("execute", argv[2]))
+        if "multiuser-smoke" in argv[2]:
+            line_sink("  M7: PASS  (0.1s)  ")
+            line_sink("TOTAL 1/1")
+        else:
+            line_sink("C1 PASS")
+            line_sink("ALL PASS")
+        return 0
+    return execute
+
+
+async def queue_runs(app, *runs) -> None:
+    """Mount and enqueue every run BEFORE starting the drain, so the second
+    run is already waiting when the first one's offer comes up."""
+    for run in runs:
+        await app._mount_queued_row(run)
+        app.core.enqueue(run)
+    app._start_queue_worker()
+
+
+M7_RUN = sr.QueuedRun(harness="multiuser-smoke", mode="default", target="dev", levels=("7",))
+CONFIG_RUN = sr.QueuedRun(harness="config-smoke", mode="default", target="dev")
+
+
+def executed(events: list) -> list[str]:
+    return [e[1] for e in events if isinstance(e, tuple) and e[0] == "execute"]
+
+
+@pytest.mark.asyncio
+async def test_m_on_a_focused_identity_row_remints_under_suspend_then_reprobes(tmp_path):
+    cfg = make_cfg()
+    environ = b_environ(cfg)
+    events: list = []
+    remint = FakeRemint([(0, remint_stdout("B", token("nB"), token("nR")))], events)
+    probe = make_probe({environ["A_BEARER"]: cfg.google["a"], token("nB"): cfg.google["b"]})
+    core = make_core(tmp_path, environ=environ, cfg=cfg, probe=probe, remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"], suspend_factory=recording_suspend(events))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        identity_row(app, "google:b").focus()
+        await pilot.press("m")
+        await wait_until(lambda: (sr._target_url_for_slot(cfg, "google:b"), token("nB")) in probe.calls)
+        await wait_until(lambda: "google:b" in core.identity_statuses
+                         and "UNPROBED" not in row_text(app, "google:b")
+                         and row_text(app, "google:b") != "")
+        await pilot.pause()
+
+        assert events == ["suspend-enter", ("remint", "B"), "suspend-exit"]
+        assert remint.calls[0][:4] == ["uv", "run", "bin/mu-smoke-login.py", "B"]
+        assert core.identities["google:b"].bearer == token("nB")
+        assert core.identity_statuses["google:b"].state.value in ("FRESH", "VALID")
+        assert "google:b" in core.reminted
+        # Focus survives the post-re-mint (and post-probe) re-render.
+        assert isinstance(app.focused, sr.IdentityRow) and app.focused.slot == "google:b"
+
+
+@pytest.mark.asyncio
+async def test_identity_row_focus_survives_a_pane_rerender(tmp_path):
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=b_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        identity_row(app, "google:c").focus()
+        await pilot.pause()
+        await app._render_identity_pane()
+        await pilot.pause()
+        assert isinstance(app.focused, sr.IdentityRow)
+        assert app.focused.slot == "google:c"
+        assert app.focused is identity_row(app, "google:c")  # the NEW row, not a dead one
+
+
+@pytest.mark.asyncio
+async def test_m_is_refused_while_the_queue_runs(tmp_path):
+    cfg = make_cfg()
+    remint = FakeRemint([(0, remint_stdout("B", token("nB"), token("nR")))])
+    core = make_core(tmp_path, environ=b_environ(cfg), cfg=cfg, probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"], suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        notices = capture_notices(app)
+        identity_row(app, "google:b").focus()
+        app._worker_active = True
+        await pilot.press("m")
+        await pilot.pause()
+        app._worker_active = False
+        assert remint.calls == []
+        assert any("queue" in msg and "offer" in msg for msg, _sev in notices)
+
+
+@pytest.mark.asyncio
+async def test_m_on_the_attendee_row_runs_nothing_and_says_why(tmp_path):
+    cfg = make_cfg(microsoft_attendee="att@example.com")
+    remint = FakeRemint([(0, "")])
+    core = make_core(tmp_path, environ=b_environ(cfg), cfg=cfg, probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"], suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        notices = capture_notices(app)
+        identity_row(app, "microsoft.attendee").focus()
+        await pilot.press("m")
+        await pilot.pause()
+        assert remint.calls == []
+        assert any("microsoft.attendee" in msg for msg, _sev in notices)
+
+
+@pytest.mark.asyncio
+async def test_m_without_an_identity_row_focused_runs_nothing_and_says_how(tmp_path):
+    cfg = make_cfg()
+    remint = FakeRemint([(0, "")])
+    core = make_core(tmp_path, environ=b_environ(cfg), cfg=cfg, probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"], suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        notices = capture_notices(app)
+        app.query_one("#harness-list", SelectionList).focus()
+        await pilot.press("m")
+        await pilot.pause()
+        assert remint.calls == []
+        assert any("identity row" in msg for msg, _sev in notices)
+
+
+# -- D4 (2026-11-12): never park mid-queue. A destructive run marks its slots
+# dead (no modal); a run needing one completes BLOCKED and the queue moves on;
+# one offer at the end of the drain lists the slots and the blocked runs.
+
+M1_RUN = sr.QueuedRun(harness="multiuser-smoke", mode="default", target="dev", levels=("1",))
+
+
+def offer_up(app) -> bool:
+    return screen_up(app, sr.SignInOfferModal)
+
+
+def multiuser_m1_execute(events: list):
+    """multiuser-smoke prints the line for whichever level it was given."""
+    def execute(argv, env, cwd, line_sink):
+        events.append(("execute", argv[2]))
+        if "multiuser-smoke" in argv[2]:
+            lvl = argv[argv.index("--levels") + 1] if "--levels" in argv else "7"
+            line_sink(f"  M{lvl}: PASS  (0.1s)  ")
+            line_sink("TOTAL 1/1")
+        else:
+            line_sink("C1 PASS")
+            line_sink("ALL PASS")
+        return 0
+    return execute
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["y", "enter"])
+async def test_no_modal_between_runs_and_the_drain_end_offer_signs_in_and_reruns(tmp_path, key):
+    cfg = make_cfg()
+    environ = b_environ(cfg)
+    events: list = []
+    remint = FakeRemint([(0, remint_stdout("B", token("nB"), token("nR")))], events)
+    core = make_core(tmp_path, execute=multiuser_m1_execute(events), environ=environ, cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke", "config-smoke"],
+                            suspend_factory=recording_suspend(events))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await queue_runs(app, M7_RUN, M1_RUN, CONFIG_RUN)
+        await wait_until(lambda: offer_up(app))
+        # Nothing parked between runs: M7 ran, M1 completed BLOCKED (B is
+        # dead), config-smoke ran, and only then the offer.
+        assert executed(events) == ["bin/multiuser-smoke.py", "bin/config-smoke.py"]
+        rows = list(app.query(".run-result"))
+        assert "status-blocked" in rows[1].classes
+        assert "needs re-mint: google:b" in str(rows[1].content)
+        text = screen_text(app.screen)
+        assert "google:b" in text and "multiuser-smoke" in text
+        assert core.identity_statuses["google:b"].detail == "offboarded by multiuser-smoke"
+
+        await pilot.press(key)
+        await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+
+        assert events == [
+            ("execute", "bin/multiuser-smoke.py"),
+            ("execute", "bin/config-smoke.py"),
+            "suspend-enter", ("remint", "B"), "suspend-exit",
+            ("execute", "bin/multiuser-smoke.py"),     # the blocked M1, re-queued
+        ]
+        assert core.identities["google:b"].bearer == token("nB")
+        rows = list(app.query(".run-result"))
+        assert len(rows) == 4 and "status-pass" in rows[3].classes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["n", "escape"])
+async def test_declining_the_drain_end_offer_leaves_the_runs_blocked(tmp_path, key):
+    cfg = make_cfg()
+    events: list = []
+    remint = FakeRemint([(0, remint_stdout("B", token("nB"), token("nR")))], events)
+    core = make_core(tmp_path, execute=multiuser_m1_execute(events), environ=b_environ(cfg), cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke", "config-smoke"],
+                            suspend_factory=recording_suspend(events))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await queue_runs(app, M7_RUN, M1_RUN)
+        await wait_until(lambda: offer_up(app))
+        await pilot.press(key)
+        await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+        assert remint.calls == []
+        assert executed(events) == ["bin/multiuser-smoke.py"]
+        rows = list(app.query(".run-result"))
+        assert len(rows) == 2 and "status-blocked" in rows[1].classes
+        assert "[re-mint google:b after it runs]" in str(rows[0].content)
+        assert core.is_dead("google:b")
+
+
+@pytest.mark.asyncio
+async def test_the_drain_end_offer_alone_after_a_destructive_run_remints_the_dead_slot(tmp_path):
+    # Nothing blocked, but the destroyed slot is still offered once the
+    # queue drains (the old post-run offer, moved to the end).
+    cfg = make_cfg()
+    events: list = []
+    remint = FakeRemint([(0, remint_stdout("B", token("nB"), token("nR")))], events)
+    core = make_core(tmp_path, execute=two_harness_execute(events), environ=b_environ(cfg), cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke", "config-smoke"],
+                            suspend_factory=recording_suspend(events))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await queue_runs(app, M7_RUN, CONFIG_RUN)
+        await wait_until(lambda: offer_up(app))
+        assert executed(events) == ["bin/multiuser-smoke.py", "bin/config-smoke.py"]
+        await pilot.press("y")
+        await wait_until(lambda: not app._worker_active)
+        assert [c[3] for c in remint.calls] == ["B"]
+        assert not core.is_dead("google:b")
+        assert "google:b" in core.reminted
+
+
+@pytest.mark.asyncio
+async def test_a_slot_destroyed_again_by_a_rerun_is_offered_again(tmp_path):
+    # The re-queued M7 kills the freshly signed-in B: that is a new death
+    # (a new bearer), so the drain offers it once more.
+    cfg = make_cfg()
+    events: list = []
+    remint = FakeRemint([(0, remint_stdout("B", token("nB"), token("nR"))),
+                         (0, remint_stdout("B", token("mB"), token("mR")))], events)
+    core = make_core(tmp_path, execute=multiuser_m1_execute(events), environ=b_environ(cfg), cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke"], suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await queue_runs(app, M7_RUN, M7_RUN)
+        await wait_until(lambda: offer_up(app))
+        await pilot.press("y")
+        await wait_until(lambda: len(executed(events)) == 2 and offer_up(app))
+        await pilot.press("n")
+        await wait_until(lambda: not app._worker_active)
+        assert len(remint.calls) == 1
+        assert core.is_dead("google:b")
+
+
+@pytest.mark.asyncio
+async def test_no_offer_after_a_blocked_destructive_run(tmp_path):
+    cfg = make_cfg()
+    environ = b_environ(cfg)
+    del environ["CLOUDFLARE_API_TOKEN"]  # multiuser needs d1: Blocked, never spawns
+    remint = FakeRemint([(0, "")])
+    core = make_core(tmp_path, environ=environ, cfg=cfg, probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke"], suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await queue_runs(app, M7_RUN)
+        await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+        assert "status-blocked" in list(app.query(".run-result"))[0].classes
+        assert not offer_up(app)
+        assert remint.calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_offer_after_a_non_destructive_run(tmp_path):
+    cfg = make_cfg()
+    events: list = []
+    remint = FakeRemint([(0, "")])
+    core = make_core(tmp_path, execute=two_harness_execute(events), environ=b_environ(cfg), cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"], suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await queue_runs(app, CONFIG_RUN)
+        await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+        assert executed(events) == ["bin/config-smoke.py"]
+        assert not offer_up(app)
+        assert remint.calls == []
+
+
+def _blocked(run, missing) -> "sr.CompletedRun":
+    return sr.CompletedRun(queued=run, outcome=None, blocked_reason="x", advisory=False, exit_code=None,
+                           log_path=None, duration_s=0.0, started_at=START, missing_slots=tuple(missing))
+
+
+def test_signin_offer_plan_unions_blocked_and_dead_slots_and_drops_non_sign_in_slots():
+    a, b = M1_RUN, CONFIG_RUN
+    slots, runs = sr.signin_offer_plan(
+        [_blocked(a, ["google:b", "microsoft.attendee"]), _blocked(b, ["google:c"])],
+        dead=("google:a", "google:b"), live=frozenset({"google:a"}))
+    # google:a is live again (nothing to sign in), the attendee never signs
+    # in; the rest in identity-pane order
+    assert slots == ("google:b", "google:c")
+    slots2, _ = sr.signin_offer_plan([_blocked(b, ["google:c"])], dead=("google:b", "google:a-dlg"),
+                                     live=frozenset())
+    assert slots2 == ("google:a-dlg", "google:b", "google:c")
+    # a run that needs a slot no sign-in can produce is never re-queued
+    assert runs == (b,)
+
+
+def test_signin_offer_plan_is_empty_with_nothing_blocked_or_dead():
+    assert sr.signin_offer_plan([], dead=(), live=frozenset()) == ((), ())
+
+
+@pytest.mark.asyncio
+async def test_interactive_delegation_kills_both_a_slots_and_b_and_a_failed_sign_in_does_not_stop_the_rest(
+        tmp_path):
+    cfg = make_cfg()
+    environ = b_environ(cfg)
+    environ.update(A_DLG_BEARER=token("qD"), A_DLG_REFRESH=token("rD"), A_DLG_CLIENT_ID="smoke-cli-delegation")
+    events: list = []
+
+    def fake_interactive(argv, env, cwd):
+        events.append(("execute", argv[2]))
+        assert env["A_BEARER"] == token("qD") and env["A_CLIENT_ID"] == "smoke-cli-delegation"
+        return 0
+
+    remint = FakeRemint([(0, remint_stdout("A", token("nA"), token("nR"))), (1, ""),
+                         (0, remint_stdout("B", token("nB"), token("nR")))], events)
+    core = make_core(tmp_path, execute=two_harness_execute(events), interactive_execute=fake_interactive,
+                     environ=environ, cfg=cfg, probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["delegation-smoke", "config-smoke"],
+                            suspend_factory=recording_suspend(events))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        notices = capture_notices(app)
+        await queue_runs(app, sr.QueuedRun(harness="delegation-smoke", mode="default", target="dev"),
+                         CONFIG_RUN)
+        await wait_until(lambda: offer_up(app))
+        text = screen_text(app.screen)
+        assert "google:a-dlg" in text and "google:a," in text and "google:b" in text
+        await pilot.press("y")
+        await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+
+        # config-smoke needs google:a, which delegation's A offboard killed.
+        assert events == [
+            "suspend-enter", ("execute", "bin/delegation-smoke.py"), "suspend-exit",
+            # one terminal hand-off for every sign-in
+            "suspend-enter", ("remint", "A"), ("remint", "A_DLG"), ("remint", "B"), "suspend-exit",
+            ("execute", "bin/config-smoke.py"),          # re-queued once google:a is back
+        ]
+        assert set(core.reminted) == {"google:a", "google:b"}
+        assert core.is_dead("google:a-dlg")
+        errors = [msg for msg, sev in notices if sev == "error"]
+        assert any("google:a-dlg" in msg for msg in errors)
+        assert any("google:a-dlg" in msg and "google:b" in msg for msg, _ in notices)   # the summary
+
+
+@pytest.mark.asyncio
+async def test_an_exception_in_the_offer_flow_never_stalls_the_queue(tmp_path):
+    cfg = make_cfg()
+    environ = b_environ(cfg)
+    events: list = []
+    core = make_core(tmp_path, execute=two_harness_execute(events), environ=environ, cfg=cfg,
+                     probe=make_probe({}))
+
+    def exploding_remint(slot, target=None):
+        raise RuntimeError(f"boom {environ['B_BEARER']}")
+
+    core.remint = exploding_remint
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke", "config-smoke"],
+                            suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        notices = capture_notices(app)
+        await queue_runs(app, M7_RUN, CONFIG_RUN)
+        await wait_until(lambda: offer_up(app))
+        await pilot.press("y")
+        await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+        assert executed(events) == ["bin/multiuser-smoke.py", "bin/config-smoke.py"]
+        errors = [msg for msg, sev in notices if sev == "error"]
+        assert any("google:b" in msg for msg in errors)
+        assert not any(environ["B_BEARER"] in msg for msg, _sev in notices)
+
+
+@pytest.mark.asyncio
+async def test_quitting_with_the_offer_pending_never_hangs_or_reruns(tmp_path):
+    cfg = make_cfg()
+    events: list = []
+    remint = FakeRemint([(0, "")], events)
+    core = make_core(tmp_path, execute=multiuser_m1_execute(events), environ=b_environ(cfg), cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke", "config-smoke"],
+                            suspend_factory=contextlib.nullcontext)
+    drains: list[float] = []
+    real_drain = app._drain_queue
+
+    def counting_drain():
+        drains.append(time.monotonic())
+        return real_drain()
+
+    app._drain_queue = counting_drain  # _start_queue_worker looks it up per call
+
+    async def session():
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            await queue_runs(app, M7_RUN, M1_RUN)
+            await wait_until(lambda: offer_up(app))
+            app.exit()
+
+    await asyncio.wait_for(session(), timeout=10)
+    await asyncio.sleep(0.3)  # give a wrongly-released worker time to re-run
+    assert executed(events) == ["bin/multiuser-smoke.py"]
+    assert remint.calls == []
+    assert len(drains) == 1
+
+
+def test_no_offer_once_the_app_is_closing(tmp_path):
+    # Unmount can land just as the queue drains: the worker must then
+    # neither push a modal on a dead app nor park on a Future nobody will
+    # ever resolve.
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=b_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core)
+    app.on_unmount()
+    assert app._end_of_drain_offer([_blocked(M1_RUN, ["google:c"])]) == []  # never call_from_thread
+    assert app._pending_offer is None
+
+
+@pytest.mark.asyncio
+async def test_no_token_reaches_notices_screen_or_disk_after_a_remint(tmp_path):
+    cfg = make_cfg()
+    environ = b_environ(cfg)
+    sentinel = token("Zq")
+    events: list = []
+    remint = FakeRemint([
+        (0, remint_stdout("B", sentinel, token("Zr"), email=cfg.google["b"])),   # google:b ok
+        (1, remint_stdout("C", sentinel, token("Zr"))),                          # google:c exits 1
+        (0, f"export C_BEARER={sentinel}\ngarbage {sentinel}\n"),                # google:c unparseable
+    ], events)
+    probe = make_probe({environ["A_BEARER"]: cfg.google["a"], sentinel: cfg.google["b"]})
+    core = make_core(tmp_path, execute=two_harness_execute(events), environ=environ, cfg=cfg,
+                     probe=probe, remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"], suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        notices = capture_notices(app)
+        identity_row(app, "google:b").focus()
+        await pilot.press("m")
+        await wait_until(lambda: "google:b" in core.identity_statuses)
+        for _ in range(2):
+            identity_row(app, "google:c").focus()
+            await pilot.press("m")
+            await pilot.pause()
+        await wait_until(lambda: len(remint.calls) == 3)
+        await queue_runs(app, CONFIG_RUN)  # a run after the re-mint, so runs.jsonl exists
+        await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+
+        assert core.identities["google:b"].bearer == sentinel  # it did land, in memory
+        assert set(core.reminted) == {"google:b"}
+        assert sum(1 for _m, sev in notices if sev == "error") == 2
+        for msg, _sev in notices:
+            assert sentinel not in msg and token("Zr") not in msg
+        rendered = "".join(str(w.content) for w in app.query("Static"))
+        rendered += app.export_screenshot()
+        assert sentinel not in rendered and token("Zr") not in rendered
+
+    runs_jsonl = tmp_path / "state" / "runs.jsonl"
+    assert runs_jsonl.is_file()
+    for path in tmp_path.rglob("*"):
+        if path.is_file():
+            body = path.read_text(encoding="utf-8", errors="replace")
+            assert sentinel not in body, path
+            assert token("Zr") not in body, path
+
+
+@pytest.mark.asyncio
+async def test_footer_binds_m_and_the_title_and_login_notice_name_it(tmp_path):
+    assert any(b.key == "m" and b.action == "remint_focused" and b.description == "re-mint" and b.show
+               for b in sr.SmokeRunnerApp.BINDINGS)
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=b_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert "m" in app.active_bindings
+        title = app.query_one("#identities-title").visual.plain
+        assert "[p]robe [e]scan" in title and "[m] re-mint" in title
+        notices = capture_notices(app)
+        await pilot.press("l")  # nothing probed yet: every slot gets its command
+        await pilot.pause()
+        assert notices[-1][0].splitlines()[-1] == "or focus a row and press m to sign in from here"
+
+
+
+# -- code-review gate fixes (2026-11-09) ---------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_offer_remints_against_the_destructive_runs_target_even_after_t(tmp_path):
+    cfg = make_cfg()
+    environ = b_environ(cfg)
+    events: list = []
+    dev_url = reg.TARGETS["dev"].scheduler_url
+    remint = FakeRemint([(0, remint_stdout("B", token("nB"), token("nR")))], events)
+    core = make_core(tmp_path, execute=two_harness_execute(events), environ=environ, cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke"], suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await queue_runs(app, M7_RUN)  # M7_RUN.target == "dev"
+        await wait_until(lambda: offer_up(app))
+        app.action_change_target()     # the operator cycles away from dev meanwhile
+        assert core.cfg.target != "dev"
+        await pilot.press("y")
+        await wait_until(lambda: not app._worker_active)
+        argv = remint.calls[0]
+        assert argv[argv.index("--url") + 1] == dev_url
+        assert core.reminted["google:b"][0] == dev_url
+
+
+@pytest.mark.asyncio
+async def test_the_offer_waits_while_another_screen_is_open(tmp_path):
+    cfg = make_cfg()
+    environ = b_environ(cfg)
+    events: list = []
+    remint = FakeRemint([(0, remint_stdout("B", token("nB"), token("nR")))], events)
+    core = make_core(tmp_path, execute=two_harness_execute(events), environ=environ, cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke", "config-smoke"],
+                            suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        notices = capture_notices(app)
+        app.push_screen(sr.HistoryScreen(core.state_dir))
+        await pilot.pause()
+        await queue_runs(app, M7_RUN, CONFIG_RUN)
+        await wait_until(lambda: any("google:b" in m for m, _s in notices))
+        await asyncio.sleep(0.6)       # several retries' worth
+        assert isinstance(app.screen, sr.HistoryScreen)
+        assert sum(1 for m, _s in notices if "google:b" in m) == 1   # notified once
+        await pilot.press("n")         # not an answer: nothing is on top to take it
+        await asyncio.sleep(0.3)
+        assert remint.calls == []
+
+        app.pop_screen()
+        await wait_until(lambda: offer_up(app))
+        await pilot.press("y")
+        await wait_until(lambda: not app._worker_active)
+        assert [c[3] for c in remint.calls] == ["B"]
+        assert executed(events) == ["bin/multiuser-smoke.py", "bin/config-smoke.py"]
+
+
+@pytest.mark.asyncio
+async def test_quitting_while_the_offer_is_deferred_never_hangs(tmp_path):
+    cfg = make_cfg()
+    events: list = []
+    remint = FakeRemint([(0, "")], events)
+    core = make_core(tmp_path, execute=two_harness_execute(events), environ=b_environ(cfg), cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke", "config-smoke"],
+                            suspend_factory=contextlib.nullcontext)
+
+    async def session():
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            notices = capture_notices(app)
+            app.push_screen(sr.HistoryScreen(core.state_dir))
+            await pilot.pause()
+            await queue_runs(app, M7_RUN, CONFIG_RUN)
+            await wait_until(lambda: any("google:b" in m for m, _s in notices))
+            app.exit()
+
+    await asyncio.wait_for(session(), timeout=10)
+    await asyncio.sleep(0.3)
+    assert executed(events) == ["bin/multiuser-smoke.py", "bin/config-smoke.py"]
+    assert remint.calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_identity_render_caught_by_shutdown_stops_quietly(tmp_path):
+    """Quitting while a pane re-render is in flight (a post-run re-probe
+    scheduled it): app.exit() makes every widget report detached
+    (is_attached is False once app._exit is set), so the render's next row
+    mount raised MountError, which the render worker turned into a crash on
+    the way out (the an internal PR CI flake). Quit exactly between its awaits."""
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=b_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        container = app.query_one("#identity-rows")
+        real_remove_children = container.remove_children
+
+        async def remove_children_then_quit():
+            await real_remove_children()
+            app.exit()
+
+        container.remove_children = remove_children_then_quit
+        await app._render_identity_pane()  # must stop, not raise MountError
+        assert not container.is_attached
+
+
+@pytest.mark.asyncio
+async def test_quitting_mid_batch_enqueue_stops_the_batch_quietly(tmp_path):
+    """Same class as the identity render: a multi-run batch mounts one
+    queued row per run with awaits between, so a quit after the first row
+    made the next #results mount raise MountError. The batch stops: nothing
+    more is queued and no drain starts."""
+    cfg = make_cfg()
+    events: list = []
+    core = make_core(tmp_path, execute=two_harness_execute(events), environ=b_environ(cfg), cfg=cfg,
+                     probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        enqueued: list = []
+        real_enqueue = core.enqueue
+
+        def enqueue_then_quit(run):
+            real_enqueue(run)
+            enqueued.append(run)
+            app.exit()
+
+        core.enqueue = enqueue_then_quit
+        await app._enqueue_batch_and_start([CONFIG_RUN, CONFIG_RUN])  # must stop, not raise
+        assert enqueued == [CONFIG_RUN]
+        assert not app._worker_active
+    assert executed(events) == []
+
+
+@pytest.mark.asyncio
+async def test_copy_ready_commands_name_each_slots_own_client(tmp_path):
+    # D1: a gated A_* export is seeded as google:a-dlg; google:a is then not
+    # signed in, and its command carries no --client-id. The a-dlg command
+    # names the configured delegation client, not whatever the env carried.
+    cfg = make_cfg()
+    environ = make_environ(cfg, A_CLIENT_ID="deleg-client")
+    probe = make_probe({environ["A_BEARER"]: "someone-else@example.com"})  # a-dlg reads WRONG_ACCOUNT
+    core = make_core(tmp_path, environ=environ, cfg=cfg, probe=probe)
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await wait_until(lambda: "WRONG_ACCOUNT" in row_text(app, "google:a-dlg"))
+        assert "mu-smoke-login.py A_DLG" in row_text(app, "google:a-dlg")
+        assert "--client-id smoke-cli-delegation" in row_text(app, "google:a-dlg")
+        assert "ABSENT" in row_text(app, "google:a") and "--client-id" not in row_text(app, "google:a")
+        notices = capture_notices(app)
+        await pilot.press("l")
+        await pilot.pause()
+        lines = notices[-1][0].splitlines()
+        dlg = [ln for ln in lines if ln.startswith("google:a-dlg:")]
+        plain = [ln for ln in lines if ln.startswith("google:a:")]
+        assert dlg and "--client-id smoke-cli-delegation" in dlg[0]
+        assert plain and "--client-id" not in plain[0]
+
+
+@pytest.mark.asyncio
+async def test_the_harness_list_has_focus_at_startup_not_an_identity_row(tmp_path):
+    # Identity rows became focusable for `m`; Textual's auto-focus would
+    # then land on the first one, and space at launch would select nothing.
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=b_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert app.focused is app.query_one("#harness-list", SelectionList)
+
+
+@pytest.mark.asyncio
+async def test_a_focused_identity_row_is_visibly_styled(tmp_path):
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=b_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        unfocused_bg = identity_row(app, "google:a").styles.background
+        identity_row(app, "google:b").focus()
+        await pilot.pause()
+        assert identity_row(app, "google:b").styles.background != unfocused_bg
+        assert identity_row(app, "google:a").styles.background == unfocused_bg
+
+
+
+
+# --- identity pane: the campaign provider's rows first ----------------------
+# A pane full of stale Google rows pushed the Microsoft rows off screen in an
+# ms campaign (2026-11-09).
+
+def test_slot_sort_key_puts_the_campaign_providers_slots_first():
+    slots = ["google:a", "google:b", "microsoft:a", "microsoft:msa", "microsoft.attendee"]
+    ms_first = sorted(slots, key=lambda s: sr._slot_sort_key(s, "microsoft"))
+    assert ms_first == ["microsoft:a", "microsoft:msa", "microsoft.attendee", "google:a", "google:b"]
+    g_first = sorted(slots, key=lambda s: sr._slot_sort_key(s, "google"))
+    assert g_first == ["google:a", "google:b", "microsoft:a", "microsoft:msa", "microsoft.attendee"]
+    # the default (no provider) keeps the old order: google first
+    assert sorted(slots, key=sr._slot_sort_key) == g_first
+
+
+def _identity_slots_in_order(app) -> list[str]:
+    return [r.slot for r in app.query("#identity-rows .identity-row")]
+
+
+@pytest.mark.asyncio
+async def test_identity_pane_orders_rows_by_campaign_provider_and_follows_P(tmp_path):
+    cfg = _ms_campaign_cfg(provider="microsoft")
+    environ, by_bearer = make_environ_both_casts(cfg)
+    core = make_core(tmp_path, environ=environ, cfg=cfg, probe=make_probe(by_bearer))
+    app = sr.SmokeRunnerApp(core, harness_names=["regression-smoke"])
+    async with app.run_test(size=(200, 50)) as pilot:
+        await pilot.pause()
+        await wait_until(lambda: _identity_slots_in_order(app))
+        order = _identity_slots_in_order(app)
+        assert order[0].startswith("microsoft"), order
+        assert max(i for i, s in enumerate(order) if s.startswith("microsoft")) < \
+            min(i for i, s in enumerate(order) if s.startswith("google")), order
+
+        await pilot.press("P")
+        await pilot.pause()
+        await wait_until(lambda: _identity_slots_in_order(app)[:1] == ["google:a"])
+        order = _identity_slots_in_order(app)
+        assert max(i for i, s in enumerate(order) if s.startswith("google")) < \
+            min(i for i, s in enumerate(order) if s.startswith("microsoft")), order
+
+
+# -- A run missing a slot (2026-11-12 D4): BLOCKED at once, the queue moves
+# on, and the sign-in is offered when it drains, then the run re-runs.
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["y", "enter"])
+async def test_a_run_missing_a_slot_is_blocked_then_signed_in_and_rerun_at_drain_end(tmp_path, key):
+    cfg = make_cfg()
+    environ = make_environ(cfg)  # A only: multiuser's B is missing
+    events: list = []
+    remint = FakeRemint([(0, remint_stdout("B", token("nB"), token("nR")))], events)
+    core = make_core(tmp_path, execute=multiuser_m1_execute(events), environ=environ, cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke", "config-smoke"],
+                            suspend_factory=recording_suspend(events))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await queue_runs(app, M1_RUN, CONFIG_RUN)
+        await wait_until(lambda: offer_up(app))
+        assert executed(events) == ["bin/config-smoke.py"]   # M1 blocked, config ran
+        text = screen_text(app.screen)
+        assert "google:b" in text and "multiuser-smoke" in text
+        await pilot.press(key)
+        await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+        assert events[1:] == ["suspend-enter", ("remint", "B"), "suspend-exit",
+                              ("execute", "bin/multiuser-smoke.py")]
+        rows = list(app.query(".run-result"))
+        assert "status-blocked" in rows[0].classes and "status-pass" in rows[-1].classes
+
+
+@pytest.mark.asyncio
+async def test_a_failed_drain_end_sign_in_leaves_the_run_blocked_and_never_loops(tmp_path):
+    cfg = make_cfg()
+    events: list = []
+    remint = FakeRemint([(1, "")], events)
+    core = make_core(tmp_path, execute=multiuser_m1_execute(events), environ=make_environ(cfg), cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke"],
+                            suspend_factory=recording_suspend(events))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await queue_runs(app, M1_RUN)
+        await wait_until(lambda: offer_up(app))
+        await pilot.press("y")
+        await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+        assert executed(events) == []
+        assert len(remint.calls) == 1
+        rows = list(app.query(".run-result"))
+        assert len(rows) == 1 and "status-blocked" in rows[0].classes
+        assert not offer_up(app)
+
+
+DECLINE_RUN = sr.QueuedRun(harness="booking-smoke", mode="decline", target="dev")
+
+
+@pytest.mark.asyncio
+async def test_a_run_whose_sign_in_failed_is_rerun_when_a_later_offer_signs_it_in(tmp_path):
+    # Review fix 3. Round 1: booking decline is BLOCKED on C, M7 on B; B
+    # signs in, C fails, so only M7 re-runs. M7 kills B again, so round 2
+    # offers B, and C again for the still-blocked decline run; both sign in
+    # and the decline run re-runs. The bug dropped the decline run after
+    # round 1: C was never offered again and the run never re-ran.
+    cfg = make_cfg()
+    events: list = []
+    remint = FakeRemint([(0, remint_stdout("B", token("nB"), token("nR"))),
+                         (1, ""),
+                         (0, remint_stdout("B", token("mB"), token("mR"))),
+                         (0, remint_stdout("C", token("nC"), token("nD"), email=cfg.google["c"]))], events)
+    core = make_core(tmp_path, execute=multiuser_m1_execute(events), environ=make_environ(cfg), cfg=cfg,
+                     probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke", "booking-smoke"],
+                            suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await queue_runs(app, DECLINE_RUN, M7_RUN)
+        await wait_until(lambda: offer_up(app))
+        assert executed(events) == []
+        await pilot.press("y")
+        await wait_until(lambda: len(executed(events)) == 1 and offer_up(app))
+        assert executed(events) == ["bin/multiuser-smoke.py"]
+        text = screen_text(app.screen)
+        assert "google:b" in text and "google:c" in text and "booking-smoke" in text
+        await pilot.press("y")
+        await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+        assert [c[3] for c in remint.calls] == ["B", "C", "B", "C"]
+        assert executed(events) == ["bin/multiuser-smoke.py", "bin/booking-smoke.py"]
+
+
+# -- M (D2): sign in every slot of the campaign provider, one hand-off -------
+
+@pytest.mark.asyncio
+async def test_M_lists_the_providers_slots_and_skips_fresh_ones_by_default(tmp_path):
+    cfg = make_cfg()
+    now = START.isoformat()
+    environ = make_environ(cfg, include_scheduler=False, A_MINTED_AT=now)
+    events: list = []
+    remint = FakeRemint([(0, remint_stdout("A_DLG", token("nD"), token("nE"))),
+                         (0, remint_stdout("B", token("nB"), token("nR"))),
+                         (1, "")], events)
+    probe = make_probe({environ["A_BEARER"]: cfg.google["a"]})
+    core = make_core(tmp_path, environ=environ, cfg=cfg, probe=probe, remint_execute=remint,
+                     clock=lambda: START)
+    app = sr.SmokeRunnerApp(core, suspend_factory=recording_suspend(events))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await wait_until(lambda: core.identity_statuses.get("google:a") is not None
+                         and core.identity_statuses["google:a"].state.value == "FRESH")
+        notices = capture_notices(app)
+        await pilot.press("M")
+        await wait_until(lambda: screen_up(app, sr.SignInAllModal))
+        modal = app.screen
+        assert modal.todo == ("google:a-dlg", "google:b", "google:c")
+        assert modal.fresh == ("google:a",)
+        text = screen_text(modal)
+        assert "google:b" in text and "google:a (FRESH)" in text
+        assert "microsoft" not in text              # the campaign provider's slots only
+        await pilot.press("y")
+        await wait_until(lambda: len(remint.calls) == 3)
+        await pilot.pause()
+
+        assert events == ["suspend-enter", ("remint", "A_DLG"), ("remint", "B"), ("remint", "C"),
+                          "suspend-exit"]
+        assert core.identities["google:b"].bearer == token("nB")
+        assert core.identities["google:a-dlg"].bearer == token("nD")
+        # one failed sign-in didn't stop the rest; the summary names each
+        assert any("google:c" in m and "google:b" in m for m, _ in notices), notices
+
+
+@pytest.mark.asyncio
+async def test_M_all_including_fresh_signs_in_every_slot(tmp_path):
+    cfg = make_cfg(google={"a": "a@example.com", "b": "b@example.com"})
+    environ = make_environ(cfg, include_scheduler=False, A_MINTED_AT=START.isoformat())
+    remint = FakeRemint([(0, "")])
+    core = make_core(tmp_path, environ=environ, cfg=cfg, probe=make_probe({environ["A_BEARER"]: "a@example.com"}),
+                     remint_execute=remint, clock=lambda: START)
+    app = sr.SmokeRunnerApp(core, suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await wait_until(lambda: "google:a" in core.identity_statuses)
+        await pilot.press("M")
+        await wait_until(lambda: screen_up(app, sr.SignInAllModal))
+        await pilot.press("a")
+        await wait_until(lambda: len(remint.calls) == 3)
+        assert [c[3] for c in remint.calls] == ["A", "A_DLG", "B"]
+
+
+@pytest.mark.asyncio
+async def test_M_cancel_signs_in_nothing(tmp_path):
+    cfg = make_cfg()
+    remint = FakeRemint([(0, "")])
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("M")
+        await wait_until(lambda: screen_up(app, sr.SignInAllModal))
+        await pilot.press("escape")
+        await pilot.pause()
+        assert remint.calls == []
+
+
+@pytest.mark.asyncio
+async def test_M_follows_the_selected_harnesses_and_the_campaign_provider(tmp_path):
+    cfg = _ms_campaign_cfg(provider="microsoft", microsoft_msa="me@outlook.example")
+    remint = FakeRemint([(0, "")])
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}), remint_execute=remint)
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke", "delegation-smoke"],
+                            suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("M")    # nothing selected: any harness
+        await wait_until(lambda: screen_up(app, sr.SignInAllModal))
+        assert app.screen.todo == ("microsoft:a", "microsoft:a-dlg", "microsoft:b", "microsoft:msa")
+        await pilot.press("escape")
+        await pilot.pause()
+        app.query_one("#harness-list", SelectionList).select("config-smoke")
+        await pilot.press("M")    # only what the selection projects
+        await wait_until(lambda: screen_up(app, sr.SignInAllModal))
+        assert app.screen.todo == ("microsoft:a",)
+
+
+@pytest.mark.asyncio
+async def test_M_is_refused_while_the_queue_runs(tmp_path):
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        notices = capture_notices(app)
+        app._worker_active = True
+        await pilot.press("M")
+        await pilot.pause()
+        app._worker_active = False
+        assert not isinstance(app.screen, sr.SignInAllModal)
+        assert any("queue" in m for m, _s in notices)
+
+
+# -- a (D5): select every runnable mode of the campaign provider and target --
+
+@pytest.mark.asyncio
+async def test_a_selects_every_runnable_mode_and_r_runs_them_in_plan_order(tmp_path, dev_google_only):
+    cfg = make_cfg()
+    environ = make_environ(cfg, include_scheduler=False)
+    calls: list = []
+
+    def execute(argv, env, cwd, line_sink):
+        calls.append(tuple(argv))
+        line_sink("C1 PASS")
+        line_sink("ALL PASS")
+        return 0
+
+    core = make_core(tmp_path, execute=execute, environ=environ, cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["engine-smoke", "config-smoke", "ms-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("a")
+        await pilot.pause()
+        sl = app.query_one("#harness-list", SelectionList)
+        # ms-smoke has only a Microsoft mode: not this campaign's
+        assert set(sl.selected) == {"engine-smoke", "config-smoke"}
+        assert app._run_all["engine-smoke"] == ("auto", "fanout")
+        labels = [str(o.prompt) for o in sl._options]
+        assert any("engine-smoke" in lb and "all: auto, fanout" in lb for lb in labels)
+        await pilot.press("r")
+        await wait_until(lambda: not app._worker_active and len(calls) == 3)
+        assert [(c[2], "--phase" in c) for c in calls] == [
+            ("bin/engine-smoke.py", False), ("bin/engine-smoke.py", True), ("bin/config-smoke.py", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_skips_modes_blocked_by_config_but_keeps_ones_missing_a_sign_in(tmp_path, dev_google_only):
+    cfg = make_cfg()
+    environ = make_environ(cfg, include_scheduler=False)
+    del environ["CLOUDFLARE_API_TOKEN"]          # engine-smoke needs d1: config-blocked
+    core = make_core(tmp_path, environ=environ, cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["engine-smoke", "multiuser-smoke", "config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("a")
+        await pilot.pause()
+        sl = app.query_one("#harness-list", SelectionList)
+        assert "engine-smoke" not in sl.selected
+        # multiuser needs d1 too (blocked); config-smoke only needs A
+        assert set(sl.selected) == {"config-smoke"}
+
+    environ2 = make_environ(cfg, include_scheduler=False)        # B never signed in
+    core2 = make_core(tmp_path / "2", environ=environ2, cfg=cfg, probe=make_probe({}))
+    app2 = sr.SmokeRunnerApp(core2, harness_names=["multiuser-smoke"])
+    async with app2.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("a")
+        await pilot.pause()
+        assert set(app2.query_one("#harness-list", SelectionList).selected) == {"multiuser-smoke"}
+
+
+@pytest.mark.asyncio
+async def test_the_drawer_and_P_drop_a_run_all_selection(tmp_path, dev_google_only):
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=make_environ(cfg, include_scheduler=False), cfg=cfg,
+                     probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["engine-smoke", "config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("a")
+        await pilot.pause()
+        assert "engine-smoke" in app._run_all
+        await pilot.press("P")
+        await pilot.pause()
+        assert app._run_all == {}
+
+
+@pytest.mark.asyncio
+async def test_footer_binds_M_and_a(tmp_path):
+    assert any(b.key == "M" and b.action == "signin_all" and b.show for b in sr.SmokeRunnerApp.BINDINGS)
+    assert any(b.key == "a" and b.action == "select_all_runnable" and b.show
+               for b in sr.SmokeRunnerApp.BINDINGS)
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert "M" in app.active_bindings and "a" in app.active_bindings
+        title = app.query_one("#identities-title").visual.plain
+        assert "[M] sign in all" in title
+
+
+@pytest.mark.asyncio
+async def test_identity_pane_shows_the_delegation_slots(tmp_path):
+    cfg = make_cfg()
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert "a@example.com" in row_text(app, "google:a-dlg")
+        assert "mu-smoke-login.py A_DLG" in row_text(app, "google:a-dlg")
+        assert "microsoft:a-dlg" in identity_pane_text(app)
+
+
+@pytest.mark.asyncio
+async def test_settings_edits_the_delegation_clients(tmp_path):
+    cfg = make_cfg(google_delegation_client="g-dlg")
+    config_path = tmp_path / "config.toml"
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}),
+                     config_path=config_path)
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("s")
+        await wait_until(lambda: screen_up(app, sr.SettingsModal))
+        assert app.screen.query_one("#settings-google-dlg-client", Input).value == "g-dlg"
+        app.screen.query_one("#settings-ms-dlg-client", Input).value = "m-dlg"
+        await pilot.press("enter")
+        await wait_until(lambda: not isinstance(app.screen, sr.SettingsModal))
+        loaded = ident.load_config(config_path)
+        assert loaded.google_delegation_client == "g-dlg"
+        assert loaded.microsoft_delegation_client == "m-dlg"
+
+
+@pytest.mark.asyncio
+async def test_settings_edits_microsoft_b_upn(tmp_path):
+    cfg = make_cfg(microsoft_b_upn="bob.upn@x.example")
+    core = make_core(tmp_path, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"], suspend_factory=contextlib.nullcontext)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("s")
+        await wait_until(lambda: screen_up(app, sr.SettingsModal))
+        assert app.screen.query_one("#settings-ms-b-upn", Input).value == "bob.upn@x.example"
+
+
+
+# =============================================================================
+# "Run with args…" (custom run, key c)
+# =============================================================================
+
+
+def test_prefill_args_is_what_a_normal_run_passes():
+    run = sr.QueuedRun(harness="regression-smoke", mode="microsoft", target=MICROSOFT_TARGET, levels=("3", "4"))
+    assert sr.prefill_args(run) == "--provider microsoft --levels 3,4"
+    reset = sr.QueuedRun(harness="reset-smoke-env", mode="google", target="dev", extra_args=("--dry-run",))
+    assert sr.prefill_args(reset) == "--provider google --dry-run"
+
+
+def test_custom_run_parses_shlex_and_derives_levels():
+    base = sr.QueuedRun(harness="multiuser-smoke", mode="default", target="dev")
+    run = sr.custom_run(base, "--provider google --levels '1,7'")
+    assert run.custom_args == ("--provider", "google", "--levels", "1,7")
+    assert run.levels == ("1", "7")
+    assert run.extra_args == ()
+    assert sr.custom_run(base, "--provider google").levels is None
+
+
+@pytest.mark.parametrize("text,needle", [
+    ("--provider microsoft", "--provider"),
+    ("--levels '1", "quot"),
+    ("", "--provider"),     # empty is fine for google... but multiuser microsoft mode needs it (below)
+])
+def test_custom_run_refusals(text, needle):
+    mode = "microsoft" if text == "" else "default"
+    target = MICROSOFT_TARGET if mode == "microsoft" else "dev"
+    base = sr.QueuedRun(harness="multiuser-smoke", mode=mode, target=target)
+    with pytest.raises(sr.CustomArgsRefused) as ei:
+        sr.custom_run(base, text)
+    assert needle in str(ei.value)
+
+
+def test_custom_meeting_run_with_one_scenario_passes(tmp_path):
+    """meeting-smoke's levels live on its modes: a custom --levels 2A must be
+    the expected level set, so a passing 2A run is PASS, not SUSPECT."""
+    cfg = make_cfg()
+    environ = make_environ(cfg, B_BEARER=token("qB"), B_REFRESH=token("rB"), B_EXPECTED_EMAIL=cfg.google["b"],
+                           C_BEARER=token("qC"), C_REFRESH=token("rC"), C_EXPECTED_EMAIL=cfg.google["c"])
+
+    def fake_execute(argv, env, cwd, line_sink):
+        line_sink("  2A: PASS  (0.1s)  ")
+        line_sink("TOTAL pass=1 skipped=0 of 1")
+        return 0
+
+    core = make_core(tmp_path, execute=fake_execute, environ=environ, cfg=cfg, probe=make_probe({}))
+    base = sr.QueuedRun(harness="meeting-smoke", mode="2-account", target="dev")
+    run = sr.custom_run(base, "--accounts 2 --provider google --levels 2A")
+    assert run.levels == ("2A",)
+    core.enqueue(run)
+    assert core.run_next().outcome.status == "PASS"
+
+
+def test_custom_run_shell_metacharacters_are_plain_argv():
+    base = sr.QueuedRun(harness="config-smoke", mode="default", target="dev")
+    run = sr.custom_run(base, "; rm -rf / && echo $(whoami)")
+    assert run.custom_args == (";", "rm", "-rf", "/", "&&", "echo", "$(whoami)")
+
+
+def test_run_next_custom_run_spawns_the_rows_script_with_exactly_those_args(tmp_path):
+    cfg = make_cfg()
+    environ = make_environ(cfg)
+    calls = []
+
+    def fake_execute(argv, env, cwd, line_sink):
+        calls.append((argv, env))
+        line_sink("C1 PASS")
+        line_sink("ALL PASS")
+        return 0
+
+    core = make_core(tmp_path, execute=fake_execute, environ=environ, cfg=cfg, probe=make_probe({}))
+    base = sr.QueuedRun(harness="config-smoke", mode="default", target="dev")
+    core.enqueue(sr.custom_run(base, "--whatever 'a b'"))
+    completed = core.run_next()
+    argv, env = calls[0]
+    assert argv == ("uv", "run", "bin/config-smoke.py", "--whatever", "a b")
+    assert env["A_BEARER"] == environ["A_BEARER"]          # the normal composed token env
+    assert env["SCHEDULER_URL"] == reg.TARGETS["dev"].scheduler_url
+    assert completed.outcome.status == "PASS"
+    rec = json.loads((tmp_path / "state" / "runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert rec["custom"] is True
+    assert rec["custom_args"] == ["--whatever", "a b"]
+
+
+def test_runs_jsonl_marks_a_normal_run_not_custom(tmp_path):
+    cfg = make_cfg()
+
+    def fake_execute(argv, env, cwd, line_sink):
+        line_sink("ALL PASS")
+        return 0
+
+    core = make_core(tmp_path, execute=fake_execute, cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.QueuedRun(harness="config-smoke", mode="default", target="dev"))
+    core.run_next()
+    rec = json.loads((tmp_path / "state" / "runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert rec["custom"] is False
+    assert rec["custom_args"] is None
+
+
+def test_custom_run_blocked_like_a_normal_run_when_an_identity_is_missing(tmp_path):
+    cfg = make_cfg()
+    core = make_core(tmp_path, execute=fail_execute, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    base = sr.QueuedRun(harness="multiuser-smoke", mode="default", target="dev")
+    core.enqueue(sr.custom_run(base, "--provider google --levels 1"))
+    completed = core.run_next()
+    assert completed.outcome is None and "google:b" in completed.missing_slots
+
+
+def test_custom_m7_marks_b_dead_from_the_args_actually_passed(tmp_path):
+    cfg = make_cfg()
+    events: list = []
+    core = make_core(tmp_path, execute=multiuser_m1_execute(events), environ=b_environ(cfg), cfg=cfg,
+                     probe=make_probe({}))
+    base = sr.QueuedRun(harness="multiuser-smoke", mode="default", target="dev")
+    core.enqueue(sr.custom_run(base, "--provider google --levels 7"))
+    core.run_next()
+    assert core.is_dead("google:b")
+
+
+def test_custom_m1_leaves_b_alive(tmp_path):
+    cfg = make_cfg()
+    events: list = []
+    core = make_core(tmp_path, execute=multiuser_m1_execute(events), environ=b_environ(cfg), cfg=cfg,
+                     probe=make_probe({}))
+    base = sr.QueuedRun(harness="multiuser-smoke", mode="default", target="dev", levels=("7",))
+    core.enqueue(sr.custom_run(base, "--provider google --levels 1"))
+    core.run_next()
+    assert not core.is_dead("google:b")
+
+
+def test_custom_meeting_find_skip_to_destroys_nothing():
+    """--skip-to resumes after S1, the only step that offboards C."""
+    base = sr.QueuedRun(harness="meeting-find-smoke", mode="default", target="dev")
+    assert sr._token_destructive_slots_for(base, make_cfg()) != ()
+    run = sr.custom_run(base, "--provider google --skip-to S3")
+    assert sr._token_destructive_slots_for(run, make_cfg()) == ()
+
+
+def _quiet_execute(code):
+    def execute(argv, env, cwd, line_sink):
+        line_sink("planned levels: 1,2")
+        return code
+    return execute
+
+
+@pytest.mark.parametrize("harness_name,mode,text", [
+    ("regression-smoke", "google", "--provider google --dry-run"),
+    ("regression-smoke", "google", "--provider google --self-test"),
+    ("multiuser-smoke", "default", "--provider google --levels 7 --dry-run"),
+    ("meeting-smoke", "2-account", "--accounts 2 --provider google --dry-run"),
+])
+def test_custom_dry_run_exit_0_is_dry_run(tmp_path, harness_name, mode, text):
+    cfg = make_cfg()
+    environ, _ = make_environ_both_casts(cfg)
+    core = make_core(tmp_path, execute=_quiet_execute(0), environ=environ, cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.custom_run(sr.QueuedRun(harness=harness_name, mode=mode, target="dev"), text))
+    assert core.run_next().outcome.status == "DRY_RUN"
+    rec = json.loads((tmp_path / "state" / "runs.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert rec["status"] == "DRY_RUN"
+
+
+def test_custom_dry_run_of_an_interactive_harness_is_dry_run(tmp_path):
+    cfg = make_cfg()
+    environ = make_environ(cfg, A_DLG_BEARER=token("qD"), A_DLG_REFRESH=token("rD"),
+                           A_DLG_EXPECTED_EMAIL=cfg.google["a"], A_DLG_CLIENT_ID="smoke-cli-delegation",
+                           B_BEARER=token("qB"), B_REFRESH=token("rB"), B_EXPECTED_EMAIL=cfg.google["b"])
+    core = make_core(tmp_path, interactive_execute=lambda argv, env, cwd: 0, environ=environ, cfg=cfg,
+                     probe=make_probe({}))
+    run = sr.custom_run(sr.QueuedRun(harness="delegation-smoke", mode="default", target="dev"),
+                        "--provider google --dry-run")
+    core.enqueue(run)
+    completed = core.run_next()
+    assert completed.blocked_reason is None, completed.blocked_reason
+    assert completed.outcome.status == "DRY_RUN"
+
+
+def test_custom_dry_run_that_fails_stays_fail(tmp_path):
+    cfg = make_cfg()
+    core = make_core(tmp_path, execute=_quiet_execute(1), cfg=cfg, probe=make_probe({}))
+    core.enqueue(sr.custom_run(sr.QueuedRun(harness="regression-smoke", mode="google", target="dev"),
+                               "--provider google --dry-run"))
+    assert core.run_next().outcome.status == "FAIL"
+
+
+@pytest.mark.asyncio
+async def test_rich_markup_in_custom_args_is_shown_literally(tmp_path):
+    cfg = make_cfg()
+    calls = []
+
+    def fake_execute(argv, env, cwd, line_sink):
+        calls.append(argv)
+        line_sink("TOTAL 0/0 wall=0s")
+        return 1
+
+    core = make_core(tmp_path, execute=fake_execute, cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["regression-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        # The modal's refusal echoes the args.
+        await _open_custom_modal(app, pilot)
+        field = app.screen.query_one("#custom-args", Input)
+        field.value = "--provider '[/]'"
+        field.focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert "[/]" in str(app.screen.query_one("#custom-error", Static).render())
+        # A queued (and completed) row carries them in its label and tag.
+        field.value = "--provider google --levels '[/]'"
+        await pilot.press("enter")
+        await wait_until(lambda: calls and not app._worker_active)
+        await pilot.pause()
+        row = list(app.query(".run-result"))[0]
+        assert "[/]" in str(row.render())
+        # History re-reads runs.jsonl, which keeps them.
+        await pilot.press("h")
+        await wait_until(lambda: screen_up(app, sr.HistoryScreen))
+        await pilot.pause()
+        table = app.screen.query_one("#history-table")
+        assert any("[/]" in str(c) for c in table.get_row_at(0))
+
+
+@pytest.mark.asyncio
+async def test_markup_in_a_completed_rows_detail_and_chips_is_shown_literally(tmp_path):
+    """Exit 0 with L1 only, against custom --levels '[/x]': the detail names
+    the missing '[/x]' and must not raise MarkupError (which left the row
+    running and dropped the rest of the queue)."""
+    cfg = make_cfg()
+    calls = []
+
+    def fake_execute(argv, env, cwd, line_sink):
+        calls.append(argv)
+        line_sink("│ L1 │ PASS │ 200 │ 3 │ 0 │ 1.0 │ ok │")
+        line_sink("TOTAL 1/1 wall=0.1s")
+        return 0
+
+    core = make_core(tmp_path, execute=fake_execute, cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["regression-smoke"])
+    notes: list[str] = []
+    real_notify = app.notify
+    app.notify = lambda message, *a, **k: (notes.append(str(message)), real_notify(message, *a, **k))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        base = sr.QueuedRun(harness="regression-smoke", mode="google", target="dev")
+        await queue_runs(app, sr.custom_run(base, "--provider google --levels '[/x]'"), CONFIG_RUN)
+        await wait_until(lambda: len(calls) == 2 and not app._worker_active)
+        await pilot.pause()
+        rows = list(app.query(".run-result"))
+        text = str(rows[0].render())
+        assert "missing [/x]" in text
+        assert "--levels '[/x]'" in text          # the tag shows the args as typed, no "\\["
+        assert "status-running" not in rows[0].classes
+        assert not any("unexpected error" in n for n in notes)
+
+
+@pytest.mark.parametrize("flag", ["--dry-run", "--self-test"])
+def test_custom_destructive_levels_with_a_no_network_flag_destroy_nothing(flag):
+    base = sr.QueuedRun(harness="multiuser-smoke", mode="default", target="dev")
+    run = sr.custom_run(base, f"--provider google --levels 7 {flag}")
+    assert sr._token_destructive_slots_for(run, make_cfg()) == ()
+
+
+def test_plan_queue_never_splits_a_custom_run_but_still_defers_it():
+    base = sr.QueuedRun(harness="multiuser-smoke", mode="default", target="dev")
+    custom = sr.custom_run(base, "--provider google --levels 7,1")
+    planned = sr.plan_queue([custom, _qr("config-smoke")])
+    assert planned == [_qr("config-smoke"), custom]
+
+
+def test_custom_reset_classifies_against_its_own_flags(tmp_path):
+    """--clear-all among the custom args needs its cleared-all line, exactly
+    as the reset modal's flag does."""
+    cfg = make_cfg()
+
+    def fake_execute(argv, env, cwd, line_sink):
+        line_sink("seeded 80 events across 2026-09-07 → 2026-10-05")
+        return 0
+
+    core = make_core(tmp_path, execute=fake_execute, cfg=cfg, probe=make_probe({}))
+    base = sr.QueuedRun(harness="reset-smoke-env", mode="google", target="dev")
+    core.enqueue(sr.custom_run(base, "--provider google --clear-all"))
+    assert core.run_next().outcome.status == "SUSPECT"
+
+
+async def _open_custom_modal(app, pilot, index: int = 0):
+    sl = app.query_one("#harness-list", SelectionList)
+    sl.focus()
+    sl.highlighted = index
+    await pilot.pause()
+    await pilot.press("c")
+    await wait_until(lambda: screen_up(app, sr.CustomRunModal))
+
+
+@pytest.mark.asyncio
+async def test_c_opens_the_custom_run_modal_prefilled_and_enter_queues_it(tmp_path):
+    cfg = make_cfg()
+    calls = []
+
+    def fake_execute(argv, env, cwd, line_sink):
+        calls.append(argv)
+        line_sink("ALL PASS")
+        return 0
+
+    core = make_core(tmp_path, execute=fake_execute, cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke", "regression-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._harness_selection["regression-smoke"] = sr.HarnessSelection(mode="google", levels=("3", "4"))
+        await _open_custom_modal(app, pilot, index=1)
+        field = app.screen.query_one("#custom-args", Input)
+        assert field.value == "--provider google --levels 3,4"
+        field.value = "--provider google --levels 8 --keep-artifacts"
+        field.focus()
+        await pilot.press("enter")
+        await wait_until(lambda: not isinstance(app.screen, sr.CustomRunModal))
+        await wait_until(lambda: calls and not app._worker_active)
+        await pilot.pause()
+        assert calls[0] == ("uv", "run", "bin/regression-smoke.py", "--provider", "google",
+                            "--levels", "8", "--keep-artifacts")
+        rows = list(app.query(".run-result"))
+        assert len(rows) == 1
+        assert "custom: --provider google --levels 8 --keep-artifacts" in str(rows[0].content)
+
+
+@pytest.mark.asyncio
+async def test_custom_run_modal_refuses_a_retarget_and_queues_nothing(tmp_path):
+    cfg = make_cfg()
+    core = make_core(tmp_path, execute=fail_execute, cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["regression-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await _open_custom_modal(app, pilot)
+        field = app.screen.query_one("#custom-args", Input)
+        field.value = "--provider microsoft"
+        field.focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, sr.CustomRunModal)
+        assert "--provider" in str(app.screen.query_one("#custom-error", Static).content)
+        assert core.queue == [] and list(app.query(".run-result")) == []
+        await pilot.press("escape")
+        await wait_until(lambda: not isinstance(app.screen, sr.CustomRunModal))
+        assert core.queue == [] and list(app.query(".run-result")) == []
+
+
+@pytest.mark.asyncio
+async def test_custom_run_modal_presets_edit_the_field(tmp_path):
+    cfg = make_cfg()
+    core = make_core(tmp_path, execute=fail_execute, cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["regression-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await _open_custom_modal(app, pilot)
+        presets = app.screen.query_one("#custom-presets")
+        flags = [p.flag for p in reg.HARNESSES["regression-smoke"].presets]
+        presets.focus()
+        presets.highlighted = flags.index("--keep-artifacts")
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, sr.CustomRunModal)
+        assert app.screen.query_one("#custom-args", Input).value == "--provider google --keep-artifacts"
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_custom_run_keeps_its_custom_tag(tmp_path):
+    cfg = make_cfg()
+    core = make_core(tmp_path, execute=fail_execute, environ=make_environ(cfg), cfg=cfg, probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["multiuser-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        base = sr.QueuedRun(harness="multiuser-smoke", mode="default", target="dev")
+        await queue_runs(app, sr.custom_run(base, "--provider google --levels 1"))
+        await wait_until(lambda: offer_up(app))   # B is not signed in: the drain-end offer
+        row = list(app.query(".run-result"))[0]
+        assert "status-blocked" in row.classes
+        assert "[custom: --provider google --levels 1]" in str(row.content)
+
+
+@pytest.mark.asyncio
+async def test_history_screen_tags_custom_runs(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True)
+    rec = {"ts": "2026-01-01T00:00:00+00:00", "harness": "regression-smoke", "mode": "google",
+           "target": "dev", "status": "PASS", "log_path": None,
+           "custom": True, "custom_args": ["--levels", "8", "--keep-artifacts"]}
+    (state_dir / "runs.jsonl").write_text(json.dumps(rec) + "\n", encoding="utf-8")
+    core = make_core(tmp_path, cfg=make_cfg(), probe=make_probe({}))
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("h")
+        await wait_until(lambda: screen_up(app, sr.HistoryScreen))
+        table = app.screen.query_one("#history-table")
+        row = [str(c) for c in table.get_row_at(0)]
+        assert "custom: --levels 8 --keep-artifacts" in row
+
+if __name__ == "__main__":
+    sys.exit(__import__("pytest").main([__file__, "-v"]))
+
+
+# -- kill switch (K): interrupt the running harness, drop the queue ---------
+
+import signal as _signal
+
+
+class _FakeProc:
+    pid = 4242
+
+
+def test_default_execute_starts_its_own_process_group_and_reports_the_proc(monkeypatch):
+    # Its own session (pgid == pid), so the kill switch can signal the whole
+    # group: `uv run` and the python harness under it alike.
+    seen = {}
+
+    class _Popen:
+        def __init__(self, argv, **kw):
+            seen.update(kw)
+            self.pid = 777
+            self.stdout = iter(["one\n"])
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(sr.subprocess, "Popen", _Popen)
+    got = []
+    lines = []
+    rc = sr.default_execute(["x"], {}, "/", lines.append, on_spawn=got.append)
+    assert rc == 0 and lines == ["one"]
+    assert seen.get("start_new_session") is True
+    assert [p.pid for p in got] == [777]
+
+
+def _blocking_core(tmp_path):
+    cfg = make_cfg()
+    environ = make_environ(cfg)
+    started, release = threading.Event(), threading.Event()
+    holder = {}
+
+    def execute(argv, env, cwd, line_sink):
+        holder["core"].register_process(_FakeProc())
+        started.set()
+        release.wait(timeout=5)
+        line_sink("C1 PASS")
+        return -2  # killed by SIGINT
+    core = make_core(tmp_path, execute=execute, environ=environ, cfg=cfg,
+                     probe=make_probe({environ["A_BEARER"]: cfg.google["a"]}))
+    holder["core"] = core
+    signals = []
+    core.killpg = lambda pid, sig: signals.append((pid, sig))
+    return core, started, release, signals
+
+
+def test_kill_interrupts_then_force_kills_and_drops_the_queue(tmp_path):
+    core, started, release, signals = _blocking_core(tmp_path)
+    core.enqueue(sr.QueuedRun(harness="config-smoke", mode="default", target="dev"))
+    core.enqueue(sr.QueuedRun(harness="config-smoke", mode="default", target="dev"))
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault("c", core.run_next()))
+    t.start()
+    assert started.wait(3)
+    assert core.kill() == "interrupt"
+    assert signals == [(4242, _signal.SIGINT)] and core.queue == []
+    assert core.kill() == "force"
+    assert signals[-1] == (4242, _signal.SIGKILL)
+    release.set()
+    t.join(3)
+    c = out["c"]
+    assert c.outcome.status == "FAIL" and "killed" in c.outcome.detail
+    # The next run starts clean: no kill carried over.
+    assert core.kill() == "idle"
+
+
+def test_kill_with_nothing_running_clears_the_queue_only(tmp_path):
+    core, _started, _release, signals = _blocking_core(tmp_path)
+    core.enqueue(sr.QueuedRun(harness="config-smoke", mode="default", target="dev"))
+    assert core.kill() == "cleared"
+    assert core.queue == [] and signals == []
+    assert core.kill() == "idle"
+
+
+@pytest.mark.asyncio
+async def test_K_kills_the_running_row_and_cancels_the_queued_ones(tmp_path):
+    core, started, release, signals = _blocking_core(tmp_path)
+    app = sr.SmokeRunnerApp(core, harness_names=["config-smoke", "timezone-smoke"])
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        sl = app.query_one("#harness-list", SelectionList)
+        sl.focus()
+        await pilot.press("space")
+        await pilot.press("down")
+        await pilot.press("space")
+        await pilot.press("r")
+        try:
+            await wait_until(lambda: started.is_set(), timeout=3.0)
+            await pilot.pause()
+            await pilot.press("K")
+            await pilot.pause()
+            assert signals == [(4242, _signal.SIGINT)]
+            cancelled = [r for r in app.query(".run-result") if "cancelled" in str(r.render())]
+            assert len(cancelled) == 1
+        finally:
+            release.set()
+            await wait_until(lambda: not app._worker_active)
+        await pilot.pause()
+        texts = [str(r.render()) for r in app.query(".run-result")]
+        assert any("killed" in t for t in texts)

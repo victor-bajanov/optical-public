@@ -5,7 +5,15 @@ import { requireOwner } from "../middleware/owner-gate";
 import { CLOCK_TIME } from "../schema/common";
 import { untrusted } from "../schema/untrusted";
 import { loadBookingPage, saveBookingPage, assertSlugAvailable, SlugError, type BookingPageConfig } from "../db/booking-page";
-import { listBookingsForOwner } from "../db/bookings";
+import { listBookingsForOwner, markCancelled, type BookingRow } from "../db/bookings";
+import { getBookingForOwner } from "../db/booking-release";
+import { writeAudit } from "../db/audit";
+import { getHomeTz } from "../db/users";
+import { formatDateTime } from "../polls/emails";
+import { defaultCalendarProvider } from "../index-providers";
+import type { CalendarProvider } from "../providers/calendar-provider";
+import { handleDelegatedDenial } from "../delegations/access-denied";
+import { log } from "../util/json-log";
 import {
   validateDurations, DurationError, validateHours, HoursError, validateHorizons, HorizonError,
 } from "../booking/slots";
@@ -22,8 +30,8 @@ import { registerConfirmableOp } from "../confirm/registry";
  *  `/book/<slug>/slots` call answered `502 calendar_unavailable`, blaming the
  *  calendar for a config the owner had just saved. */
 const HoursSchema = z.object({
-  days: z.array(z.enum(["sun", "mon", "tue", "wed", "thu", "fri", "sat"])).min(1)
-    .describe("Weekdays on which bookings are offered. At least one; an empty list would offer nothing."),
+  days: z.array(z.enum(["sun", "mon", "tue", "wed", "thu", "fri", "sat"])).min(1).max(7)
+    .describe("Weekdays on which bookings are offered. At least one, at most seven; an empty list would offer nothing."),
   start: z.string().regex(CLOCK_TIME)
     .describe("Local start time, HH:MM (00:00-23:59), in the owner's timezone. Must be before `end`."),
   end: z.string().regex(CLOCK_TIME)
@@ -35,8 +43,8 @@ const HoursSchema = z.object({
 const ConfigSchema = z.object({
   slug: z.string().nullable().describe("Public URL segment: the page lives at /book/<slug>. Null until set."),
   enabled: z.boolean().describe("When false the page 404s, even with a slug set."),
-  durations_minutes: z.array(z.number().int()).describe(
-    "Meeting lengths offered to the booker. Multiples of 15 only (Optical's placement grid); offering 15 switches slot starts to a 15-minute grid, otherwise they are on the half hour.",
+  durations_minutes: z.array(z.number().int()).max(12).describe(
+    "Meeting lengths offered to the booker, at most 12. Multiples of 15 only (Optical's placement grid); offering 15 switches slot starts to a 15-minute grid, otherwise they are on the half hour.",
   ),
   hours: HoursSchema.nullable(),
   buffer_minutes: z.object({
@@ -65,7 +73,7 @@ const ConfigSchema = z.object({
           "Fixed text shown for kind 'custom', which requires it. Every other kind must omit it — for 'phone' and 'in_person' the booker supplies the value at booking time. Max 200 characters. This text is PUBLIC: it renders on the booking page, before any challenge, to anyone holding the slug.",
         ),
       }),
-    ).describe(
+    ).max(4).describe(
       "Meeting types offered, in the order the booker sees them. Absence means not offered, so a page can be call-only. At least one, at most four, no duplicate kinds.",
     ),
   }).describe("How the booked meeting happens. The booker picks from the offered set."),
@@ -113,7 +121,10 @@ const BookingSchema = z.object({
 
 const errs = {
   401: { content: { "application/json": { schema: ErrorResponse } }, description: "Missing/invalid bearer" },
-  403: { content: { "application/json": { schema: ErrorResponse } }, description: "Feature disabled or token carries no subject" },
+  403: {
+    content: { "application/json": { schema: ErrorResponse } },
+    description: "`feature_disabled` (booking pages are off), `insufficient_scope` (a write by a token without scheduler:write), or the token carries no subject.",
+  },
 } as const;
 
 function disabled(c: { env: Env }): boolean {
@@ -326,7 +337,7 @@ registerConfirmableOp(PUBLISH_OP, {
     // The summary the user just approved described the page as it was then;
     // if its public part has moved since, that approval no longer holds.
     if (JSON.stringify(publishedState(current)) !== JSON.stringify(expected)) {
-      return refused("stale", "Your booking page changed after this was requested, so nothing was changed. Ask your assistant again if you still want it.");
+      return refused("stale", "Your booking page changed after this was requested, so nothing was changed. Ask your AI agent again if you still want it.");
     }
     const invalid = await validatePatch(env.DB, owner, patch);
     if (invalid) return refused(invalid.error, `Nothing was changed: ${invalid.detail}.`);
@@ -347,13 +358,160 @@ registerConfirmableOp(PUBLISH_OP, {
   },
 });
 
+// ---- SR-31: the owner cancels a booking ------------------------------------
+
+const CANCEL_OP = "cancelBooking";
+
+const CancelBookingResponse = z.object({
+  id: z.string().describe("Booking id."),
+  status: z.literal("cancelled").describe("Always `cancelled`: the booking no longer blocks its slot."),
+  event_deleted: z.boolean().describe(
+    "True when this call deleted the calendar event and cancelled the booking (the booker is sent the calendar's cancellation). False when the booking was already cancelled, or a concurrent cancel closed it first.",
+  ),
+}).describe("The cancelled booking.");
+
+type CancelError = { kind: "error"; status: 404 | 409 | 502; error: string; detail: string };
+type CancelDone = { kind: "done"; id: string; eventDeleted: boolean };
+type CancelOutcome<R> = CancelDone | CancelError | { kind: "stopped"; value: R };
+
+const cancelError = (status: CancelError["status"], error: string, detail: string): CancelError =>
+  ({ kind: "error", status, error, detail });
+
+/** Cancel one of `owner`'s bookings: delete its calendar event (the provider
+ *  sends the booker its cancellation), then mark the row cancelled so the
+ *  slot is offered again. Shared by the handler and the agent-confirm replay.
+ *
+ *  Refusals, before anything is touched: no row, another owner's, or a
+ *  `failed` one (the list omits those, so from the API they do not exist) →
+ *  404; a row still `reserving` → 409 (its claim is between INSERT and the
+ *  event write, and confirmBooking has no status CAS, so a cancel here could
+ *  be overwritten); a poll's booking → 409 (that meeting belongs to the poll).
+ *  An already cancelled row answers done with `eventDeleted: false`, so a
+ *  retried cancel never fails. `checkpoint` runs on a cancellable row before
+ *  any write: the handler defers there for an agent-confirm client, the
+ *  replay checks the row is still the one the user approved.
+ *
+ *  Delete BEFORE the CAS, as the decline sweep does: a crash in between
+ *  leaves a confirmed row whose event is gone, which the webhook's delete
+ *  signal (stampGoneEvents) then releases; the reverse order could leave a
+ *  live event for a cancelled row. A delegated access denial is re-verified
+ *  (409 delegation_access_lost when the access is really gone); any other
+ *  provider failure is 502 with the row untouched, so the owner retries. */
+async function cancelBookingCore<R>(
+  env: Env,
+  owner: string,
+  id: string,
+  io: { actor?: string; calendar?: CalendarProvider; now?: Date; checkpoint?: (row: BookingRow) => Promise<R | null> },
+): Promise<CancelOutcome<R>> {
+  const row = await getBookingForOwner(env.DB, owner, id);
+  if (!row || row.status === "failed") return cancelError(404, "booking_not_found", "No booking with that id.");
+  if (row.status === "cancelled") return { kind: "done", id: row.id, eventDeleted: false };
+  if (row.status === "reserving") {
+    return cancelError(409, "booking_in_progress", "This booking is still being made; try again in a minute.");
+  }
+  if (row.poll_id !== null) {
+    return cancelError(409, "poll_booking", "This booking was made by a meeting poll; cancel the meeting in your calendar instead.");
+  }
+
+  const stop = io.checkpoint ? await io.checkpoint(row) : null;
+  if (stop !== null) return { kind: "stopped", value: stop };
+
+  let eventDeleted = false;
+  if (row.google_event_id) {
+    try {
+      const cal = io.calendar ?? await defaultCalendarProvider(env, owner, undefined, { actor: io.actor });
+      await cal.deleteEvent(row.google_event_id, { notifyAttendees: true });
+      eventDeleted = true;
+    } catch (err) {
+      if ((await handleDelegatedDenial(env, err)) === "lost") {
+        return cancelError(409, "delegation_access_lost", "Access to this calendar has been withdrawn.");
+      }
+      console.error("booking_cancel_delete_failed", { bookingId: row.id, error: err instanceof Error ? err.name : "unknown" });
+      return cancelError(502, "calendar_write_failed", "The calendar event could not be deleted; nothing was changed. Try again.");
+    }
+  }
+  // A lost CAS means something else (a concurrent cancel, the decline
+  // sweep) closed the row meanwhile: the booking is cancelled either way, but
+  // that winner owns the record of it, so this call neither audits nor
+  // reports the delete as its own (the provider treats a repeat delete of a
+  // gone event as success, so both callers reach here).
+  const won = await markCancelled(env.DB, row.id, (io.now ?? new Date()).toISOString());
+  if (!won) return { kind: "done", id: row.id, eventDeleted: false };
+  await writeAudit(env.DB, {
+    subject: owner, actor: io.actor ?? owner, action: "booking_cancelled", table_name: "bookings", source: "api",
+  });
+  log("booking_cancelled", { bookingId: row.id, eventDeleted, actedFor: io.actor !== undefined && io.actor !== owner });
+  return { kind: "done", id: row.id, eventDeleted };
+}
+
+const CancelSummary = z.object({
+  booker_name: z.string(),
+  when: z.string(),
+  duration_minutes: z.number().int(),
+  location_kind: z.string().nullable(),
+});
+type CancelSummary = z.infer<typeof CancelSummary>;
+
+const CANCEL_LOCATION_LABEL: Record<string, string> = {
+  meet: "Google Meet video call",
+  phone: "Phone call",
+  in_person: "In person",
+  custom: "As shown on your booking page",
+};
+
+async function cancelSummary(env: Env, owner: string, row: BookingRow): Promise<CancelSummary> {
+  const tz = await getHomeTz(env.DB, owner, env.SCHEDULER_TZ);
+  return {
+    booker_name: row.booker_name,
+    when: `${formatDateTime(row.start_utc, tz)} (${tz})`,
+    duration_minutes: row.duration_minutes,
+    location_kind: row.location_kind,
+  };
+}
+
+registerConfirmableOp(CANCEL_OP, {
+  label: "Cancel a booking",
+  payloadSchema: z.object({
+    bookingId: z.string(),
+    expected: z.object({ google_event_id: z.string().nullable(), start_utc: z.string() }),
+  }),
+  summarySchema: CancelSummary,
+  render: (s) => ({
+    heading: "Cancel this booking",
+    text: [
+      { label: "Booked by", value: s.booker_name },
+      { label: "When", value: s.when },
+      { label: "Length", value: `${s.duration_minutes} minutes` },
+      ...(s.location_kind ? [{ label: "How", value: CANCEL_LOCATION_LABEL[s.location_kind] ?? s.location_kind }] : []),
+    ],
+    notes: ["The booker is sent a cancellation by your calendar; the slot is offered again."],
+  }),
+  replay: async (env, owner, { bookingId, expected }, deps) => {
+    if (env.BOOKING_PAGE_ENABLED !== "true") {
+      return refused("feature_disabled", "Booking pages are turned off on this service, so nothing was changed.");
+    }
+    const stale = refused("stale", "This booking changed after the cancellation was requested, so nothing was changed. Ask your AI agent again if you still want it cancelled.");
+    const before = await getBookingForOwner(env.DB, owner, bookingId);
+    if (!before || before.status !== "confirmed") return stale;
+    const r = await cancelBookingCore(env, owner, bookingId, {
+      actor: deps.actorSubject,
+      calendar: deps.calendarProvider,
+      checkpoint: async (row) =>
+        row.google_event_id !== expected.google_event_id || row.start_utc !== expected.start_utc ? stale : null,
+    });
+    if (r.kind === "stopped") return r.value;
+    if (r.kind === "error") return refused(r.error, `Nothing was changed: ${r.detail}`);
+    return { ok: true, message: "The booking was cancelled; the booker has been sent the calendar's cancellation." };
+  },
+});
+
 export function mountBookingPageRoutes(app: OpenAPIHono<{ Bindings: Env; Variables: AppVariables }>) {
   // Auth and the feature flag must be checked before @hono/zod-openapi's
   // built-in body/query validator (which runs ahead of the route handler),
   // otherwise a disabled-flag or unauthenticated request with an invalid body
   // gets a 400 instead of the 401/403 it should — the caller can't distinguish
-  // "malformed" from "not allowed to be here at all". Both paths are exact:
-  // neither route has sub-paths.
+  // "malformed" from "not allowed to be here at all". Hono's exact `use`
+  // does not cover sub-paths, so /bookings/* (cancelBooking) is gated too.
   const gate = async (c: Parameters<typeof requireOwner>[0], next: () => Promise<void>) => {
     const owner = await requireOwner(c);
     if (owner instanceof Response) return owner;
@@ -363,6 +521,7 @@ export function mountBookingPageRoutes(app: OpenAPIHono<{ Bindings: Env; Variabl
   };
   app.use("/booking-page", gate);
   app.use("/bookings", gate);
+  app.use("/bookings/*", gate);
 
   const get = createRoute({
     method: "get", path: "/booking-page", operationId: "getBookingPage", tags: ["booking"],
@@ -444,7 +603,9 @@ export function mountBookingPageRoutes(app: OpenAPIHono<{ Bindings: Env; Variabl
       "confirmed, AND cancelled rows (released reservations are still omitted). This is NOT the " +
       "slot-blocking set: a cancelled booking's slot is already available again. A booking is " +
       "auto-cancelled when its sole attendee declines the calendar invite and doesn't undo that " +
-      "within a short grace period; see CLAUDE.md's \"decline auto-cancel\" note.",
+      "within a short grace period; see CLAUDE.md's \"decline auto-cancel\" note. A booking whose " +
+      "calendar event you delete by hand is released the same way, within about 15 minutes; " +
+      "cancelBooking releases one at once.",
     security: [{ BearerAuth: [] }],
     request: {
       // Validated here rather than in the handler: both reach
@@ -484,5 +645,62 @@ export function mountBookingPageRoutes(app: OpenAPIHono<{ Bindings: Env; Variabl
         poll_id: r.poll_id,
       })),
     }, 200);
+  });
+
+  const cancelRoute = createRoute({
+    method: "post", path: "/bookings/{id}/cancel", operationId: CANCEL_OP, tags: ["booking"],
+    summary: "Cancel a booking",
+    description:
+      "Cancels one of your bookings: deletes its calendar event, so the booker is sent your calendar's " +
+      "own cancellation (Optical sends no mail of its own), and marks the booking cancelled. The slot is " +
+      "offered again at once (the public page's slot cache may show it busy for up to 60 seconds). " +
+      "Cancelling an already cancelled booking succeeds with `event_deleted: false`. A booking still " +
+      "being made, or one made by a meeting poll, cannot be cancelled here (409). If the calendar delete " +
+      "fails, nothing changes (502) and you can retry. Under act-as the delete uses the acting delegate's " +
+      "own access to the calendar. Agent-confirm clients (AGENT_CONFIRM_CLIENT_IDS) cannot cancel on their " +
+      "own: after the checks above, nothing is deleted and the user is emailed a link showing the booker, " +
+      "time and length; the cancel runs only if they confirm within 24 hours and the booking is still " +
+      "confirmed at the same time with the same event.",
+    security: [{ BearerAuth: [] }],
+    request: { params: z.object({ id: z.string().describe("Booking id, from listBookings.") }) },
+    responses: {
+      200: { description: "Booking cancelled.", content: { "application/json": { schema: CancelBookingResponse } } },
+      ...confirmationResponses,
+      404: {
+        description: "`booking_not_found`: no booking of yours has that id.",
+        content: { "application/json": { schema: ErrorResponse } },
+      },
+      409: {
+        description:
+          "`booking_in_progress` (the booking is still being made), `poll_booking` (made by a meeting poll; " +
+          "cancel the meeting in your calendar), or `delegation_access_lost` (act-as: the delegate's access " +
+          "to the calendar is gone).",
+        content: { "application/json": { schema: ErrorResponse } },
+      },
+      502: {
+        description: "`calendar_write_failed`: the calendar event could not be deleted; the booking is unchanged.",
+        content: { "application/json": { schema: ErrorResponse } },
+      },
+      ...errs,
+    },
+  });
+  app.openapi(cancelRoute, async (c) => {
+    const owner = c.var.ownerSubject!; // set by the scoped requireOwner gate above
+    const { id } = c.req.valid("param");
+    const gated = confirmationRequired(c);
+    const r = await cancelBookingCore<Response>(c.env, owner, id, {
+      actor: c.var.actorSubject,
+      calendar: c.var.calendarProvider,
+      checkpoint: gated
+        ? async (row) => deferForConfirmation(c, {
+          op: CANCEL_OP,
+          payload: { bookingId: row.id, expected: { google_event_id: row.google_event_id, start_utc: row.start_utc } },
+          summary: await cancelSummary(c.env, owner, row),
+        })
+        : undefined,
+    });
+    if (r.kind === "stopped") return r.value as never;
+    if (r.kind === "error") return c.json({ error: r.error, detail: r.detail }, r.status);
+    return c.json({ id: r.id, status: "cancelled" as const, event_deleted: r.eventDeleted }, 200);
   });
 }

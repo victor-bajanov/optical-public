@@ -97,7 +97,7 @@ beforeEach(async () => {
   await env.DB.prepare("INSERT INTO users (subject, role, is_active, created_at) VALUES (?,?,?,?)")
     .bind(OWNER, "member", 1, "2026-01-01T00:00:00Z").run();
   await env.DB.prepare(
-    "INSERT INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler.write', NULL, NULL, NULL, ?)",
+    "INSERT INTO oauth_tokens (hashed_token, client_id, scopes, expires_at, refresh_of, revoked_at, subject) VALUES (?, 'test-client', 'scheduler:read scheduler:write', NULL, NULL, NULL, ?)",
   ).bind(await hashToken("status-anchor", env.TOKEN_HASH_PEPPER), OWNER).run();
 });
 

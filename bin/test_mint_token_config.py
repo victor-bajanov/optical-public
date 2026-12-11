@@ -74,10 +74,22 @@ def design_cfg(tmp_path):
 
 
 def test_target_urls_match_the_registry():
+    # The live targets only: the registry's `local` target is the runner's
+    # (bin/local-smoke.py mints the fake cast headlessly), never a browser
+    # mint's.
     registry = _load("_smoke_registry", "_smoke_registry.py")
     assert mint.TARGET_URLS == {
-        name: t.scheduler_url for name, t in registry.TARGETS.items()
+        name: t.scheduler_url for name, t in registry.TARGETS.items() if name != registry.LOCAL_TARGET
     }
+
+
+def test_a_local_config_target_needs_an_explicit_url():
+    """The runner persists `t` to config.toml, so target = "local" can reach
+    mint-token: it refuses rather than guess a stack's port."""
+    cfg = mint._smoke_identity.RunnerConfig(target="local")
+    with pytest.raises(ValueError, match="'local'"):
+        mint.resolve_url(None, cfg, {})
+    assert mint.resolve_url("http://127.0.0.1:20800", cfg, {}) == "http://127.0.0.1:20800"
 
 
 def test_prod_is_not_a_target_name():
@@ -251,7 +263,7 @@ def test_expected_email_blank_values_count_as_absent():
 
 
 # =============================================================================
-# whoami_matches — same semantics as mu-smoke-login's wrong-account guard
+# whoami_matches — case-insensitive, and an empty email never matches
 # =============================================================================
 
 

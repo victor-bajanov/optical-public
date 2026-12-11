@@ -1,0 +1,15 @@
+-- 0049_calendar_sync_credential_subject.sql — delegated access (plan 2026-11-01 §4.1, §4.6).
+--
+-- The subject whose IdP grant armed this row's push channel and owns its sync
+-- token. NULL means the owner itself, which is every row before 0049. Under a
+-- delegated route it is the delegate whose credential reaches the principal's
+-- calendar; a stop must use this credential, and a credential change rotates
+-- the channel and nulls next_sync_token.
+--
+-- Load-bearing: getCalendarSync and getCalendarSyncByChannelId select it, so
+-- every Google push and Graph notification lookup, every resolve's and
+-- webhook replan's sync-token read, offboard, the renewal sweep, sign-in
+-- subscribe, subscribeWebhook and /admin/stop-channel read it; the channel
+-- CAS writes it; and under DELEGATION_ENABLED the credential route and the
+-- resolve coordinator read it too. Deploying ahead of this migration fails all of them.
+ALTER TABLE calendar_sync ADD COLUMN credential_subject TEXT;

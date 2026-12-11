@@ -210,6 +210,20 @@ describe("MicrosoftCalendarProvider write paths", () => {
     // no sendUpdates analogue — Graph auto-notifies; the flag must be a no-op, not an error
   });
 
+  it("a meeting move (commit, group moves G9) PATCHes the time only: attendees and optical_find survive", async () => {
+    const fetchFn = vi.fn().mockResolvedValueOnce(json({ id: "e1" }));
+    await provider(fetchFn).updateEvent("e1", { start: "2026-07-07T13:00:00.000Z", end: "2026-07-07T14:00:00.000Z" }, { notifyAttendees: true });
+    // One PATCH, no categories read; Graph PATCH keeps every property the body
+    // omits (attendees, singleValueExtendedProperties incl. optical_find).
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    const [, init] = fetchFn.mock.calls[0]!;
+    expect(init.method).toBe("PATCH");
+    expect(JSON.parse(init.body as string)).toEqual({
+      start: { dateTime: "2026-07-07T13:00:00.000Z", timeZone: "UTC" },
+      end: { dateTime: "2026-07-07T14:00:00.000Z", timeZone: "UTC" },
+    });
+  });
+
   it("clearing colorId read-merges: removes only the done marker, keeps other categories", async () => {
     const fetchFn = vi.fn()
       .mockResolvedValueOnce(json({ categories: ["Client X", OPTICAL_DONE_CATEGORY] }))
@@ -636,7 +650,7 @@ describe("MicrosoftCalendarProvider partial response ($select)", () => {
     expect(GRAPH_EVENT_SELECT.split(",").sort()).toEqual(
       [
         "id", "subject", "start", "end", "showAs", "isCancelled", "isAllDay",
-        "isOrganizer", "organizer", "attendees", "categories",
+        "isOrganizer", "organizer", "attendees", "categories", "sensitivity", "iCalUId",
       ].sort(),
     );
   });
@@ -688,5 +702,141 @@ describe("MicrosoftCalendarProvider partial response ($select)", () => {
       const selected = await provider(selectingGraphFake(ev, true)).getEvent("full-1");
       expect(selected).toEqual(full);
     }
+  });
+});
+
+// Delegated Microsoft sync (live probe, 2026-11-03): Graph lets a delegate
+// START a calendarView/delta on another user's calendar (/users/{oid}) but
+// answers 403 ErrorAccessDenied when the delegate RESUMES the deltaLink it
+// got back. A delegated provider therefore never opens a delta: its sync
+// token is a `modified-since:<ISO>` marker, and an incremental read is a
+// plain calendarView over the delta's wide horizon filtered client-side on
+// lastModifiedDateTime. The own (/me) provider keeps delta, unchanged.
+describe("MicrosoftCalendarProvider delegated sync: modified-since, never delta", () => {
+  const GRAPH = "https://graph.microsoft.com/v1.0";
+  const P = "/users/0000-oid";
+  const NOW = "2026-07-10T00:00:00.000Z";
+  const now = () => new Date(NOW);
+  const delegatedProvider = (fetchFn: ReturnType<typeof vi.fn>) =>
+    new MicrosoftCalendarProvider({
+      getAccessToken: async () => "tok", fetch: fetchFn as unknown as typeof fetch, now,
+      userPath: P, delegated: true,
+    });
+  const urlsOf = (fetchFn: ReturnType<typeof vi.fn>) => fetchFn.mock.calls.map((c) => String(c[0]));
+
+  it("fetchEventsInWindow reads a plain calendarView, never a delta URL, and returns a modified-since marker", async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(json({ value: [graphEvent("e1")], "@odata.nextLink": `${GRAPH}${P}/calendarView?page=2` }))
+      .mockResolvedValueOnce(json({ value: [graphEvent("e2"), graphEvent("free1", { showAs: "free" })] }));
+    const r = await delegatedProvider(fetchFn).fetchEventsInWindow("2026-07-06T00:00:00Z", "2026-07-13T00:00:00Z");
+    expect(r.events.map((e) => e.id)).toEqual(["e1", "e2"]);
+    expect(r.nextSyncToken).toBe(`modified-since:${NOW}`);
+    const urls = urlsOf(fetchFn);
+    for (const u of urls) expect(u).not.toContain("/delta");
+    const first = new URL(urls[0]!);
+    expect(first.pathname).toBe("/v1.0/users/0000-oid/calendarView");
+    expect(first.searchParams.get("startDateTime")).toBe("2026-07-06T00:00:00.000Z");
+    expect(first.searchParams.get("endDateTime")).toBe("2026-07-13T00:00:00.000Z");
+    expect(first.searchParams.get("$expand")).toContain(graphPropId("scheduler_chunk_id"));
+    expect(urls[1]).toBe(`${GRAPH}${P}/calendarView?page=2`); // nextLink followed verbatim
+    const headers = new Headers((fetchFn.mock.calls[0]![1] as RequestInit).headers);
+    expect(headers.get("Prefer")).toContain('IdType="ImmutableId"');
+  });
+
+  it("fetchIncrementalChanges with a marker returns only events modified since (minus 2 min skew) and a new marker", async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(json({
+        value: [
+          graphEvent("old", { lastModifiedDateTime: "2026-07-09T11:00:00Z" }),
+          graphEvent("within-skew", { lastModifiedDateTime: "2026-07-09T11:58:30.1234567Z" }),
+          graphEvent("just-outside-skew", { lastModifiedDateTime: "2026-07-09T11:57:59.9990000Z" }),
+        ],
+        "@odata.nextLink": `${GRAPH}${P}/calendarView?page=2`,
+      }))
+      .mockResolvedValueOnce(json({
+        value: [
+          graphEvent("new", { lastModifiedDateTime: "2026-07-09T18:00:00.0000000Z" }),
+          graphEvent("no-stamp"),
+          graphEvent("new-free", { showAs: "free", lastModifiedDateTime: "2026-07-09T18:00:00Z" }),
+          graphEvent("new-cancelled", { isCancelled: true, lastModifiedDateTime: "2026-07-09T18:00:00Z" }),
+          graphEvent("old-cancelled", { isCancelled: true, lastModifiedDateTime: "2026-07-01T18:00:00Z" }),
+        ],
+      }));
+    const r = await delegatedProvider(fetchFn).fetchIncrementalChanges("modified-since:2026-07-09T12:00:00.000Z");
+    expect(r.syncTokenInvalidated).toBe(false);
+    expect(r.nextSyncToken).toBe(`modified-since:${NOW}`);
+    expect(r.changes.map((c) => (c.kind === "upsert" ? `upsert:${c.event.id}` : `delete:${c.eventId}`))).toEqual([
+      "upsert:within-skew",
+      "upsert:new",
+      "upsert:no-stamp", // no lastModifiedDateTime: reported, never silently lost
+      "delete:new-cancelled",
+    ]);
+    const urls = urlsOf(fetchFn);
+    for (const u of urls) expect(u).not.toContain("/delta");
+    const first = new URL(urls[0]!);
+    expect(first.pathname).toBe("/v1.0/users/0000-oid/calendarView");
+    // The delta's wide horizon: [now-28d, now+365d].
+    expect(first.searchParams.get("startDateTime")).toBe("2026-06-12T00:00:00.000Z");
+    expect(first.searchParams.get("endDateTime")).toBe("2027-07-10T00:00:00.000Z");
+    expect(first.searchParams.get("$select")!.split(",")).toContain("lastModifiedDateTime");
+    expect(first.searchParams.get("$expand")).toContain(graphPropId("scheduler_chunk_id"));
+    expect(urls[1]).toBe(`${GRAPH}${P}/calendarView?page=2`);
+  });
+
+  it("an incremental read actually requests lastModifiedDateTime: under an honoured $select an old event stays out", async () => {
+    const old = { ...FULL_GRAPH_EVENT, lastModifiedDateTime: "2026-07-01T00:00:00Z" };
+    const fetchFn = selectingGraphFake(old, true);
+    const r = await delegatedProvider(fetchFn).fetchIncrementalChanges("modified-since:2026-07-09T12:00:00.000Z");
+    expect(r.changes).toEqual([]);
+  });
+
+  it.each([
+    ["a legacy /users deltaLink", `${GRAPH}${P}/calendarView/delta?$deltatoken=x`],
+    ["a legacy /me deltaLink", `${GRAPH}/me/calendarView/delta?$deltatoken=x`],
+    ["an unparseable marker", "modified-since:not-a-date"],
+    ["garbage", "tok-old"],
+  ])("fetchIncrementalChanges with %s invalidates without fetching", async (_n, token) => {
+    const fetchFn = vi.fn();
+    const r = await delegatedProvider(fetchFn).fetchIncrementalChanges(token);
+    expect(r).toEqual({ changes: [], nextSyncToken: "", syncTokenInvalidated: true });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it("the own (/me) provider still opens a delta and resumes its deltaLink, unchanged", async () => {
+    const fetchFn = vi.fn()
+      .mockResolvedValueOnce(json({ value: [], "@odata.deltaLink": `${GRAPH}/me/calendarView/delta?$deltatoken=a` }))
+      .mockResolvedValueOnce(json({ value: [graphEvent("e1")], "@odata.deltaLink": `${GRAPH}/me/calendarView/delta?$deltatoken=b` }));
+    const p = provider(fetchFn, now);
+    const full = await p.fetchEventsInWindow("2026-07-06T00:00:00Z", "2026-07-13T00:00:00Z");
+    expect(full.nextSyncToken).toBe(`${GRAPH}/me/calendarView/delta?$deltatoken=a`);
+    expect(urlsOf(fetchFn)[0]).toContain("/me/calendarView/delta?");
+    const inc = await p.fetchIncrementalChanges(full.nextSyncToken);
+    expect(urlsOf(fetchFn)[1]).toBe(`${GRAPH}/me/calendarView/delta?$deltatoken=a`);
+    expect(inc.nextSyncToken).toBe(`${GRAPH}/me/calendarView/delta?$deltatoken=b`);
+    expect(inc.changes).toHaveLength(1);
+  });
+
+  it("the own (/me) provider handed a modified-since marker invalidates it without fetching", async () => {
+    const fetchFn = vi.fn();
+    const r = await provider(fetchFn, now).fetchIncrementalChanges("modified-since:2026-07-09T12:00:00.000Z");
+    expect(r).toEqual({ changes: [], nextSyncToken: "", syncTokenInvalidated: true });
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+});
+
+describe("MicrosoftCalendarProvider queryFreeBusy: a whole-request failure says whether it is retryable", () => {
+  const win = { start: "2026-07-06T00:00:00Z", end: "2026-07-13T00:00:00Z" };
+
+  it.each([503, 500, 429])("%i -> retryable (says nothing about visibility)", async (status) => {
+    const fetchFn = vi.fn().mockResolvedValueOnce(new Response("busy", { status }));
+    const out = await provider(fetchFn).queryFreeBusy(["a@x.com", "b@x.com"], win);
+    expect(out.get("a@x.com")).toStrictEqual({ error: `freebusy_http_${status}`, retryable: true });
+    expect(out.get("b@x.com")).toStrictEqual({ error: `freebusy_http_${status}`, retryable: true });
+  });
+
+  it.each([403, 404, 400])("%i -> not retryable", async (status) => {
+    const fetchFn = vi.fn().mockResolvedValueOnce(new Response("no", { status }));
+    const out = await provider(fetchFn).queryFreeBusy(["a@x.com"], win);
+    expect(out.get("a@x.com")).toStrictEqual({ error: `freebusy_http_${status}` });
   });
 });

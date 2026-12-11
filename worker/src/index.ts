@@ -3,6 +3,9 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Env } from "./env";
 import { runSubsolve } from "./engine/fanout";
 import type { SubsolveRequest, SubsolveResult } from "./engine/types";
+import { leafLimitsFor } from "./meeting-find/config";
+import { servePersonLeaf } from "./meeting-placement/leaf-rpc";
+import type { PersonLeafRequest, PersonPricing } from "./meeting-placement/leaf-runner";
 import { oauthProviderApp, handleAuthCallback } from "./auth/oauth-provider";
 import {
   defaultCalendarProvider,
@@ -53,6 +56,19 @@ export { ResolveCoordinator } from "./durable-objects/resolve-coordinator";
 export class EngineRpc extends WorkerEntrypoint<Env> {
   async subsolve(request: SubsolveRequest): Promise<SubsolveResult> {
     return runSubsolve(request);
+  }
+
+  /** Card M14: the meeting find's per-person leaf (meeting-placement/leaf-
+   *  rpc.ts servePersonLeaf). One person, all K candidates, one call. Fails
+   *  closed unless MEETING_FIND_ENABLED and MEETING_FIND_FANOUT are both
+   *  "true"; before any read it refuses a person who isn't an active party
+   *  and a window that is empty or longer than 14 days, and it clamps the
+   *  wire budget to this deployment's (leafLimitsFor). The leaf prepares the
+   *  person's weeks itself with this invocation's own env (prepared problems
+   *  on the request are ignored) and returns only numbers, counts, slot
+   *  instants and `certified`. */
+  async pricePerson(leaf: PersonLeafRequest): Promise<PersonPricing> {
+    return servePersonLeaf(this.env, leaf, leafLimitsFor(this.env));
   }
 }
 

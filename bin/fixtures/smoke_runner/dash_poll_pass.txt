@@ -1,25 +1,119 @@
-P1 PASS — poll poll_abc123 created
-P2 PASS — both invitees registered, unresponded (email CONTENT not verified — see KNOWN GAP)
-P3 PASS — invitee A painted ['2026-09-03T09:00'], aggregate carries freeWho/ifNeededWho
-P4 PASS — invitee B painted the same cells ['2026-09-03T09:00'] (overlapping)
-P5 PASS — poll booked, event evt_555 carries both non-hidden attendees + optical_poll_id, bookings row confirmed
-P6 PASS — imported task task_777 is pinned_at='2026-09-03T09:00', context=meeting
-P7 PASS — cancel on the booked poll correctly refused (409 invalid_status)
-NUDGE-send PASS — nudged 'nudge@example.com' on open poll poll_nudge1
+P1 PASS — ok
+P2 PASS — ok
+P3 PASS — ok
+P3-mail PASS — mail checked: 1 message, subject and body as expected
+P4 PASS — ok
+P4-mail PASS — mail checked: 1 message, subject and body as expected
+P5 PASS — ok
+P5-mail PASS — mail checked: 1 message, subject and body as expected
+P6 PASS — ok
+P7 PASS — ok
+STATUS PASS — ok
+STATUS-link PASS — ok
+NUDGE-send PASS — ok
+NUDGE-same-link PASS — ok
+NUDGE-resolve PASS — ok
+NUDGE-renudge PASS — ok
+NUDGE-cancel PASS — ok
+NUDGE-cancel-mail PASS — mail checked: 1 message, subject and body as expected
+UNHAPPY PASS — ok
+UNHAPPY-mail PASS — mail checked: 1 message, subject and body as expected
+UNHAPPY-escalated PASS — ok
+UNHAPPY2a PASS — ok
+UNHAPPY2b PASS — ok
+UNHAPPY2b-mail PASS — mail checked: 1 message, subject and body as expected
+UNHAPPY2c PASS — ok
+UNHAPPY2d PASS — ok
+UNHAPPY-cancel PASS — ok
+HIDDEN-peer PASS — ok
+HIDDEN PASS — ok
+HIDDEN-notice-mail PASS — mail checked: 1 message, subject and body as expected
+HIDDEN-organiser-mail PASS — mail checked: 1 message, subject and body as expected
+HIDDEN-cancel PASS — ok
+GUESTWAIT-create PASS — ok
+GUESTWAIT PASS — ok
+GUESTWAIT-lift PASS — ok
+GUESTWAIT-cancel PASS — ok
+BOOKBEST PASS — ok
+BOOKBEST-book PASS — ok
+BOOKBEST-mail PASS — mail checked: 1 message, subject and body as expected
+BOOKBEST-zero PASS — ok
+BOOKBEST-zero-cancel PASS — ok
+BOOKBEST-zero-cancel-mail PASS — mail checked: 1 message, subject and body as expected
+EDIT-create PASS — ok
+EDIT-patch PASS — ok
+EDIT-remove PASS — ok
+EDIT-roster PASS — ok
+EDIT-mail PASS — mail checked: 1 message, subject and body as expected
+EDIT-book PASS — ok
+EDIT-cancel PASS — ok
+EDIT-deadline PASS — ok
+EDIT-deadline-mail PASS — mail checked: 1 message, subject and body as expected
+EDIT-resolve-slim-extend PASS — ok
+EDIT-resolve-slim-drop PASS — ok
+EDIT-deadline-cancel PASS — ok
+EDIT-deadline-cancel-mail PASS — mail checked: 1 message, subject and body as expected
 
 CLEANUP — cleaned:
   - calendar event evt_555 deleted
-  - 3 poll row(s) + cascaded poll_invitees/poll_responses/bookings wiped from D1
+  - 7 poll row(s) + cascaded poll_invitees/poll_responses/bookings wiped from D1 (re-read: 0 left)
 CLEANUP — NOT cleaned:
 
 === SUMMARY ===
-PASS  P1  poll poll_abc123 created
-PASS  P2  both invitees registered, unresponded (email CONTENT not verified — see KNOWN GAP)
-PASS  P3  invitee A painted ['2026-09-03T09:00'], aggregate carries freeWho/ifNeededWho
-PASS  P4  invitee B painted the same cells ['2026-09-03T09:00'] (overlapping)
-PASS  P5  poll booked, event evt_555 carries both non-hidden attendees + optical_poll_id, bookings row confirmed
-PASS  P6  imported task task_777 is pinned_at='2026-09-03T09:00', context=meeting
-PASS  P7  cancel on the booked poll correctly refused (409 invalid_status)
-PASS  NUDGE-send  nudged 'nudge@example.com' on open poll poll_nudge1
+PASS  P1  ok
+PASS  P2  ok
+PASS  P3  ok
+PASS  P3-mail  mail checked: 1 message, subject and body as expected
+PASS  P4  ok
+PASS  P4-mail  mail checked: 1 message, subject and body as expected
+PASS  P5  ok
+PASS  P5-mail  mail checked: 1 message, subject and body as expected
+PASS  P6  ok
+PASS  P7  ok
+PASS  STATUS  ok
+PASS  STATUS-link  ok
+PASS  NUDGE-send  ok
+PASS  NUDGE-same-link  ok
+PASS  NUDGE-resolve  ok
+PASS  NUDGE-renudge  ok
+PASS  NUDGE-cancel  ok
+PASS  NUDGE-cancel-mail  mail checked: 1 message, subject and body as expected
+PASS  UNHAPPY  ok
+PASS  UNHAPPY-mail  mail checked: 1 message, subject and body as expected
+PASS  UNHAPPY-escalated  ok
+PASS  UNHAPPY2a  ok
+PASS  UNHAPPY2b  ok
+PASS  UNHAPPY2b-mail  mail checked: 1 message, subject and body as expected
+PASS  UNHAPPY2c  ok
+PASS  UNHAPPY2d  ok
+PASS  UNHAPPY-cancel  ok
+PASS  HIDDEN-peer  ok
+PASS  HIDDEN  ok
+PASS  HIDDEN-notice-mail  mail checked: 1 message, subject and body as expected
+PASS  HIDDEN-organiser-mail  mail checked: 1 message, subject and body as expected
+PASS  HIDDEN-cancel  ok
+PASS  GUESTWAIT-create  ok
+PASS  GUESTWAIT  ok
+PASS  GUESTWAIT-lift  ok
+PASS  GUESTWAIT-cancel  ok
+PASS  BOOKBEST  ok
+PASS  BOOKBEST-book  ok
+PASS  BOOKBEST-mail  mail checked: 1 message, subject and body as expected
+PASS  BOOKBEST-zero  ok
+PASS  BOOKBEST-zero-cancel  ok
+PASS  BOOKBEST-zero-cancel-mail  mail checked: 1 message, subject and body as expected
+PASS  EDIT-create  ok
+PASS  EDIT-patch  ok
+PASS  EDIT-remove  ok
+PASS  EDIT-roster  ok
+PASS  EDIT-mail  mail checked: 1 message, subject and body as expected
+PASS  EDIT-book  ok
+PASS  EDIT-cancel  ok
+PASS  EDIT-deadline  ok
+PASS  EDIT-deadline-mail  mail checked: 1 message, subject and body as expected
+PASS  EDIT-resolve-slim-extend  ok
+PASS  EDIT-resolve-slim-drop  ok
+PASS  EDIT-deadline-cancel  ok
+PASS  EDIT-deadline-cancel-mail  mail checked: 1 message, subject and body as expected
 
 ALL PASS

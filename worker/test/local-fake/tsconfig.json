@@ -1,0 +1,13 @@
+{
+  // The provider contract tests' own project, checked by `npm run typecheck`
+  // after the main one. It maps "calendar-mocks" to the typed slice in
+  // calendar-mocks.d.ts (the file says why). The mapping lives here, not in
+  // worker/tsconfig.json, because tsx honours `paths` too and would hand the
+  // launcher (worker/local/*.mjs) the shim instead of the package.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "paths": { "calendar-mocks": ["./calendar-mocks.d.ts"] }
+  },
+  "include": ["./**/*.ts"],
+  "exclude": []
+}

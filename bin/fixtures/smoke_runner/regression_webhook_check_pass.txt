@@ -1,0 +1,3 @@
+active account: a@example.com  home_tz: Australia/Sydney  provider: google  done colour: '11'
+webhook-check OK: replanned plan 9b1e44c0aa for window 2026-09-07T00:00..2026-09-14T00:00 covers event at 2026-09-09T10:00:00+10:00 with a render_snapshot (baseline 51d0c3e7f2)
+webhook-check model OK: render_snapshot has 5 day(s), 7 titled entr(ies), trigger='regsmoke webhook trigger', 2 diff entr(ies)

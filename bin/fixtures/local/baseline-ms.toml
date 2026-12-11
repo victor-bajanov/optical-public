@@ -1,0 +1,21 @@
+# The `baseline-ms` fixture (plan internal design notes,
+# "Snapshots and instant reset"): `baseline` on Microsoft. No `profile`: it
+# runs the Microsoft provider's own env block (bin/local-smoke.py
+# ENV_BLOCKS). The fake's directory (worker/local/fake-config.mjs, cast.json) also
+# holds a second Entra tenant whose attendee never signs in (ms-smoke step 6's
+# MS2_ATTENDEE_EMAIL, which the first tenant can't read) and a personal
+# Microsoft account (MSA), which is signed in with the letters.
+description = "Microsoft: A (admin), B, C, A_DLG and the MSA signed in; A's calendar seeded with five weeks; a second tenant."
+provider = "microsoft"
+counterparts = { google = "baseline" }
+# Directory accounts the fixture relies on that are never signed in.
+tenants = ["tenant", "other_tenant"]
+unsigned = ["other_tenant.attendee"]
+
+[cast]
+mint = "build"
+letters = ["A", "B", "C", "A_DLG", "MSA"]
+
+[[seed]]
+run = "reset-smoke-env.py"
+args = ["--provider", "{provider}"]

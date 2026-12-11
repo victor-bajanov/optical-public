@@ -215,4 +215,86 @@ describe("runResolve warnings", () => {
     expect(matches).toHaveLength(1);
     expect(matches[0]).toContain("priority 200");
   });
+
+  // Fix list 1b/3 (decision 37): the must_include warning names the DROPPED
+  // task; when that task is private (marked, or an unmarked meeting row:
+  // fail closed) the warning is private too.
+  for (const [label, source, priv] of [
+    ["marked private", { kind: "mcp", external_id: null, private: true }, true],
+    ["an unmarked meeting row", { kind: "meeting", external_id: "other-evt" }, true],
+    ["an ordinary task", undefined, false],
+  ] as const) {
+    it(`the must_include warning is private when the dropped task is ${label}: ${priv}`, async () => {
+      await env.DB.prepare(
+        "INSERT INTO tasks (id, owner_subject, body, status, created_at, updated_at) VALUES (?, ?, ?, 'pending', '2026-05-17T00:00:00Z', '2026-05-17T00:00:00Z')",
+      ).bind("hp-task", "primary", JSON.stringify({
+        id: "hp-task", title: "High priority", context: "deep", priority: 200, duration_minutes: 30,
+        // A meeting row carries no in-window start marker here: with one, the
+        // sync cancels a row whose event is gone and (SR-04: every meeting row
+        // comes from the post-sync reload) it never reaches the solver.
+        ...(source?.kind === "meeting" ? {} : { earliest_start: "2026-05-18T00:00:00Z" }), ...(source ? { source } : {}),
+      })).run();
+      const r = await runResolve({
+        env: { ...meetingEnv, SOLVER: droppingSolver("hp-task", "High priority") },
+        calendar: new MockCalendarProvider({ events: [ownedMeetingEvent()], freeBusy: { "a@x.com": { busy: [] } } }),
+        windowStart: "2026-05-18T00:00:00Z", windowEnd: "2026-05-25T00:00:00Z", accountEmail: "primary", trigger: "api",
+      });
+      if (r.kind !== "ok") throw new Error(r.kind);
+      const w = (r.body.warnings ?? []).find((x) => x.startsWith("must_include_meeting_with_dropped_task"));
+      expect(w).toBeDefined();
+      expect(r.privateWarnings.includes(w!)).toBe(priv);
+    });
+  }
+
+  // Delegated access, decision 37 (card T13): a warning naming a PRIVATE
+  // meeting is listed in privateWarnings, and a private calendar event reaches
+  // the snapshot's external events marked private, so a delegate without
+  // private-event access reads them as "Busy".
+  it("lists a private meeting's warning in privateWarnings and marks private external events", async () => {
+    const cal = new MockCalendarProvider({
+      events: [
+        { ...ownedMeetingEvent(), private: true },
+        {
+          id: "ext-private", summary: "Oncologist", start: "2026-05-21T03:00:00.000Z", end: "2026-05-21T04:00:00.000Z",
+          organizer: { email: "primary", self: true }, private: true, extendedProperties: {},
+        },
+        {
+          id: "ext-public", summary: "Dentist", start: "2026-05-22T03:00:00.000Z", end: "2026-05-22T04:00:00.000Z",
+          organizer: { email: "primary", self: true }, extendedProperties: {},
+        },
+      ],
+      freeBusy: { "a@x.com": { error: "notFound" } },
+    });
+    const r = await runResolve({
+      env: { ...meetingEnv, SOLVER: emptySolver() },
+      calendar: cal,
+      windowStart: "2026-05-18T00:00:00Z",
+      windowEnd: "2026-05-25T00:00:00Z",
+      accountEmail: "primary",
+      trigger: "api",
+    });
+    expect(r.kind).toBe("ok");
+    if (r.kind !== "ok") return;
+    expect(r.privateWarnings).toEqual(["1:1 with Bob: attendee_availability_unknown"]);
+    const ext = Object.fromEntries(r.externalEvents.map((e) => [e.id, e.private]));
+    expect(ext["ext-private"]).toBe(true);
+    expect(ext["ext-public"]).toBeUndefined();
+  });
+
+  it("a public meeting's warning is not private", async () => {
+    const cal = new MockCalendarProvider({
+      events: [ownedMeetingEvent()],
+      freeBusy: { "a@x.com": { error: "notFound" } },
+    });
+    const r = await runResolve({
+      env: { ...meetingEnv, SOLVER: emptySolver() },
+      calendar: cal,
+      windowStart: "2026-05-18T00:00:00Z",
+      windowEnd: "2026-05-25T00:00:00Z",
+      accountEmail: "primary",
+      trigger: "api",
+    });
+    if (r.kind !== "ok") throw new Error(r.kind);
+    expect(r.privateWarnings).toEqual([]);
+  });
 });

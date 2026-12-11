@@ -1,7 +1,5 @@
 import type { BusinessHours } from "../planning/solver-contract";
-import { subtract, intersect, mergeIntervals, type Interval } from "../planning/intervals";
-import { businessHoursIntervals } from "../planning/business-hours-intervals";
-import { ceilToLocalGrid } from "../planning/datetime";
+import { freeTime, slotStarts } from "../planning/free-time";
 
 export class DurationError extends Error {}
 export class HoursError extends Error {}
@@ -125,72 +123,18 @@ export interface BookableSlotParams {
  *  A start is offered when [start, start + duration) fits inside one free
  *  interval — so the whole meeting is free, not merely its first minute. */
 export function computeBookableSlots(p: BookableSlotParams): string[] {
-  const floor = Math.max(p.windowStartMs, p.nowMs, p.nowMs + p.minNoticeMinutes * 60_000);
-  const ceiling = p.windowEndMs;
-  if (ceiling <= floor) return [];
-
-  const window: Interval[] = [{ s: floor, e: ceiling }];
-  const domain = intersect(window, businessHoursIntervals(floor, ceiling, p.hours, p.tz));
-
-  // W1 (round 2 — the round-1 fix below was refuted by adversarial review
-  // against real D1 and is wrong; kept here as a record of what NOT to do):
-  //
-  //   (a) Against RAW busy (calendar events, pinned chunks — never claimed,
-  //       never re-padded), the minimal correct expansion is asymmetric but
-  //       SWAPPED from the original code: [s-after, e+before]. A candidate
-  //       immediately before a busy block only needs ITS OWN `after`
-  //       clearance past its own end; a candidate immediately after only
-  //       needs ITS OWN `before` clearance before its own start. The
-  //       original code applied `before` to the busy block's leading edge
-  //       and `after` to its trailing edge — exactly backwards — which is
-  //       the original defect.
-  //   (b) Against a BOOKINGS row, claimSlot (worker/src/db/bookings.ts)
-  //       computes its own guardStart/guardEnd from the candidate's
-  //       before/after, then re-pads THAT by before/after again
-  //       (probeEnd = guardEnd+before, probeStart = guardStart-after) —
-  //       verified against real D1: {before:15,after:10}, an existing row
-  //       01:45-02:15Z, candidate 01:00Z (15-min gap to the row, matching
-  //       max(before,after)) is offered by (a)/max() but claimSlot still
-  //       returns null. The two paddings COMPOSE, so the real required gap
-  //       on EITHER side of a bookings row is before+after, not max(before,
-  //       after) (max() < sum whenever both are >0 — round 1's max() fix
-  //       still under-expanded and still offered claim-infeasible starts)
-  //       and not just `before` or `after` alone. before+after is exactly
-  //       tight: claimSlot's guard uses strict </> in SQL, so exact
-  //       adjacency at the before+after boundary is accepted, no ±1ms hazard.
-  //   (c) `busy` here mixes both raw busy AND bookings rows (see
-  //       availability.ts / polls/grid.ts) with no way to tell them apart by
-  //       the time this function sees them, so we apply the single
-  //       before+after sum to ALL of them. That's sound for (b) (grid-
-  //       offered is always claim-feasible) and over-suppresses (a) by
-  //       min(before, after) per edge — a deliberate simplicity trade-off,
-  //       zero under the shipped default {before:0, after:10}.
-  //
-  // Live evidence, 2026-08-17: HIDDEN poll p_930ec249 (before:0, after:10)
-  // had two candidates — 23:00Z and 2026-08-18T01:30Z — each offered by the
-  // (buggy) grid because they ended exactly `after` minutes short of an
-  // adjacent same-owner booking row, then silently `slot_taken` at claim,
-  // exhausting the walk into a spurious needs_attention escalation.
-  const gapMs = (p.bufferBeforeMinutes + p.bufferAfterMinutes) * 60_000;
-  const holes = mergeIntervals(
-    p.busy.map((b) => ({
-      s: Date.parse(b.startUtc) - gapMs,
-      e: Date.parse(b.endUtc) + gapMs,
-    })),
-  );
-  const free = subtract(domain, holes);
-
-  const stepMs = p.slotStepMinutes * 60_000;
-  const durMs = p.durationMinutes * 60_000;
-  const out: string[] = [];
-  for (const iv of free) {
-    // First grid point at or after the interval start, on the owner's LOCAL
-    // wall-clock grid (10:00, 10:30 …), not the UTC epoch's.
-    let t = ceilToLocalGrid(iv.s, p.slotStepMinutes, p.tz);
-    while (t + durMs <= iv.e) {
-      out.push(new Date(t).toISOString());
-      t = ceilToLocalGrid(t + stepMs, p.slotStepMinutes, p.tz);
-    }
-  }
-  return out;
+  // The W1 buffer rule (before+after padding on both sides of every busy
+  // block) lives in freeTime, with its history.
+  const free = freeTime({
+    tz: p.tz,
+    hours: p.hours,
+    nowMs: p.nowMs,
+    minNoticeMinutes: p.minNoticeMinutes,
+    windowStartMs: p.windowStartMs,
+    windowEndMs: p.windowEndMs,
+    busy: p.busy.map((b) => ({ s: Date.parse(b.startUtc), e: Date.parse(b.endUtc) })),
+    bufferBeforeMinutes: p.bufferBeforeMinutes,
+    bufferAfterMinutes: p.bufferAfterMinutes,
+  });
+  return slotStarts(free, p.durationMinutes, p.slotStepMinutes, p.tz);
 }

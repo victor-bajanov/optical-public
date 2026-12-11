@@ -62,22 +62,33 @@ describe("GmailDiffRenderer", () => {
   // O9.2: an agent-confirm client's commit/accept is deferred to this email.
   // The user must be able to tell it was their assistant asking, and that
   // nothing has changed yet.
-  it("api trigger: the subject and an intro say the assistant asked and nothing changed yet", () => {
+  // "Your assistant" read as the human assistant once delegation existed:
+  // the asker is an AI agent (Victor, 2026-11-05).
+  it("api trigger: the subject and an intro say an AI agent asked and nothing changed yet", () => {
     const out = renderer.render({ ...baseModel, trigger: "api" }, opts);
-    expect(out.subject).toBe("Scheduler: your assistant asked to apply a plan (abc1234)");
-    expect(out.html).toContain("Your assistant asked Optical to apply this plan to your calendar.");
+    expect(out.subject).toBe("Scheduler: an AI agent asked to apply a plan (abc1234)");
+    expect(out.html).toContain("An AI agent connected to your Optical account asked to apply this plan to your calendar.");
     expect(out.html).toContain("Nothing changes until you accept it.");
     expect(out.plaintext.startsWith(
-      "Your assistant asked Optical to apply this plan to your calendar. Nothing changes until you accept it.",
+      "An AI agent connected to your Optical account asked to apply this plan to your calendar. Nothing changes until you accept it.",
     )).toBe(true);
+    expect(out.html).not.toContain("assistant");
     expect(out.plaintext).toContain("Accept this plan: https://s.example.com/v1/plans/abc1234def/accept?t=TOK");
+  });
+
+  it("act-as: the intro names the owner's calendar as one the reader manages", () => {
+    const out = renderer.render({ ...baseModel, trigger: "api" }, { ...opts, forOwner: "bob@org.test" });
+    expect(out.plaintext.startsWith(
+      "An AI agent connected to your Optical account asked to apply this plan to the calendar of bob@org.test, which you manage. Nothing changes until you accept it.",
+    )).toBe(true);
+    expect(out.plaintext).not.toContain("assistant");
   });
 
   it("non-api triggers carry no assistant intro", () => {
     for (const trigger of ["monday-cron", { kind: "webhook", inviteTitle: "x" }] as const) {
       const out = renderer.render({ ...baseModel, trigger }, opts);
-      expect(out.html).not.toContain("Your assistant asked");
-      expect(out.plaintext).not.toContain("Your assistant asked");
+      expect(out.html).not.toContain("AI agent");
+      expect(out.plaintext).not.toContain("AI agent");
     }
   });
 });

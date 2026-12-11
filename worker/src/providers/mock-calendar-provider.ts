@@ -85,6 +85,7 @@ export class MockCalendarProvider implements CalendarProvider {
       status: event.status,
       eventType: event.eventType,
       isAllDay: event.isAllDay,
+      ...(event.iCalUID !== undefined ? { iCalUID: event.iCalUID } : {}),
       extendedProperties: { private: {} },
     });
   }

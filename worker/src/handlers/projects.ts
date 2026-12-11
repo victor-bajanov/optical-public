@@ -4,6 +4,7 @@ import { ProjectCreate, ProjectPatch } from "../schema/project";
 import { ProjectResponse } from "../schema/project-response";
 import { D } from "../schema/descriptions";
 import { putJsonRow, getJsonRow, listJsonRows } from "../db/d1";
+import { insertJsonRowWithinQuota, PROJECTS_ROW_QUOTA, quotaExceeded, quotaExceededResponse, quotaWindowStart } from "../db/quotas";
 
 type Vars = { ownerSubject: string };
 
@@ -16,7 +17,7 @@ const postProjectRoute = createRoute({
   path: "/",
   operationId: "createProject",
   summary: "Create a new project.",
-  description: "Create a project to group tasks and apply a shared deadline and priority floor.",
+  description: "Create a project to group tasks and apply a shared deadline and priority floor. An owner may create at most 500 projects in any 365 days; past that a create is 409 quota_exceeded {resource:'projects', limit} and writes nothing.",
   security: [{ BearerAuth: [] }],
   request: {
     body: { content: { "application/json": { schema: ProjectCreate } }, required: true },
@@ -34,6 +35,7 @@ const postProjectRoute = createRoute({
       },
       description: "Validation error",
     },
+    ...quotaExceededResponse("projects", PROJECTS_ROW_QUOTA, "projects created in any 365 days", "Reuse an existing project, or retry once older projects pass 365 days."),
   },
 });
 
@@ -43,7 +45,9 @@ projectsApp.openapi(postProjectRoute, async (c) => {
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
   const body = { ...parsed, id, created_at: now };
-  await putJsonRow(c.env.DB, ownerSubject, "projects", id, body);
+  if (!(await insertJsonRowWithinQuota(c.env.DB, ownerSubject, "projects", id, body, PROJECTS_ROW_QUOTA, quotaWindowStart(new Date(now))))) {
+    return c.json(quotaExceeded("projects", PROJECTS_ROW_QUOTA), 409) as any;
+  }
   return c.json(body as z.infer<typeof ProjectResponse>, 201);
 });
 

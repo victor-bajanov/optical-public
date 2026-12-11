@@ -1,0 +1,9 @@
+active account: a@example.com
+starting Monday: 2026-09-07
+would wipe delegations for the cast: 0 row(s)
+would wipe harness D1: 3 task(s) + 1 template(s)
+would wipe harness polls: 2 poll(s) (+ cascaded invitees/responses/bookings)
+existing events in next year: 14
+  would delete: 2026-09-08T09:00:00+10:00  'Standup'
+... and 13 more
+would seed 80 events (16/week × 5 weeks)

@@ -16,7 +16,13 @@ describe("createFeed / resolveFeedToken", () => {
   it("creates an endpoint whose secret resolves with its regexes", async () => {
     const { id, secret } = await createFeed(env.DB, env, OWNER, "northwinds", ["Northwinds hold .*"]);
     const r = await resolveFeedToken(env.DB, env, secret);
-    expect(r).toEqual({ id, ownerSubject: OWNER, revealRegexes: ["Northwinds hold .*"] });
+    expect(r).toEqual({ id, ownerSubject: OWNER, revealRegexes: ["Northwinds hold .*"], actorSubject: null });
+  });
+  it("records a delegate issuer (0051), never the owner themselves", async () => {
+    const byD = await createFeed(env.DB, env, OWNER, "by-d", [], "asst@org");
+    expect((await resolveFeedToken(env.DB, env, byD.secret))!.actorSubject).toBe("asst@org");
+    const self = await createFeed(env.DB, env, OWNER, "self", [], OWNER);
+    expect((await resolveFeedToken(env.DB, env, self.secret))!.actorSubject).toBeNull();
   });
   it("two endpoints have independent secrets", async () => {
     const a = await createFeed(env.DB, env, OWNER, "a", []);

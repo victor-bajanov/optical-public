@@ -3,9 +3,7 @@ import type { Env } from "../env";
 import type { AppVariables } from "../index-providers";
 import { timingSafeEqual } from "../auth/timing-safe";
 import { getCalendarSyncByChannelId } from "../db/calendar-sync";
-import { defaultCalendarProvider } from "../index-providers";
-import { ensureSubscription } from "./subscription-manager";
-import { webhookCallbackUrl } from "./callback-url";
+import { ensurePrincipalSubscription } from "./principal-subscription";
 import { isActiveMember } from "../auth/membership";
 
 interface GraphNotification {
@@ -123,16 +121,19 @@ export function mountMicrosoftCalendarWebhookRoute(
             // renewal does (a change notification above still reaches the
             // coordinator, whose runner skips the replan itself).
             if (!(await isActiveMember(c.env, owner, "ms_lifecycle_reensure"))) continue;
-            const calendar = c.var.calendarProvider ?? (await defaultCalendarProvider(c.env, owner));
-            await ensureSubscription({
-              db: c.env.DB,
-              ownerSubject: owner,
-              calendar,
-              callbackUrl: webhookCallbackUrl(c.env, "microsoft"),
+            // Delegated access (§4.6): through the owner's credential route,
+            // so a subscription a delegate armed for a principal holding no
+            // grant is re-ensured with the delegate's credential, and one
+            // whose credential no longer matches the route is handed over.
+            // The ROUTE picks the provider and callback: an owner who now
+            // signs in with Google is moved to a Google channel.
+            const injected = c.var.calendarProvider;
+            await ensurePrincipalSubscription(c.env, owner, {
               // A lifecycle notification proves the stored expiry can't be
               // trusted (Graph is telling us the subscription is in trouble
               // right now), so bypass the normal 48h freshness gate.
               force: true,
+              ...(injected ? { makeCalendar: () => injected, viaCredential: async () => injected } : {}),
             });
           } catch (e) {
             console.error("ms lifecycle re-ensure failed", { owner, error: String(e) });

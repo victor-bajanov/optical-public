@@ -156,6 +156,12 @@ export function ceilToQuarter(iso: string): string {
   return new Date(rounded).toISOString();
 }
 
+/** True when an ISO instant sits on a 15-minute boundary (the solver's grid in
+ *  every zone, whose offsets are all whole quarters). Unparseable is false. */
+export function isOnQuarter(iso: string): boolean {
+  return Date.parse(iso) % QUARTER_MS === 0;
+}
+
 /** Round an ISO-Z instant DOWN to the nearest 15-minute boundary, returned as
  *  ISO-Z. The floor twin of {@link ceilToQuarter}: used for window.start and
  *  external-event start so the solver sees a slot that fully CONTAINS the real

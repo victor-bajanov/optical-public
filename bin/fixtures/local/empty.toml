@@ -1,0 +1,12 @@
+# The `empty` fixture (plan internal design notes,
+# "Snapshots and instant reset"): a migrated D1 with the CLI PKCE clients
+# registered, a seeded fake, and no users. Building it skips nothing but the
+# migrations a restore would otherwise re-run per harness.
+#
+# The cast is minted per run, after the restore (mint = "run"): sign-in and
+# first-run scenarios and identity start here.
+description = "Migrated D1 and the CLI clients; no users. The cast is minted after each restore."
+provider = "any"
+
+[cast]
+mint = "run"

@@ -25,7 +25,9 @@ either way (see _smoke_lib.normalize_graph_event), and the L6/L7 done-marking
 legs switch from colorId "11"/"5" to the "Optical Done" Outlook category /
 clear. Microsoft runs against the same dev deployment as Google (with
 MS_PROVIDER_ENABLED="true" there); the direct-D1 reads run
-`wrangler d1 execute DB --env $SMOKE_WRANGLER_ENV` (default dev).
+`wrangler d1 execute DB --env <env>`, the env that owns D1_DATABASE_ID (default
+dev). An explicit SMOKE_WRANGLER_ENV must be a smoke env that owns that id, or
+the run is refused (INF-02, _smoke_lib.smoke_wrangler_env).
 The L5 (and any unsat) path dumps unsat_core, which can overflow terminal/pipe
 buffers; a file sink keeps the run from wedging.
 """
@@ -36,7 +38,6 @@ import argparse
 import json
 import os
 import random
-import re
 import subprocess
 import sys
 import time as _time
@@ -115,7 +116,10 @@ class Env:
             expected_test_account=req("EXPECTED_TEST_ACCOUNT"),
             client_id=os.environ.get("SCHEDULER_CLIENT_ID", "smoke-cli"),
         )
-        if env.d1_database_id not in ALLOWED_DEV_DB_IDS:
+        if _smoke_lib.is_local_target():
+            # SMOKE_TARGET=local: only the local stack's sentinel D1 id.
+            _smoke_lib.assert_dev_db(env.d1_database_id)
+        elif env.d1_database_id not in ALLOWED_DEV_DB_IDS:
             print(
                 f"D1_DATABASE_ID {env.d1_database_id!r} not in ALLOWED_DEV_DB_IDS; "
                 f"refusing to run. Add the id explicitly if intentional.",
@@ -504,14 +508,15 @@ def gen_done_fixtures(monday: date, today: date) -> list[DoneFixture]:
 # week so the same current-week placement path L6 uses is in effect. It proves
 # the behaviours the generic ladder can't:
 #   (partial) recoloring ONE chunk of a 2-chunk task done records that chunk but
-#             leaves the task pending/scheduled; on the next commit the completed
+#             leaves the task live (still 'committed'); on the next commit the completed
 #             chunk's slot is freed (its event is reconciled away) while the
 #             remaining chunk's event survives.
 #   (all)     recoloring the remaining chunk done flips the whole task done; it
 #             leaves the schedule and all its chunk events are orphan-deleted.
 #   (revive)  un-painting a recorded chunk back to a non-done color (resolve-only,
-#             no commit) revives that chunk: it re-enters the schedule and the
-#             task is pending again; an unrelated chunk is unaffected.
+#             no commit) revives that chunk: its completion row is deleted and it
+#             re-enters the schedule. The task never flipped done (1 of 2 chunks),
+#             so its status stays 'committed'; an unrelated chunk is unaffected.
 
 # L7's done/undone sentinels are MARKING.done / MARKING.undone, same as L6.
 
@@ -746,12 +751,13 @@ def gen_move_fixtures(week_a: date, week_b: date) -> list[MoveFixture]:
 #   (d) /v1/commit patches the Google Calendar event to the new slot
 #       (sendUpdates=all — attendee receives the update).
 #
-# Gate: gated on OWNED_MEETINGS_ENABLED="true" in the target env. The scenario
-# SKIPS CLEANLY (prints a skip notice and returns PASS) when the flag is OFF or
-# when the test account has not yet re-consented to the calendar.freebusy scope
-# (the feature degrades to immovable, which is the specified pre-consent
-# behaviour — not a failure). The caller must set OWNED_MEETINGS_ENABLED=true
-# and re-consent before the full live scenario runs.
+# Gate: the harness reads OWNED_MEETINGS_ENABLED off the deployment and keys
+# import detection on THIS fixture event's id (_owned_meetings_gate). The
+# fixture event has NO attendee, and the worker imports only an owned movable
+# meeting (organizer.self plus a non-self attendee), so today the level always
+# reports SKIP — a SKIP row, never PASS; exit 2 when it's the only level run.
+# A real attendee needs a second identity; meeting-smoke is the import test.
+# An import with the flag off FAILs. Steps (b)-(d) run only once imported.
 #
 # NOT webhook-driven (unlike L8): the scenario drives the resolve/commit cycle
 # synchronously via HTTP, same as L1..L5.
@@ -833,6 +839,9 @@ class Level:
     kind: str           # "generic" | "must_include" | "done" | "chunks" | "move" | "owned-meetings"
     expected_status: int
     expected_dropped_max: int | None  # None for unsat
+    # Exact harness drop count where the optimum is known (5.1). None = only the
+    # ceiling above applies.
+    expected_dropped_exact: int | None = None
 
 
 LEVELS: list[Level] = [
@@ -844,9 +853,10 @@ LEVELS: list[Level] = [
     # tier-5 fixture = 12 tasks, last 4 pinned to the SAME Wed 14:00 slot. The
     # solver minimises drops in pass 1, so the measured optimum on a clean
     # backlog is 8 dropped (the 4 colliding pins force ≥3, the rest over caps);
-    # it cannot drop fewer. The ceiling guards against a meltdown (all 12 drop)
-    # or a polluted dev backlog inflating the count past the optimum.
-    Level(label="5.1", tier=5, kind="generic", expected_status=200, expected_dropped_max=8),
+    # it cannot drop fewer. Asserted EXACTLY: fewer means the over-subscription
+    # was not built, more a meltdown or a polluted dev backlog (reset first).
+    Level(label="5.1", tier=5, kind="generic", expected_status=200, expected_dropped_max=8,
+          expected_dropped_exact=8),
     # 5.2: must_include over-subscription → genuine 422.
     Level(label="5.2", tier=5, kind="must_include", expected_status=422, expected_dropped_max=None),
     # L6 is dispatched to run_level_done (done-marking + floor), not the generic
@@ -860,9 +870,11 @@ LEVELS: list[Level] = [
     # self-contained: it finds its OWN two future blank weeks (not the generic
     # cursor) and routes on kind == "move".
     Level(label="8", tier=8, kind="move", expected_status=200, expected_dropped_max=0),
-    # owned-meetings: gate-checked (OWNED_MEETINGS_ENABLED=true + re-consent).
-    # Self-contained: finds its own blank future week; skips cleanly if the gate
-    # is off or the scope is absent. Select with --levels owned-meetings.
+    # owned-meetings: reads OWNED_MEETINGS_ENABLED off the deployment.
+    # Self-contained: finds its own blank future week. Reports SKIP (never PASS)
+    # when it can't exercise the import — today always, since the fixture event
+    # has no attendee (meeting-smoke is the import test). Select with
+    # --levels owned-meetings.
     Level(label="owned-meetings", tier=9, kind="owned-meetings",
           expected_status=200, expected_dropped_max=0),
 ]
@@ -884,6 +896,38 @@ class LevelResult:
     dropped_count: int
     elapsed_seconds: float
     notes: str = ""
+    # A level that could not exercise what it names. Never passed: the summary
+    # shows SKIP and the exit code is 2 when every level run skipped.
+    skipped: bool = False
+
+
+def _skip_result(level: str, elapsed: float, note: str) -> LevelResult:
+    """A SKIP row: passed=False, skipped=True, the note starting "SKIP:"."""
+    return LevelResult(
+        level=level, passed=False, http_status=0, scheduled_count=0, dropped_count=0,
+        elapsed_seconds=elapsed, notes=note if note.startswith("SKIP:") else f"SKIP: {note}",
+        skipped=True,
+    )
+
+
+def _exit_code(results: list[LevelResult]) -> int:
+    """1 on any FAIL; 2 when every level run was skipped; else 0 (skips
+    alongside passes don't fail the run, and are never counted as passes)."""
+    if any(not r.passed and not r.skipped for r in results):
+        return 1
+    if results and all(r.skipped for r in results):
+        return 2
+    return 0
+
+
+@dataclass
+class RunOptions:
+    """Escape flags, set once in main() (like MARKING)."""
+    allow_unstamped: bool = False   # --allow-unstamped: a missing optical_deployment stamp passes
+    allow_no_d1: bool = False       # --allow-no-d1: an unreadable D1 skips the D1 sub-checks
+
+
+OPTIONS = RunOptions()
 
 
 def _next_monday(day: date) -> date:
@@ -1000,16 +1044,34 @@ def _expected_issuer_origin(scheduler_url: str, wrangler_env: str) -> str | None
     return f"{parsed.scheme}://{host}" + (f":{parsed.port}" if parsed.port else "")
 
 
-def _deployment_stamp_problem(ev: dict, expected_origin: str | None) -> str | None:
+def _deployment_stamp_problem(
+    ev: dict, expected_origin: str | None, *, allow_unstamped: bool = False,
+) -> str | None:
     """None when a chunk event carries the target deployment's stamp
-    (`expected_origin`, from _expected_issuer_origin) or no stamp at all (a
-    deployment still on the pre-stamp code), or when the expected origin is
-    unknown; else a message naming both. A foreign stamp means the event was
-    committed by ANOTHER deployment sharing this calendar (runbook §I, "Which
-    deployment owns an event")."""
+    (`expected_origin`, from _expected_issuer_origin); else a message. A
+    missing stamp is a problem (every deployment stamps what it commits, and
+    commit stamps a legacy chunk of its own plan), unless `allow_unstamped`
+    (--allow-unstamped, for a deployment still on the pre-stamp code). An
+    unknown expected origin is a problem too: the check can't run, so it must
+    not pass. A foreign stamp means the event was committed by ANOTHER
+    deployment sharing this calendar (runbook §I, "Which deployment owns an
+    event")."""
+    if expected_origin is None:
+        return (
+            f"chunk event {ev.get('id')!r}: the target deployment's origin is unknown, so its "
+            f"{_OPTICAL_DEPLOYMENT_KEY} stamp can't be checked — set SMOKE_WRANGLER_ENV to an "
+            f"env listed in bin/_env_hosts.py (or target its custom-domain URL)"
+        )
     priv = ((ev.get("extendedProperties") or {}).get("private")) or {}
     stamp = priv.get(_OPTICAL_DEPLOYMENT_KEY)
-    if stamp is None or expected_origin is None or stamp == expected_origin:
+    if stamp is None:
+        if allow_unstamped:
+            return None
+        return (
+            f"chunk event {ev.get('id')!r} carries no {_OPTICAL_DEPLOYMENT_KEY} stamp, expected "
+            f"{expected_origin!r} (pass --allow-unstamped only for a pre-stamp deployment)"
+        )
+    if stamp == expected_origin:
         return None
     return (
         f"chunk event {ev.get('id')!r} carries {_OPTICAL_DEPLOYMENT_KEY}={stamp!r}, "
@@ -1059,7 +1121,7 @@ _ENTRY_ORIGINS = {"task", "own_event", "others_event"}
 _REDACTED_TITLE = "Busy"
 
 
-def _assert_render_snapshot_model(snapshot: dict | None) -> None:
+def _assert_render_snapshot_model(snapshot: dict | None, seeded_titles: set[str] | None = None) -> None:
     """Assert the persisted ReplanEmailModel (render_snapshot) is well-formed.
 
     This proves buildReplanEmailModel ran end-to-end on the webhook path and the
@@ -1074,26 +1136,24 @@ def _assert_render_snapshot_model(snapshot: dict | None) -> None:
     Asserts:
       - render_snapshot is present (the webhook persisted the snapshot)
       - days is a non-empty list (a change was rendered into the model)
+      - (seeded_titles given) at least one diff entry is a seeded task's — the
+        diff rendered the change the check provoked, not some unrelated one
       - at least one before/after entry has a non-empty title (titles resolved)
       - trigger reflects the webhook ({"kind":"webhook","inviteTitle":...})
       - at least one entry carries a diff role (an actual diff was classified)
       - (O9.6) every entry has an origin; entries not from the user's own
         tasks/events, and a foreign trigger's inviteTitle, read "Busy"
     """
-    if snapshot is None:
-        print(
-            "webhook-check model: render_snapshot is null — skipping model "
-            "assertion (snapshot not persisted; backlog may have been empty)"
-        )
-        return
+    assert snapshot is not None, (
+        "webhook-check model FAILED: render_snapshot is null — the webhook replan "
+        "persisted no snapshot"
+    )
 
     days = snapshot.get("days")
-    if not isinstance(days, list) or not days:
-        print(
-            "webhook-check model: render_snapshot.days is empty — skipping model "
-            "assertion (no change rendered; backlog may have been empty)"
-        )
-        return
+    assert isinstance(days, list) and days, (
+        "webhook-check model FAILED: render_snapshot.days is empty — no change was "
+        f"rendered into the model (snapshot[:500]={repr(snapshot)[:500]})"
+    )
 
     # Collect every timeline entry across all days (before + after columns).
     entries: list[dict] = []
@@ -1145,6 +1205,13 @@ def _assert_render_snapshot_model(snapshot: dict | None) -> None:
         f"(days_count={len(days)}, entry_count={len(entries)}; "
         f"snapshot[:500]={repr(snapshot)[:500]})"
     )
+    if seeded_titles is not None:
+        ours = [e for e in diff_entries if e.get("origin") == "task" and e.get("title") in seeded_titles]
+        assert ours, (
+            "webhook-check model FAILED: no diff entry belongs to the seeded tasks "
+            f"{sorted(seeded_titles)!r} — the diff did not render the provoked change "
+            f"(diff titles: {sorted({str(e.get('title')) for e in diff_entries})!r})"
+        )
 
     print(
         f"webhook-check model OK: render_snapshot has {len(days)} day(s), "
@@ -1153,7 +1220,77 @@ def _assert_render_snapshot_model(snapshot: dict | None) -> None:
     )
 
 
-def run_webhook_smoke(env: Env, sched: SchedulerClient, cal: CalendarClient) -> None:
+def _subscribe_problem(status: int, body: dict) -> str | None:
+    """Pure: POST /v1/webhook/subscribe answers 200 even when the provider
+    refuses the channel (subscribed:false), so the body decides."""
+    if status != 200:
+        return f"webhook subscribe returned HTTP {status}: {body!r}"
+    if body.get("subscribed") is not True:
+        return f"webhook subscribe answered subscribed={body.get('subscribed')!r} (no live push channel): {body!r}"
+    return None
+
+
+def _require_subscribed(sched: SchedulerClient, label: str) -> None:
+    r = sched.request("POST", "/v1/webhook/subscribe")
+    problem = _subscribe_problem(r.status_code, _smoke_lib.safe_json_body(r))
+    if problem:
+        raise AssertionError(f"{label}: {problem}")
+
+
+_WEBHOOK_TITLE_PREFIX = "[regsmoke-webhook]"
+
+
+def _webhook_teardown(
+    sched: SchedulerClient, cal: CalendarClient, event_id: str | None,
+    task_ids: list[str], plan_hashes: set[str],
+) -> list[str]:
+    """Delete --webhook-check's own artifacts and verify it. A DELETE counts
+    as done on 2xx or 404 (already gone); any other status or an exception is a
+    "webhook-check cleanup: could not …" line, printed (the runner's residue
+    check keys on it) and returned. /v1/tasks is then re-listed and every
+    remaining "[regsmoke-webhook]" task is reported the same way. [] = clean."""
+    lines: list[str] = []
+
+    def report(line: str) -> None:
+        print(line)
+        lines.append(line)
+
+    def delete(path: str, what: str) -> None:
+        try:
+            r = sched.request("DELETE", path)
+        except Exception as exc:  # cleanup must not mask the test result
+            report(f"webhook-check cleanup: could not delete {what}: {exc}")
+            return
+        if not (200 <= r.status_code < 300 or r.status_code == 404):
+            report(f"webhook-check cleanup: could not delete {what}: HTTP {r.status_code}")
+
+    if event_id is not None:
+        try:
+            cal.delete_event(event_id)
+        except Exception as exc:
+            report(f"webhook-check cleanup: could not delete event {event_id}: {exc}")
+    for tid in task_ids:
+        delete(f"/v1/tasks/{tid}", f"task {tid}")
+    for h in sorted(plan_hashes):
+        delete(f"/v1/plans/{h}", f"plan {h}")
+    try:
+        r = sched.request("GET", "/v1/tasks")
+        if r.status_code != 200:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        remaining = [
+            t for t in r.json().get("tasks", [])
+            if str(t.get("title", "")).startswith(_WEBHOOK_TITLE_PREFIX)
+        ]
+    except Exception as exc:
+        report(f"webhook-check cleanup: could not re-list /v1/tasks to verify the deletes: {exc}")
+        return lines
+    for t in remaining:
+        report(f"webhook-check cleanup: could not delete task {t.get('id')} "
+               f"({t.get('title')!r}): still listed after teardown")
+    return lines
+
+
+def run_webhook_smoke(env: Env, sched: SchedulerClient, cal: CalendarClient) -> bool:
     """Verify the async (Durable Object) webhook path end to end — INCLUDING the
     diff/email render path.
 
@@ -1167,10 +1304,13 @@ def run_webhook_smoke(env: Env, sched: SchedulerClient, cal: CalendarClient) -> 
     render_snapshot — proof the diff/email path ran. An empty week would resolve to
     a no_diff plan with no snapshot and send no email, so the snapshot IS the test.
 
-    Cleans up only its own tasks, event, and plans via targeted deletes.
+    Cleans up only its own tasks, event, and plans via targeted deletes, then
+    verifies them (_webhook_teardown). Returns False when the teardown left
+    residue (main exits 1); a failed check raises.
     """
     # 1. Ensure a live push subscription so the calendar edit delivers a webhook.
-    sched.request("POST", "/v1/webhook/subscribe").raise_for_status()
+    #    A provider refusal is a 200 with subscribed:false — read the body.
+    _require_subscribed(sched, "webhook-check FAILED")
 
     # 2. Pick a blank week and seed pending tasks in it. A task-bearing week is
     #    what makes the replan produce a real diff (and therefore an email).
@@ -1178,7 +1318,7 @@ def run_webhook_smoke(env: Env, sched: SchedulerClient, cal: CalendarClient) -> 
     earliest = f"{monday.isoformat()}T00:00"
     task_bodies = [
         {
-            "title": f"[regsmoke-webhook] task {i}",
+            "title": f"{_WEBHOOK_TITLE_PREFIX} task {i}",
             "context": "deep",
             "priority": 75,
             "earliest_start": earliest,
@@ -1201,6 +1341,7 @@ def run_webhook_smoke(env: Env, sched: SchedulerClient, cal: CalendarClient) -> 
     task_ids: list[str] = []
     plan_hashes: set[str] = set()
     event_id: str | None = None
+    cleanup_problems: list[str] = []
     try:
         for body in task_bodies:
             r = sched.request("POST", "/v1/tasks", json=body)
@@ -1244,26 +1385,22 @@ def run_webhook_smoke(env: Env, sched: SchedulerClient, cal: CalendarClient) -> 
                     f"with a render_snapshot (baseline {baseline_hash})"
                 )
                 # Proof buildReplanEmailModel ran end to end on the webhook path.
-                _assert_render_snapshot_model(plan.get("render_snapshot"))
-                return
+                _assert_render_snapshot_model(
+                    plan.get("render_snapshot"), {b["title"] for b in task_bodies},
+                )
+                break
             _time.sleep(3.0)
-        raise AssertionError(
-            "webhook-check FAILED: no replanned plan with a render_snapshot covering "
-            f"the event at {covers} within 120s (baseline {baseline_hash!r})"
-        )
+        else:
+            raise AssertionError(
+                "webhook-check FAILED: no replanned plan with a render_snapshot covering "
+                f"the event at {covers} within 120s (baseline {baseline_hash!r})"
+            )
     finally:
         # Targeted teardown of only this run's artifacts. Event deletes carry no
         # time and do not trigger a replan, so leftover tasks/plans are not
         # re-materialised between these steps.
-        if event_id is not None:
-            try:
-                cal.delete_event(event_id)
-            except Exception as exc:  # cleanup must not mask the test result
-                print(f"webhook-check cleanup: could not delete event {event_id}: {exc}")
-        for tid in task_ids:
-            sched.request("DELETE", f"/v1/tasks/{tid}")
-        for h in plan_hashes:
-            sched.request("DELETE", f"/v1/plans/{h}")
+        cleanup_problems = _webhook_teardown(sched, cal, event_id, task_ids, plan_hashes)
+    return not cleanup_problems
 
 
 def _reveal_feed_secret(reveal_url: str) -> str:
@@ -1286,16 +1423,20 @@ def _reveal_feed_secret(reveal_url: str) -> str:
     assert post.status_code == 200, (
         f"feed-check FAILED: POST reveal failed: {post.status_code}: {post.text[:300]!r}"
     )
-    m = re.search(r"(https://\S+/cal/\S+/busy\.ics)", post.text)
-    assert m, f"feed-check FAILED: feed URL not found in reveal page: {post.text[:500]!r}"
+    feed_url = _feed_url_in(post.text)
+    assert feed_url, f"feed-check FAILED: feed URL not found in reveal page: {post.text[:500]!r}"
     again = httpx.post(reveal_url, timeout=30.0)
     assert again.status_code == 410, (
         f"feed-check FAILED: second POST must be 410 (Link expired), got {again.status_code}"
     )
-    return m.group(1)
+    return feed_url
 
 
-def run_feed_smoke(env: Env, sched: SchedulerClient) -> None:
+# The feed URL on the reveal page (shared with feed-smoke).
+_feed_url_in = _smoke_lib.feed_url_in
+
+
+def run_feed_smoke(env: Env, sched: SchedulerClient) -> bool:
     """Verify the per-user busy .ics feed end to end, via the /v1/calendar-feeds
     CRUD surface (the old single-token feed route has been removed).
 
@@ -1316,6 +1457,9 @@ def run_feed_smoke(env: Env, sched: SchedulerClient) -> None:
        endpoints with reveal_regexes are allowed to show real titles instead
        (see bin/feed-smoke.py F2/F3) and are out of scope for this check.
     5. DELETE /v1/calendar-feeds/{id} to clean up; assert the url then 404s.
+
+    Returns True when the feed was exercised, False on the feature-disabled
+    skip (main() exits 2 for it: a skip is never a pass).
     """
     feed_id: str | None = None
     feed_url: str | None = None
@@ -1323,7 +1467,7 @@ def run_feed_smoke(env: Env, sched: SchedulerClient) -> None:
     r = sched.request("POST", "/v1/calendar-feeds", json={"label": label})
     if r.status_code == 403 and r.json().get("error") == "feature_disabled":
         print("feed-check SKIP: CALENDAR_FEED_ENABLED is OFF in this env (403 feature_disabled)")
-        return
+        return False
     assert r.status_code != 404, (
         "feed-check FAILED: POST /v1/calendar-feeds returned 404 — route missing, "
         "not a feature-disabled skip (deploy problem)"
@@ -1387,6 +1531,7 @@ def run_feed_smoke(env: Env, sched: SchedulerClient) -> None:
                     f"{revoked_resp.status_code} (expected 404); the endpoint was not revoked"
                 )
                 print("feed-check revoke OK: feed URL 404s after DELETE")
+    return True
 
 
 def _ceil_to_quarter(dt: datetime) -> datetime:
@@ -1454,20 +1599,253 @@ def assert_tasks_present_in_schedule(
     )
 
 
-def _commit_resolve(
-    sched: SchedulerClient, monday: date, plan_hashes: set[str], label: str
-) -> dict:
-    """Resolve the L6 week then commit the proposed plan to the calendar.
-    Records the plan_hash for teardown and returns the resolve body."""
-    status, body = post_resolve(sched, monday)
+def _tasks_by_id(sched: SchedulerClient) -> dict[str, dict]:
+    """GET /v1/tasks (every status) as {id: task}."""
+    r = sched.request("GET", "/v1/tasks")
+    r.raise_for_status()
+    return {t["id"]: t for t in r.json().get("tasks", []) if isinstance(t.get("id"), str)}
+
+
+def _wrangler_env(env: Env) -> str:
+    """The wrangler env that owns the target D1. An explicit SMOKE_WRANGLER_ENV
+    must be a smoke env that owns it, else SystemExit (INF-02)."""
+    return _smoke_lib.d1_for_db_id(env.d1_database_id, _WORKER_DIR.parent).env_name
+
+
+def _commit_body_problem(status: int, body: dict, schedule: list[dict]) -> str | None:
+    """Pure: POST /v1/commit must have applied the plan just now. A 200
+    {already_committed:true} means it was committed before this call (so none
+    of this call's side effects happened), and `committed` must count every
+    distinct (live) task in the plan's schedule — exactly what the worker
+    counts (commit.ts committedTaskCount)."""
     if status != 200:
-        raise AssertionError(f"{label}: resolve returned {status}: {body!r}")
-    plan_hash = body.get("plan_hash")
-    if plan_hash:
+        return f"commit returned HTTP {status}: {body!r}"
+    if body.get("already_committed"):
+        return f"commit answered already_committed — the plan was committed before this call: {body!r}"
+    want = len({e.get("task_id") for e in schedule if e.get("task_id")})
+    if body.get("committed") != want:
+        return (
+            f"commit answered committed={body.get('committed')!r}, want {want} "
+            f"(the distinct tasks in the plan's schedule): {body!r}"
+        )
+    return None
+
+
+def _earliest_chunk_starts(schedule: list[dict], harness_ids: set[str]) -> dict[str, str]:
+    """Pure: each harness task's earliest chunk start in the schedule — what
+    commit stamps as scheduled_for (commit.ts earliestStartByTask)."""
+    out: dict[str, str] = {}
+    for e in schedule:
+        tid = e.get("task_id")
+        if tid not in harness_ids:
+            continue
+        cur = out.get(tid)
+        if cur is None or (_to_ms(e.get("start")) or 0) < (_to_ms(cur) or 0):
+            out[tid] = e.get("start")
+    return out
+
+
+def _commit_mismatches(
+    schedule: list[dict], *, harness_ids: set[str], events: list[dict], tasks: dict[str, dict],
+    scheduled_for: dict[str, str | None] | None, expected_color: str | None,
+    expected_origin: str | None, earliest: dict[str, str], allow_unstamped: bool = False,
+) -> list[str]:
+    """Pure: what a commit must have done for every HARNESS schedule entry.
+
+    Each entry's chunk has exactly one calendar event (by scheduler_chunk_id)
+    with the planned start/end instants, the task's title as summary, the
+    create (undone) colour — Google "5", Graph no category (None) — and the
+    target deployment's stamp. Each harness task in the schedule reads status
+    "committed" (`tasks`, from GET /v1/tasks) and, when D1 was readable
+    (`scheduled_for` not None), D1 scheduled_for equals its earliest chunk
+    start. `earliest` (_earliest_chunk_starts) is computed once by the caller
+    and shared with its D1 poll, so the two can't disagree; status and
+    scheduled_for are checked for exactly its tasks. Returns one message per
+    failure."""
+    by_chunk: dict[str, list[dict]] = {}
+    for ev in events:
+        cid = _scheduler_chunk_id(ev)
+        if cid is not None:
+            by_chunk.setdefault(cid, []).append(ev)
+    out: list[str] = []
+    for e in schedule:
+        tid = e.get("task_id")
+        if tid not in harness_ids:
+            continue
+        cid = e.get("chunk_id")
+        evs = by_chunk.get(cid, [])
+        if not evs:
+            out.append(f"chunk {cid}: no calendar event carries scheduler_chunk_id={cid!r}")
+            continue
+        if len(evs) > 1:
+            out.append(f"chunk {cid}: {len(evs)} calendar events carry it (one chunk, one event)")
+        ev = evs[0]
+        ev_start = (ev.get("start") or {}).get("dateTime")
+        ev_end = (ev.get("end") or {}).get("dateTime")
+        if not _instants_equal(ev_start, e.get("start")):
+            out.append(f"chunk {cid}: event start {ev_start!r} != plan start {e.get('start')!r}")
+        if not _instants_equal(ev_end, e.get("end")):
+            out.append(f"chunk {cid}: event end {ev_end!r} != plan end {e.get('end')!r}")
+        title = (tasks.get(tid) or {}).get("title")
+        if ev.get("summary") != title:
+            out.append(f"chunk {cid}: event summary {ev.get('summary')!r} != task title {title!r}")
+        if ev.get("colorId") != expected_color:
+            out.append(f"chunk {cid}: event colorId {ev.get('colorId')!r}, want {expected_color!r} (the create colour)")
+        stamp = _deployment_stamp_problem(ev, expected_origin, allow_unstamped=allow_unstamped)
+        if stamp is not None:
+            out.append(f"chunk {cid}: {stamp}")
+    for tid in sorted(earliest):
+        st = (tasks.get(tid) or {}).get("status")
+        if st != "committed":
+            out.append(f"task {tid}: status {st!r} after commit, want 'committed'")
+        if scheduled_for is not None:
+            sf = scheduled_for.get(tid)
+            if not _instants_equal(sf, earliest[tid]):
+                out.append(f"task {tid}: D1 scheduled_for {sf!r} != earliest chunk start {earliest[tid]!r}")
+    return out
+
+
+def _verify_commit(
+    sched: SchedulerClient, cal: CalendarClient, env: Env, body: dict, label: str,
+) -> None:
+    """Re-read what a commit wrote and assert it (_commit_mismatches): the
+    calendar events of every harness chunk, the tasks' status, and D1
+    scheduled_for (an unreadable D1 fails unless --allow-no-d1)."""
+    schedule = body.get("schedule", [])
+    tasks = _tasks_by_id(sched)
+    template_ids = _harness_template_ids(sched)
+    harness_ids = {tid for tid, t in tasks.items() if _task_is_harness(t, template_ids)}
+    win = body.get("window") or {}
+    ws, we = _to_ms(win.get("start")), _to_ms(win.get("end"))
+    if ws is None or we is None:
+        raise AssertionError(f"{label}: resolve body has no usable window: {win!r}")
+    pad = 86400  # a day each side: matching is by chunk id, so extra events are harmless
+    fmt = lambda t: datetime.fromtimestamp(t, tz=timezone.utc).isoformat().replace("+00:00", "Z")  # noqa: E731
+    events = cal.list_events(fmt(ws - pad), fmt(we + pad))
+    # Each task's earliest chunk start, computed once: the D1 poll waits for it
+    # and _commit_mismatches asserts against the same map.
+    earliest = _earliest_chunk_starts(schedule, harness_ids)
+    ids = sorted(earliest)
+    scheduled_for: dict[str, str | None] | None = {}
+    if ids:
+        sql = ("SELECT id, scheduled_for FROM tasks WHERE id IN ("
+               + ", ".join(_smoke_lib.sql_str(i) for i in ids) + ")")
+        try:
+            scheduled_for = _poll_until(
+                lambda: {r.get("id"): r.get("scheduled_for") for r in _d1_query(env, sql)},
+                lambda got: all(_instants_equal(got.get(t), earliest[t]) for t in ids),
+            )
+        except D1ReadError as exc:
+            _on_d1_unavailable(f"{label} commit", exc, allow=OPTIONS.allow_no_d1)
+            scheduled_for = None
+    problems = _commit_mismatches(
+        schedule, harness_ids=harness_ids, events=events, tasks=tasks,
+        scheduled_for=scheduled_for, expected_color=MARKING.undone or None,
+        expected_origin=_expected_issuer_origin(env.scheduler_url, _wrangler_env(env)),
+        earliest=earliest, allow_unstamped=OPTIONS.allow_unstamped,
+    )
+    if problems:
+        raise AssertionError(f"{label} commit: " + "; ".join(problems))
+
+
+def _completion_row_problem(rows: list[dict], *, want_present: bool) -> str | None:
+    """Pure: the chunk_completions rows for one chunk. Present = a row written
+    by the done-scan (source='color' with color_confirmed_at set); absent = no
+    row at all (the revive deleted it)."""
+    if want_present:
+        if any(r.get("source") == "color" and r.get("color_confirmed_at") for r in rows):
+            return None
+        return f"no chunk_completions row with source='color' and color_confirmed_at set (rows: {rows!r})"
+    if rows:
+        return f"chunk_completions row(s) still present: {rows!r}"
+    return None
+
+
+def _completion_rows(env: Env, task_id: str, chunk_id: str) -> list[dict]:
+    return _d1_query(
+        env,
+        "SELECT source, color_confirmed_at, event_id FROM chunk_completions "
+        f"WHERE task_id = {_smoke_lib.sql_str(task_id)} AND chunk_id = {_smoke_lib.sql_str(chunk_id)}",
+    )
+
+
+def _check_completion_row(env: Env, task_id: str, chunk_id: str, *, want_present: bool, label: str) -> None:
+    try:
+        rows = _poll_until(
+            lambda: _completion_rows(env, task_id, chunk_id),
+            lambda r: _completion_row_problem(r, want_present=want_present) is None,
+        )
+    except D1ReadError as exc:
+        _on_d1_unavailable(label, exc, allow=OPTIONS.allow_no_d1)
+        return
+    problem = _completion_row_problem(rows, want_present=want_present)
+    if problem:
+        raise AssertionError(f"{label}: chunk {chunk_id}: {problem}")
+
+
+def _task_status(sched: SchedulerClient, task_id: str) -> str | None:
+    r = sched.request("GET", f"/v1/tasks/{task_id}")
+    r.raise_for_status()
+    return r.json().get("status")
+
+
+def _assert_status(sched: SchedulerClient, task_ids: set[str], want: str, label: str) -> None:
+    for tid in sorted(task_ids):
+        st = _task_status(sched, tid)
+        if st != want:
+            raise AssertionError(f"{label}: task {tid} status {st!r}, want {want!r}")
+
+
+def _chunk_split_problem(schedule: list[dict], gone_cid: str, kept_cid: str) -> str | None:
+    """Pure: a resolve after ONE chunk of a 2-chunk task was recorded done
+    proposes only the other chunk."""
+    cids = {c.get("chunk_id") for c in schedule}
+    if gone_cid in cids:
+        return f"completed chunk {gone_cid} is still in the proposed schedule"
+    if kept_cid not in cids:
+        return f"remaining chunk {kept_cid} is absent from the proposed schedule"
+    return None
+
+
+COMMIT_SUPERSEDE_ATTEMPTS = 3
+
+
+def _commit_resolve(
+    sched: SchedulerClient, monday: date, plan_hashes: set[str], label: str,
+    *, cal: CalendarClient | None = None, env: Env | None = None,
+) -> dict:
+    """Resolve the week then commit the proposed plan to the calendar.
+    Records every plan_hash for teardown and returns the resolve body whose
+    plan was committed. A commit `404 not_found` means a webhook replan of the
+    same week (fired by the harness's own earlier calendar edits) replaced the
+    pending plan between resolve and commit, which is the worker working as
+    designed: re-resolve and commit again, COMMIT_SUPERSEDE_ATTEMPTS times in
+    all. A missing plan_hash, any other commit failure (non-200,
+    already_committed, wrong `committed` count) or a 404 on every attempt
+    fails; with `cal` and `env` every side effect is re-read and asserted
+    (_verify_commit)."""
+    for _ in range(COMMIT_SUPERSEDE_ATTEMPTS):
+        status, body = post_resolve(sched, monday)
+        if status != 200:
+            raise AssertionError(f"{label}: resolve returned {status}: {body!r}")
+        plan_hash = body.get("plan_hash")
+        if not plan_hash:
+            raise AssertionError(f"{label}: resolve returned no plan_hash to commit: {body!r}")
         plan_hashes.add(plan_hash)
         c_status, c_body = post_commit(sched, plan_hash)
-        if c_status != 200:
-            raise AssertionError(f"{label}: commit returned {c_status}: {c_body!r}")
+        if c_status != 404 or c_body.get("error") != "not_found":
+            break
+        print(f"{label} note: commit 404 not_found (a background webhook replan "
+              f"replaced plan {plan_hash[:8]}); re-resolving")
+    else:
+        raise AssertionError(
+            f"{label}: commit returned HTTP 404 not_found {COMMIT_SUPERSEDE_ATTEMPTS} times: "
+            "a background replan replaced each plan before its commit")
+    problem = _commit_body_problem(c_status, c_body, body.get("schedule", []))
+    if problem:
+        raise AssertionError(f"{label}: {problem}")
+    if cal is not None and env is not None:
+        _verify_commit(sched, cal, env, body, label)
     return body
 
 
@@ -1508,8 +1886,8 @@ def run_level_done(env: Env, sched: SchedulerClient, cal: CalendarClient,
         # Clean any residue from a prior aborted L6 run first. L6 commits, so its
         # committed chunk events must be swept by summary/chunk-id, not the
         # generic '[regression-smoke L6]' sweep (which never matches them).
-        delete_regression_tasks_and_templates(sched)
-        delete_l6_calendar_events(cal, monday)
+        swept = delete_regression_tasks_and_templates(sched)
+        delete_l6_calendar_events(cal, monday, home_tz, swept)
 
         # 1. Seed + resolve + commit (baseline events on the calendar).
         for fx in fixtures:
@@ -1518,7 +1896,8 @@ def run_level_done(env: Env, sched: SchedulerClient, cal: CalendarClient,
             r.raise_for_status()
             posted_ids.append(r.json()["id"])
 
-        baseline = _commit_resolve(sched, monday, plan_hashes, "L6 baseline")
+        baseline = _commit_resolve(sched, monday, plan_hashes, "L6 baseline",
+                                   cal=cal, env=env)
         baseline_sched = baseline.get("schedule", [])
         # Map external_id -> worker UUID so we can classify post-resolve.
         all_ids = list_harness_task_ids(sched)
@@ -1531,6 +1910,12 @@ def run_level_done(env: Env, sched: SchedulerClient, cal: CalendarClient,
                             if fx.kind == "undone-color" and fx.external_id in ext_to_uuid}
         pin_past_ids = {ext_to_uuid[fx.external_id] for fx in fixtures
                         if fx.kind == "pin-past" and fx.external_id in ext_to_uuid}
+        floor_ids = {ext_to_uuid[fx.external_id] for fx in fixtures
+                     if fx.kind == "floor" and fx.external_id in ext_to_uuid}
+        # Every bucket below must be populated, or its assertion is vacuous.
+        missing_fx = sorted(fx.external_id for fx in fixtures if fx.external_id not in ext_to_uuid)
+        if missing_fx:
+            raise AssertionError(f"L6: seeded tasks missing from GET /v1/tasks: {missing_fx!r}")
 
         # Baseline sanity: the tasks we are about to mark done were actually
         # scheduled — otherwise the "removed on replan" assertion is vacuous. The
@@ -1581,11 +1966,19 @@ def run_level_done(env: Env, sched: SchedulerClient, cal: CalendarClient,
         if undone_color_ids:
             # Resolve only (NO commit): done-scan flips it done in D1, the tomato
             # event survives (no orphan-deletion without a commit).
-            d_status, _ = post_resolve(sched, monday)
+            d_status, d_body = post_resolve(sched, monday)
             if d_status != 200:
                 raise AssertionError(
                     f"L6: undone-color done resolve returned {d_status}"
                 )
+            if d_body.get("plan_hash"):
+                plan_hashes.add(d_body["plan_hash"])
+            # The paint was recorded: the task left this very solve and reads done.
+            assert_tasks_absent_from_schedule(
+                d_body.get("schedule", []), d_body.get("dropped", []), undone_color_ids,
+                "L6 undone-color done-resolve (painted task must leave the solve)",
+            )
+            _assert_status(sched, undone_color_ids, "done", "L6 undone-color done-resolve")
             # 2d. Paint that same chunk BACK to a non-done color. The next resolve
             #     should see a done task whose in-window chunk is no longer
             #     done-colored → revive-scan flips it back to pending + re-adds it.
@@ -1597,10 +1990,13 @@ def run_level_done(env: Env, sched: SchedulerClient, cal: CalendarClient,
                 raise AssertionError(
                     f"L6: undone-color revive resolve returned {r_status}"
                 )
+            if revive.get("plan_hash"):
+                plan_hashes.add(revive["plan_hash"])
             assert_tasks_present_in_schedule(
                 revive.get("schedule", []), undone_color_ids,
                 "L6 undone-color revive (revived task must be rescheduled)",
             )
+            _assert_status(sched, undone_color_ids, "pending", "L6 undone-color revive")
 
         # 3. Re-resolve + commit the same week. Color detection flips the
         #    done-color task to status='done'; both done sets are now excluded
@@ -1610,7 +2006,8 @@ def run_level_done(env: Env, sched: SchedulerClient, cal: CalendarClient,
         #    assertion floor must not exceed the worker's, or a legitimately
         #    placed chunk would look like a violation.
         replan_now = datetime.now(tz=timezone.utc)
-        replan = _commit_resolve(sched, monday, plan_hashes, "L6 replan")
+        replan = _commit_resolve(sched, monday, plan_hashes, "L6 replan",
+                                 cal=cal, env=env)
         replan_sched = replan.get("schedule", [])
         replan_dropped = replan.get("dropped", [])
         # Re-snapshot harness ids (done tasks drop out of GET /v1/tasks' active set
@@ -1632,8 +2029,13 @@ def run_level_done(env: Env, sched: SchedulerClient, cal: CalendarClient,
             f"{sorted(remaining_done)!r} (orphan-deletion did not remove them)"
         )
 
-        # (c) Nothing placed before the mid-week placement floor. Use the pre-
-        #     resolve `now` so our floor is a lower bound on the worker's.
+        # (c) The floor tasks were re-placed (else the floor check below is
+        #     vacuous for them), and nothing is placed before the mid-week
+        #     placement floor. Use the pre-resolve `now` so our floor is a lower
+        #     bound on the worker's.
+        assert_tasks_present_in_schedule(
+            replan_sched, floor_ids, "L6 floor (floor tasks must be re-placed)",
+        )
         floor = compute_placement_floor(monday, replan_now)
         remaining_harness = list_harness_task_ids(sched) | (all_ids - done_ids)
         assert_no_placement_before_floor(
@@ -1664,14 +2066,13 @@ def run_level_done(env: Env, sched: SchedulerClient, cal: CalendarClient,
             elapsed_seconds=elapsed, notes=str(e),
         )
     finally:
-        # Sweep all L6 artifacts. DELETE /v1/tasks/:id only removes the D1 row —
-        # it does NOT orphan-delete the committed chunk events (orphan deletion
-        # happens only inside commit.ts when a committed task is absent from a
-        # NEW proposed plan). So the calendar chunk events the baseline/replan
-        # commits created for the surviving floor + pin-past tasks must be
-        # deleted explicitly here, or they leak as residue after every L6 run.
-        delete_regression_tasks_and_templates(sched)
-        delete_l6_calendar_events(cal, monday)
+        # Sweep all L6 artifacts. DELETE /v1/tasks/:id deletes the task's chunk
+        # events from NOW onward (best-effort: a Calendar error doesn't block the
+        # delete), so chunks earlier this week, and any a failed cleanup left,
+        # would survive. The calendar sweep below removes them explicitly, or
+        # they leak as residue after every L6 run.
+        swept = delete_regression_tasks_and_templates(sched)
+        delete_l6_calendar_events(cal, monday, home_tz, swept)
         for h in plan_hashes:
             sched.request("DELETE", f"/v1/plans/{h}")
 
@@ -1705,18 +2106,19 @@ def run_level_chunks(env: Env, sched: SchedulerClient, cal: CalendarClient,
          filler; resolve + commit → real chunk events on the calendar.
       2. (partial) Recolor ONE chunk (#0) of the subject to MARKING.done, then
          resolve + commit. Assert: the subject is STILL scheduled (only #0 done →
-         task stays pending); its #1 chunk event still exists; #0's chunk event is
+         task stays 'committed'); its #1 chunk event still exists; #0's chunk event is
          gone (its slot was freed — the completed chunk is dropped from the problem
          and commit reconciles its event away).
       3. (all) Recolor the remaining chunk (#1) done, then resolve + commit.
          Assert: the subject is ABSENT from the schedule (all chunks done → task
          done → excluded) and NO subject chunk events remain on the calendar.
       4. (revive) On the fresh revive subject, recolor #0 done + resolve-only (no
-         commit) → records the chunk done (task flips done in D1, the tomato event
+         commit) → records the chunk done (a chunk_completions row; the task is
+         NOT done, 1 of 2 chunks, and stays 'committed'; the tomato event
          survives). Recolor #0 BACK to a non-done color + resolve-only → the
          evidence-gated revive deletes the record (event present and off the done
-         color), the task flips pending, and #0 re-enters the resolve's schedule;
-         #1 is unaffected.
+         color), #0 re-enters the resolve's schedule, and the status is still
+         'committed' (the revive only flips 'done' tasks); #1 is unaffected.
 
     Detection runs entirely on the HTTP /v1/resolve route (no webhook needed).
     """
@@ -1728,8 +2130,8 @@ def run_level_chunks(env: Env, sched: SchedulerClient, cal: CalendarClient,
         # Clean any residue from a prior aborted L7 run first. L7 commits, so its
         # committed chunk events must be swept by summary/chunk-id, not the
         # generic '[regression-smoke L7]' sweep (which never matches them).
-        delete_regression_tasks_and_templates(sched)
-        delete_l7_calendar_events(cal, monday)
+        swept = delete_regression_tasks_and_templates(sched)
+        delete_l7_calendar_events(cal, monday, home_tz, swept)
 
         # 1. Seed + resolve + commit (baseline chunk events on the calendar).
         for fx in fixtures:
@@ -1738,7 +2140,8 @@ def run_level_chunks(env: Env, sched: SchedulerClient, cal: CalendarClient,
             r.raise_for_status()
             posted_ids.append(r.json()["id"])
 
-        baseline = _commit_resolve(sched, monday, plan_hashes, "L7 baseline")
+        baseline = _commit_resolve(sched, monday, plan_hashes, "L7 baseline",
+                                   cal=cal, env=env)
         baseline_sched = baseline.get("schedule", [])
         ext_to_uuid = _l6_ext_to_uuid(sched, fixtures)
         subject_ids = {ext_to_uuid[fx.external_id] for fx in fixtures
@@ -1764,23 +2167,17 @@ def run_level_chunks(env: Env, sched: SchedulerClient, cal: CalendarClient,
                 "L7: baseline commit did not create both chunk events for the "
                 f"subject (found indices {sorted(subj_chunks)!r})"
             )
-        # The chunks this deployment just committed carry ITS stamp (or none,
-        # on a deployment still running the pre-stamp code).
-        expected_origin = _expected_issuer_origin(
-            env.scheduler_url, os.environ.get("SMOKE_WRANGLER_ENV", "dev"),
-        )
-        for ev in subj_chunks.values():
-            problem = _deployment_stamp_problem(ev, expected_origin)
-            if problem is not None:
-                raise AssertionError(f"L7 baseline: {problem}")
+        # (Every commit, this one included, already asserted each harness chunk
+        # carries this deployment's optical_deployment stamp — _verify_commit.)
 
         # 2. PARTIAL — paint chunk #0 done, then resolve + commit.
         #    Only 1 of 2 chunks recorded → the task flips done only when ALL chunks
-        #    are recorded, so it stays pending and remains scheduled. build-problem
+        #    are recorded, so it stays live ('committed') and scheduled. build-problem
         #    drops the completed chunk #0 from the solve (freeing its slot) and the
         #    commit reconciles #0's event away; chunk #1 survives.
         recolor_event(cal, subj_chunks["0"]["id"], MARKING.done)
-        partial = _commit_resolve(sched, monday, plan_hashes, "L7 partial")
+        partial = _commit_resolve(sched, monday, plan_hashes, "L7 partial",
+                                  cal=cal, env=env)
         partial_sched = partial.get("schedule", [])
         # (partial-a) Subject still scheduled — not done (only 1/2 chunks done).
         assert_tasks_present_in_schedule(
@@ -1803,7 +2200,8 @@ def run_level_chunks(env: Env, sched: SchedulerClient, cal: CalendarClient,
         #    Now every chunk is recorded → the task flips done, is excluded from
         #    the solve, and commit orphan-deletes all its chunk events.
         recolor_event(cal, after_partial["1"]["id"], MARKING.done)
-        all_done = _commit_resolve(sched, monday, plan_hashes, "L7 all")
+        all_done = _commit_resolve(sched, monday, plan_hashes, "L7 all",
+                                   cal=cal, env=env)
         all_sched = all_done.get("schedule", [])
         all_dropped = all_done.get("dropped", [])
         # (all-a) Subject absent from the schedule (done → not scheduled, not dropped).
@@ -1827,32 +2225,53 @@ def run_level_chunks(env: Env, sched: SchedulerClient, cal: CalendarClient,
                 "disturbed by the partial/all commits"
             )
         # 4a. Paint chunk #0 done; resolve-only records #0 per-chunk. The subject
-        #     is a 2-chunk task, so it stays PENDING (only 1/2 chunks recorded) —
+        #     is a 2-chunk task, so it stays live (only 1/2 chunks recorded) —
         #     but #0 is now dropped from the solve and its done-colored event
         #     survives (no commit, no orphan-deletion). This exercises per-chunk
         #     revive without the task ever flipping done.
         revive_chunk0_id = revive_chunks["0"]["id"]
+        revive_cid0 = _scheduler_chunk_id(revive_chunks["0"])
+        revive_cid1 = _scheduler_chunk_id(revive_chunks["1"])
+        revive_uuid = next(iter(revive_ids))
         recolor_event(cal, revive_chunk0_id, MARKING.done)
-        d_status, _ = post_resolve(sched, monday)
+        d_status, d_body = post_resolve(sched, monday)
         if d_status != 200:
             raise AssertionError(f"L7 revive: done resolve returned {d_status}")
+        if d_body.get("plan_hash"):
+            plan_hashes.add(d_body["plan_hash"])
+        # The paint was recorded per chunk: #0 left the solve, #1 stays, the
+        # done-scan wrote a colour-confirmed completion row, and the task is
+        # NOT done (1 of 2 chunks) — it keeps the 'committed' status the
+        # earlier commits gave it.
+        split = _chunk_split_problem(d_body.get("schedule", []), revive_cid0, revive_cid1)
+        if split:
+            raise AssertionError(f"L7 revive done-resolve: {split}")
+        _check_completion_row(env, revive_uuid, revive_cid0, want_present=True,
+                              label="L7 revive done-resolve")
+        _assert_status(sched, revive_ids, "committed", "L7 revive done-resolve (1/2 chunks done)")
         # 4b. Paint that same chunk BACK to a non-done color. The next resolve sees
         #     a recorded chunk whose event is present and OFF the done color →
-        #     evidence-gated revive deletes the record, flips the task pending, and
-        #     re-adds chunk #0 to the solve.
+        #     evidence-gated revive deletes the record and re-adds chunk #0 to the
+        #     solve (the task was never done, so its status stays 'committed').
         recolor_event(cal, revive_chunk0_id, MARKING.undone)
         r_status, revive = post_resolve(sched, monday)
         if r_status != 200:
             raise AssertionError(f"L7 revive: revive resolve returned {r_status}")
+        if revive.get("plan_hash"):
+            plan_hashes.add(revive["plan_hash"])
         revive_sched = revive.get("schedule", [])
-        # (revive-a) The revived subject re-enters the schedule (pending again).
+        # The evidence-gated revive deleted the record; the task was never done,
+        # so its status is unchanged (the revive only flips 'done' rows).
+        _check_completion_row(env, revive_uuid, revive_cid0, want_present=False, label="L7 revive")
+        _assert_status(sched, revive_ids, "committed", "L7 revive")
+        # (revive-a) The revived subject re-enters the schedule (status unchanged).
         assert_tasks_present_in_schedule(
             revive_sched, revive_ids,
             "L7 revive (un-painted chunk must re-enter the schedule)",
         )
         # (revive-b) Chunk #0 itself is back in the proposed schedule. The revive
         #     re-adds the completed chunk, so its chunk_id reappears as a placement.
-        revive_chunk0_cid = _scheduler_chunk_id(revive_chunks["0"])
+        revive_chunk0_cid = revive_cid0
         revived_cids = {c.get("chunk_id") for c in revive_sched
                         if c.get("task_id") in revive_ids}
         assert revive_chunk0_cid in revived_cids, (
@@ -1893,13 +2312,12 @@ def run_level_chunks(env: Env, sched: SchedulerClient, cal: CalendarClient,
             elapsed_seconds=elapsed, notes=str(e),
         )
     finally:
-        # Sweep all L7 artifacts. DELETE /v1/tasks/:id removes only the D1 row,
-        # not the committed chunk events (orphan deletion happens only inside
-        # commit.ts when a committed task is absent from a NEW proposed plan), so
-        # the surviving chunk events the commits created must be deleted here or
-        # they leak as residue after every L7 run.
-        delete_regression_tasks_and_templates(sched)
-        delete_l7_calendar_events(cal, monday)
+        # Sweep all L7 artifacts. DELETE /v1/tasks/:id deletes the task's chunk
+        # events from NOW onward (best-effort), so chunks earlier this week, and
+        # any a failed cleanup left, survive it; the calendar sweep below removes
+        # them or they leak as residue after every L7 run.
+        swept = delete_regression_tasks_and_templates(sched)
+        delete_l7_calendar_events(cal, monday, home_tz, swept)
         for h in plan_hashes:
             sched.request("DELETE", f"/v1/plans/{h}")
 
@@ -1922,65 +2340,136 @@ def get_plan_body(sched: SchedulerClient, plan_hash: str) -> dict:
 _WORKER_DIR = Path(__file__).resolve().parent.parent / "worker"
 
 
-def _d1_read_task_cmd(task_id: str) -> list[str]:
-    """`wrangler d1 execute DB --env <SMOKE_WRANGLER_ENV>` — the env's own DB
-    binding, so the same read works on any smoke env's db (scheduler-dev for
-    "dev"). The ALLOWED_DEV_DB_IDS preflight already pinned the target."""
-    return [
-        "npx", "wrangler", "d1", "execute", "DB",
-        "--env", os.environ.get("SMOKE_WRANGLER_ENV", "dev"), "--remote", "--json",
-        "--command",
-        "SELECT scheduled_for, "
-        "json_extract(body,'$.earliest_start') AS earliest_start, "
-        "json_extract(body,'$.pinned_at') AS pinned_at "
-        f"FROM tasks WHERE id='{task_id}'",
-    ]
+def _d1_read_task_cmd(task_id: str, wrangler_env: str) -> list[str]:
+    """The env's own DB binding (_wrangler_env: the env owning D1_DATABASE_ID;
+    an explicit SMOKE_WRANGLER_ENV must agree with it or the run is refused),
+    so the same read works on any smoke env's db, or on the local stack's
+    under SMOKE_TARGET=local ("local"). The command comes from the shared
+    builder (DevD1, which refuses an env the target doesn't allow). The
+    ALLOWED_DEV_DB_IDS preflight already pinned the target."""
+    return _d1_task_reader(wrangler_env)._cmd(_d1_read_task_sql(task_id))
 
 
-def _d1_read_task(task_id: str) -> dict | None:
-    """Read a task's system-internal columns straight from the dev D1 via wrangler.
+def _d1_read_task_sql(task_id: str) -> str:
+    return ("SELECT scheduled_for, "
+            "json_extract(body,'$.earliest_start') AS earliest_start, "
+            "json_extract(body,'$.pinned_at') AS pinned_at "
+            f"FROM tasks WHERE id='{task_id}'")
+
+
+def _d1_task_reader(wrangler_env: str):
+    return _smoke_lib.DevD1(repo_root=_WORKER_DIR.parent, env_name=wrangler_env, timeout_s=120)
+
+
+class D1ReadError(RuntimeError):
+    """wrangler could not read the D1 (tool/creds absent, timeout, non-zero
+    exit, unparseable output). Distinct from "the query returned no rows"."""
+
+
+def _parse_d1_rows(stdout: str) -> list[dict]:
+    """The result rows of one `wrangler d1 execute --json` statement. Tolerates
+    a banner before the JSON. [] means the query ran and matched nothing;
+    anything that isn't a results payload raises D1ReadError — an unparseable
+    read must never look like "no rows"."""
+    start = stdout.find("[")
+    if start < 0:
+        raise D1ReadError(f"no JSON in wrangler output: {stdout.strip()[:200]!r}")
+    try:
+        payload = json.loads(stdout[start:])
+    except ValueError as exc:
+        raise D1ReadError(f"unparseable wrangler output ({exc}): {stdout.strip()[:200]!r}") from exc
+    return _d1_payload_rows(payload)
+
+
+def _d1_payload_rows(payload) -> list[dict]:
+    """The first statement's rows of a parsed `--json` array, strictly:
+    anything but `[{"results": [...]}, ...]` raises D1ReadError."""
+    try:
+        rows = payload[0]["results"]
+    except (KeyError, IndexError, TypeError) as exc:
+        raise D1ReadError(f"unparseable wrangler output ({exc!r}): {str(payload)[:200]!r}") from exc
+    if not isinstance(rows, list):
+        raise D1ReadError(f"wrangler results is not a list: {rows!r}")
+    return rows
+
+
+def _d1_read_task(task_id: str, wrangler_env: str) -> dict | None:
+    """Read a task's system-internal columns straight from the target's D1 via wrangler.
 
     scheduled_for is never exposed over HTTP, so the only way to assert the restamp
-    is a direct D1 read. Runs `wrangler d1 execute DB --env dev --remote` from
-    worker/, under the SAME op-injected Cloudflare creds the deploy commands use —
-    no new secrets. Read-only SELECT against the dev binding (the ALLOWED_DEV_DB_IDS
-    preflight already guarantees the target is dev, never prod). `task_id` is a
-    worker-assigned UUID (no quoting hazard).
+    is a direct D1 read. Runs the shared builder's command (_d1_read_task_cmd ->
+    _smoke_lib.DevD1: `wrangler d1 execute DB --remote --env <wrangler_env>` on a
+    deployed smoke env, under the SAME op-injected Cloudflare creds the deploy
+    commands use, no new secrets; `--local --persist-to <state>` under
+    SMOKE_TARGET=local, where wrangler_env is "local") from worker/. Read-only
+    SELECT; the D1_DATABASE_ID preflight already guarantees a smoke or local D1,
+    never prod. `task_id` is a worker-assigned UUID (no quoting hazard).
 
-    Returns {scheduled_for, earliest_start, pinned_at}, or None if wrangler could
-    not be run at all (tool/creds absent, timeout, unparseable) — the caller then
-    SKIPS the scheduled_for assertion with a notice rather than failing the level on
-    infrastructure. A row that comes back with the WRONG value still fails (caller's
-    job)."""
-    cmd = _d1_read_task_cmd(task_id)
+    Returns {scheduled_for, earliest_start, pinned_at}, or None when the row does
+    not exist. Raises D1ReadError when wrangler could not be run or read; the
+    caller fails the level on that unless --allow-no-d1 (_on_d1_unavailable)."""
+    # Through DevD1, so a busy local D1 is retried like every other harness
+    # read (_smoke_lib LOCAL_D1_BUSY_BACKOFF_S; never on a deployed D1). Its
+    # whole result array, not .query(): query() reads `[]` or a results-less
+    # object as "no rows", and an unparseable read must never look like that.
+    d1 = _d1_task_reader(wrangler_env)
     try:
-        proc = subprocess.run(
-            cmd, cwd=str(_WORKER_DIR), capture_output=True, text=True, timeout=120,
-        )
+        parsed = d1._run_all(_d1_read_task_sql(task_id))
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-        print(f"  (D1 scheduled_for check skipped — wrangler not runnable: {exc})")
-        return None
-    if proc.returncode != 0:
-        print(f"  (D1 scheduled_for check skipped — wrangler exit {proc.returncode}: "
-              f"{proc.stderr.strip()[:200]})")
-        return None
-    try:
-        payload = json.loads(proc.stdout)
-        rows = payload[0]["results"]
-    except (ValueError, KeyError, IndexError) as exc:
-        print(f"  (D1 scheduled_for check skipped — unparseable wrangler output: {exc})")
-        return None
+        raise D1ReadError(f"wrangler not runnable: {exc}") from exc
+    except (RuntimeError, ValueError) as exc:
+        raise D1ReadError(str(exc)[:400]) from exc
+    rows = _d1_payload_rows(parsed)
     return rows[0] if rows else None
 
 
+def _poll_until(read, done, *, attempts: int = 6, delay: float = 2.0, sleep=_time.sleep):
+    """Re-run `read` until `done(value)` or `attempts` reads, sleeping `delay`
+    between them; returns the last value (the caller judges it). D1 reads right
+    after a write can lag (identity-smoke/engine-smoke use the same 6 x 2 s)."""
+    value = read()
+    for _ in range(attempts - 1):
+        if done(value):
+            break
+        sleep(delay)
+        value = read()
+    return value
+
+
+def _on_d1_unavailable(label: str, err: Exception, *, allow: bool) -> None:
+    """An unreadable D1 fails the check (AssertionError) unless --allow-no-d1,
+    which downgrades it to a printed notice."""
+    if not allow:
+        raise AssertionError(
+            f"{label}: D1 read failed ({err}); pass --allow-no-d1 to skip the D1 checks"
+        )
+    print(f"  ({label}: D1 check skipped under --allow-no-d1 — {err})")
+
+
+def _d1_query(env: Env, sql: str) -> list[dict]:
+    """A read-only query against the target env's D1 (DevD1 via d1_for_db_id).
+    Any wrangler failure is a D1ReadError."""
+    d1 = _smoke_lib.d1_for_db_id(env.d1_database_id, _WORKER_DIR.parent)
+    try:
+        return d1.query(sql)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise D1ReadError(str(exc)) from exc
+
+
 def _to_ms(value: str | None) -> float | None:
-    """Parse an ISO datetime (Z or offset) to epoch seconds, else None."""
+    """Parse an ISO datetime (Z, offset, or naive = UTC) to epoch seconds, else None."""
     if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         return None
+    if dt.tzinfo is None:
+        # A naive value is UTC, as the worker reads it (JS Date.parse in a
+        # Worker): the resolve window the harness sends, plan windows, deadlines.
+        # Never the runner host's zone.
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
 
 
 def _instants_equal(a: str | None, b: str | None) -> bool:
@@ -2063,6 +2552,38 @@ def _churn_anchor_mismatches(
     return out
 
 
+def _churn_of(plan_body: dict) -> float | None:
+    """Pure: the churn component of a stored plan body's objective
+    (body.objective.components.churn), or None when absent. The resolve
+    RESPONSE carries no objective; read the body via GET /v1/plans/{hash}."""
+    comps = ((plan_body.get("objective") or {}).get("components")) or {}
+    churn = comps.get("churn")
+    return churn if isinstance(churn, (int, float)) else None
+
+
+def _anchor_state_problems(
+    *, anchor_body: dict, plan_a: dict, statuses: dict[str, str | None], dragged: dict[str, str],
+) -> list[str]:
+    """Pure: the L8 anchor sub-leg's state checks beyond the placement match.
+    The week-A re-resolve's stored body must cost zero churn (every chunk held
+    at the drag-patched baseline), week A's plan (GET /v1/plans/{hash_a}) must
+    still be committed, and every dragged task (`dragged`: uuid -> leg) must
+    still read status "committed". Returns one message per failure."""
+    out: list[str] = []
+    churn = _churn_of(anchor_body)
+    if churn is None:
+        out.append("re-resolve plan body has no objective.components.churn")
+    elif churn != 0:
+        out.append(f"re-resolve objective churn={churn!r}, want 0 (a chunk moved off the baseline)")
+    if not plan_a.get("committed_at"):
+        out.append(f"week-A plan {plan_a.get('plan_hash')!r} committed_at is {plan_a.get('committed_at')!r}")
+    for uuid, leg in dragged.items():
+        st = statuses.get(uuid)
+        if st != "committed":
+            out.append(f"{leg} ({uuid}): status {st!r}, want 'committed'")
+    return out
+
+
 def _l8_ext_to_uuid(sched: SchedulerClient, fixtures: list[MoveFixture]) -> dict[str, str]:
     """Map each L8 fixture's source.external_id to the worker-assigned UUID
     (mirrors _l6_ext_to_uuid; POST assigns the id server-side)."""
@@ -2078,20 +2599,16 @@ def _l8_ext_to_uuid(sched: SchedulerClient, fixtures: list[MoveFixture]) -> dict
     return out
 
 
-def delete_l8_calendar_events(cal: CalendarClient, monday: date) -> None:
+def delete_l8_calendar_events(
+    cal: CalendarClient, monday: date, home_tz: str | None, task_ids: set[str],
+) -> None:
     """Delete L8 residue from the calendar for the week of `monday`. Identical in
     shape to delete_l6/l7_calendar_events: L8 COMMITS, so it creates scheduler-owned
-    chunk events that DELETE /v1/tasks/:id does not orphan-delete. Match on the
-    worker-stamped scheduler_chunk_id private property (authoritative — survives the
-    hand-drag, which only re-times the event) and, defensively, the '[regsmoke L8]'
-    task-title prefix for titled residue."""
-    time_min = f"{monday.isoformat()}T00:00:00Z"
-    time_max = f"{(monday + timedelta(days=7)).isoformat()}T00:00:00Z"
-    for ev in cal.list_events(time_min, time_max):
-        is_chunk = _scheduler_chunk_id(ev) is not None
-        is_titled = ev.get("summary", "").startswith(_L8_TITLE_PREFIX)
-        if is_chunk or is_titled:
-            cal.delete_event(ev["id"])
+    chunk events that DELETE /v1/tasks/:id only best-effort deletes. Match on the
+    worker-stamped scheduler_chunk_id of one of this run's tasks (survives the
+    hand-drag, which only re-times the event) or the '[regsmoke L8]' task-title
+    prefix for titled residue (_sweep_commit_residue)."""
+    _sweep_commit_residue(cal, monday, home_tz, task_ids, _L8_TITLE_PREFIX)
 
 
 def run_level_move(env: Env, sched: SchedulerClient, cal: CalendarClient,
@@ -2112,10 +2629,11 @@ def run_level_move(env: Env, sched: SchedulerClient, cal: CalendarClient,
 
     scheduled_for (the restamp) is system-internal and not exposed over HTTP, so it
     is asserted by reading the dev D1 directly via wrangler (_d1_read_task), using
-    the same op-injected Cloudflare creds the deploy commands use. If wrangler is not
-    runnable in the environment, that one assertion is skipped (with a notice) rather
-    than failing the level — the HTTP-observable surfaces (plan body, earliest_start,
-    pinned_at) are always asserted.
+    the same op-injected Cloudflare creds the deploy commands use. If wrangler can't
+    read the D1, the level FAILs unless --allow-no-d1 (then that one assertion is
+    skipped with a notice); a missing row always fails. The HTTP-observable
+    surfaces (plan body, earliest_start, pinned_at) are always asserted. The anchor
+    sub-leg also reads the re-resolve's stored body: objective churn must be 0.
 
     NOTE: depends on a live Google push subscription delivering the drag as a
     webhook. A non-delivery surfaces as a poll-timeout AssertionError — a real
@@ -2131,14 +2649,15 @@ def run_level_move(env: Env, sched: SchedulerClient, cal: CalendarClient,
     week_b: date | None = None
     legs_ok = 0
     try:
-        # Live push subscription so the drag delivers a webhook.
-        sched.request("POST", "/v1/webhook/subscribe").raise_for_status()
-        delete_regression_tasks_and_templates(sched)
+        # Live push subscription so the drag delivers a webhook. Provider refusal
+        # is a 200 with subscribed:false, so read the body.
+        _require_subscribed(sched, "L8")
+        swept = delete_regression_tasks_and_templates(sched)
 
         week_a = find_blank_monday(cal, date.today(), 2)
         week_b = week_a + timedelta(days=7)
-        delete_l8_calendar_events(cal, week_a)
-        delete_l8_calendar_events(cal, week_b)
+        delete_l8_calendar_events(cal, week_a, home_tz, swept)
+        delete_l8_calendar_events(cal, week_b, home_tz, swept)
 
         fixtures = gen_move_fixtures(week_a, week_b)
         for fx in fixtures:
@@ -2150,9 +2669,11 @@ def run_level_move(env: Env, sched: SchedulerClient, cal: CalendarClient,
         # every week-A drag is a drag on a NON-latest committed plan (X5). Once week
         # A is committed its tasks carry a scheduled_for anchor in week A and are
         # window-shed from week B's resolve, so committing week B leaves them intact.
-        a_body = _commit_resolve(sched, week_a, plan_hashes, "L8 week-A baseline")
+        a_body = _commit_resolve(sched, week_a, plan_hashes, "L8 week-A baseline",
+                                 cal=cal, env=env)
         hash_a = a_body.get("plan_hash")
-        b_body = _commit_resolve(sched, week_b, plan_hashes, "L8 week-B baseline (latest committed)")
+        b_body = _commit_resolve(sched, week_b, plan_hashes, "L8 week-B baseline (latest committed)",
+                                 cal=cal, env=env)
         hash_b = b_body.get("plan_hash")
         if not hash_a or not hash_b:
             raise AssertionError(f"L8: missing committed plan hash (A={hash_a!r} B={hash_b!r})")
@@ -2172,6 +2693,13 @@ def run_level_move(env: Env, sched: SchedulerClient, cal: CalendarClient,
         filler_start0 = next(
             (e.get("start") for e in b_sched0 if e.get("task_id") == filler_uuid), None
         )
+        # X5 needs the week-B filler placed, or the "latest plan untouched" check
+        # below has nothing to compare and would silently not run.
+        if not filler_uuid or filler_start0 is None:
+            raise AssertionError(
+                f"L8 X5: week-B filler not placed in the latest committed plan {hash_b} "
+                f"(filler task {filler_uuid!r}) — X5 can't be checked"
+            )
 
         tue = week_a + timedelta(days=1)
         # Drag targets by task UUID, for the anchor sub-leg after the drag legs.
@@ -2212,9 +2740,15 @@ def run_level_move(env: Env, sched: SchedulerClient, cal: CalendarClient,
 
             # (3) scheduled_for is system-internal (not exposed over HTTP) — read it
             # straight from the dev D1 via wrangler and assert the restamp followed
-            # the drag. Skips (does not fail) if wrangler is not runnable here.
-            row = _d1_read_task(uuid)
-            if row is not None:
+            # the drag. An unreadable D1 fails the leg unless --allow-no-d1; a
+            # missing row always fails.
+            try:
+                row = _d1_read_task(uuid, _wrangler_env(env))
+            except D1ReadError as exc:
+                _on_d1_unavailable(f"L8 {leg}", exc, allow=OPTIONS.allow_no_d1)
+            else:
+                if row is None:
+                    raise AssertionError(f"L8 {leg}: no D1 tasks row for {uuid}")
                 sf = row.get("scheduled_for")
                 if not _instants_equal(sf, start_z):
                     raise AssertionError(
@@ -2226,7 +2760,7 @@ def run_level_move(env: Env, sched: SchedulerClient, cal: CalendarClient,
             legs_ok += 1
 
             # X5: after the first (basic) drag, the LATEST week (B) must be untouched.
-            if leg == "basic" and filler_uuid and filler_start0 is not None:
+            if leg == "basic":
                 b_sched1 = get_plan_body(sched, hash_b).get("schedule", [])
                 filler_start1 = next(
                     (e.get("start") for e in b_sched1 if e.get("task_id") == filler_uuid), None
@@ -2259,9 +2793,25 @@ def run_level_move(env: Env, sched: SchedulerClient, cal: CalendarClient,
                 "plan — churn baseline lost (the #83 wrong-week/empty-baseline class): "
                 + "; ".join(mismatches)
             )
-        churn = (anchor_body.get("objective", {}).get("components", {}) or {}).get("churn")
+        # The resolve response carries no objective; the stored plan body does.
+        anchor_hash = anchor_body.get("plan_hash")
+        if not anchor_hash:
+            raise AssertionError(f"L8 anchor: week-A re-resolve returned no plan_hash: {anchor_body!r}")
+        anchor_stored = get_plan_body(sched, anchor_hash)
+        r_a = sched.request("GET", f"/v1/plans/{hash_a}")
+        r_a.raise_for_status()
+        tasks_now = _tasks_by_id(sched)
+        problems = _anchor_state_problems(
+            anchor_body=anchor_stored,
+            plan_a=r_a.json(),
+            statuses={u: (tasks_now.get(u) or {}).get("status") for u in want_by_task},
+            dragged={u: leg for u, (leg, _z) in want_by_task.items()},
+        )
+        if problems:
+            raise AssertionError("L8 anchor: " + "; ".join(problems))
         print(f"L8 anchor OK: week-A re-resolve kept all {len(want_by_task)} dragged chunks "
-              f"in place (baseline = patched non-latest week-A plan; objective churn={churn!r})")
+              f"in place with objective churn=0; week-A plan {hash_a} still committed and "
+              f"every dragged task still 'committed'")
         legs_ok += 1
 
         elapsed = (datetime.now(tz=timezone.utc) - started).total_seconds()
@@ -2287,65 +2837,129 @@ def run_level_move(env: Env, sched: SchedulerClient, cal: CalendarClient,
             # Sweep all L8 artifacts (D1 rows by source tag; committed chunk events in
             # BOTH weeks by chunk-id/title; best-effort plan deletes — committed plans
             # 409 and expire via TTL, matching L6/L7).
-            delete_regression_tasks_and_templates(sched)
+            swept = delete_regression_tasks_and_templates(sched)
             if week_a is not None:
-                delete_l8_calendar_events(cal, week_a)
+                delete_l8_calendar_events(cal, week_a, home_tz, swept)
             if week_b is not None:
-                delete_l8_calendar_events(cal, week_b)
+                delete_l8_calendar_events(cal, week_b, home_tz, swept)
             for h in plan_hashes:
                 sched.request("DELETE", f"/v1/plans/{h}")
 
 
-def delete_lom_calendar_events(cal: CalendarClient, monday: date) -> None:
+def delete_lom_calendar_events(
+    cal: CalendarClient, monday: date, home_tz: str | None, task_ids: set[str],
+) -> None:
     """Delete owned-meetings scenario residue from the calendar for the week of `monday`.
 
     The scenario commits (to observe the patch of the meeting event), so it
     creates scheduler-owned chunk events. Match on:
-      (a) the worker-stamped scheduler_chunk_id private extended property (chunk
-          events), and
+      (a) the worker-stamped scheduler_chunk_id of one of this run's tasks
+          (chunk events), or
       (b) the '[regsmoke LOM]' task-title prefix (titled residue from a
           half-committed run, or the meeting event itself whose summary carries
           this prefix)."""
-    time_min = f"{monday.isoformat()}T00:00:00Z"
-    time_max = f"{(monday + timedelta(days=7)).isoformat()}T00:00:00Z"
-    for ev in cal.list_events(time_min, time_max):
-        is_chunk = _scheduler_chunk_id(ev) is not None
-        is_titled = ev.get("summary", "").startswith(_LOM_TITLE_PREFIX)
-        if is_chunk or is_titled:
-            cal.delete_event(ev["id"])
+    _sweep_commit_residue(cal, monday, home_tz, task_ids, _LOM_TITLE_PREFIX)
+
+
+def _read_owned_meetings_flag(
+    wrangler_env: str, *, environ=None, fetch=None, http_get=None,
+) -> tuple[str | None, str | None]:
+    """(value, None) for the deployed OWNED_MEETINGS_ENABLED var ("false" when
+    the deployment doesn't set it — the worker's default), or (None, reason)
+    when it can't be read: no CLOUDFLARE_API_TOKEN in the environment (the
+    op-run env carries it), or a settings-API error. SMOKE_TARGET=local reads
+    the launcher's /__local/vars instead (no token, no Cloudflare API)."""
+    environ = os.environ if environ is None else environ
+    if _smoke_lib.is_local_target(environ):
+        try:
+            deployed = _smoke_lib.fetch_local_vars(
+                environ=environ, **({"http_get": http_get} if http_get else {}))
+        except (RuntimeError, httpx.HTTPError, OSError, ValueError) as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+        return deployed.get("OWNED_MEETINGS_ENABLED", "false"), None
+    fetch = _smoke_lib.fetch_deployed_vars if fetch is None else fetch
+    token = environ.get("CLOUDFLARE_API_TOKEN")
+    if not token:
+        return None, "CLOUDFLARE_API_TOKEN is not set, so OWNED_MEETINGS_ENABLED can't be read off the deployment"
+    account = environ.get("CLOUDFLARE_ACCOUNT_ID") or _smoke_lib.DEFAULT_ACCOUNT_ID
+    try:
+        deployed = fetch(account, _smoke_lib.script_name_for(wrangler_env), token)
+    except (RuntimeError, httpx.HTTPError, OSError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    return deployed.get("OWNED_MEETINGS_ENABLED", "false"), None
+
+
+def _find_imported_meeting(tasks: list[dict], owned_event_id: str) -> str | None:
+    """Pure: the id of the task the worker imported from THIS fixture event
+    (source {kind:"meeting", external_id:<event id>}); any other meeting row
+    doesn't count."""
+    for t in tasks:
+        src = t.get("source") or {}
+        if src.get("kind") == "meeting" and src.get("external_id") == owned_event_id and isinstance(t.get("id"), str):
+            return t["id"]
+    return None
+
+
+def _owned_meetings_gate(
+    flag: str | None, flag_error: str | None, *, imported: bool,
+) -> tuple[str, str]:
+    """Pure: what the owned-meetings level does after its resolve —
+    ("run", "") to go on to the move/commit assertions, ("fail", why), or
+    ("skip", "SKIP: why") when the import was not exercised. The worker
+    imports an event only when it's on (exactly "true") AND the event is an
+    owned movable meeting (organizer.self plus a non-self attendee). The
+    fixture event has NO attendee (a real one needs a second identity), so
+    today it never imports and the level is an honest SKIP; meeting-smoke is
+    the import test. An import with the flag known off is a FAIL (the flag
+    must gate it)."""
+    on = flag == "true"
+    if imported:
+        if flag is not None and not on:
+            return "fail", (
+                f"OWNED_MEETINGS_ENABLED={flag!r} (off) but the fixture event was imported "
+                f"as a meeting task — the flag does not gate the import"
+            )
+        return "run", ""
+    if flag is None:
+        return "skip", f"SKIP: could not read OWNED_MEETINGS_ENABLED ({flag_error}); the import was not exercised"
+    if not on:
+        return "skip", f"SKIP: OWNED_MEETINGS_ENABLED is off ({flag!r}); the import was not exercised"
+    return "skip", (
+        "SKIP: the fixture event has no attendee, so it is never an owned movable meeting "
+        "(a real attendee needs a second identity); meeting-smoke is the import test"
+    )
 
 
 def run_level_owned_meetings(
     env: Env, sched: SchedulerClient, cal: CalendarClient, home_tz: str, _monday: date
 ) -> LevelResult:
-    """Owned-meetings scenario — requires OWNED_MEETINGS_ENABLED=true + re-consent.
+    """Owned-meetings scenario.
 
-    Self-contained: finds its own blank future week. Skips cleanly (PASS with a
-    notice) when:
-      - OWNED_MEETINGS_ENABLED is OFF in the target env (meeting task absent
-        from /v1/tasks after resolve — degrade to immovable is not a failure).
-      - The test account has not yet re-consented to calendar.freebusy (same
-        degrade: the meeting imports as immovable, resolve does NOT move it).
+    Self-contained: finds its own blank future week. Reads
+    OWNED_MEETINGS_ENABLED off the deployment (CLOUDFLARE_API_TOKEN) and
+    decides with _owned_meetings_gate: today the fixture event has no
+    attendee, so the worker never imports it and the level reports SKIP
+    (never PASS, never counted as a pass; meeting-smoke is the import test).
+    An import with the flag off FAILs.
 
     Steps:
       1. Seed the owned meeting + a filler deep-work task (so the week is
          non-trivial); create the attendee's "busy" blocking event on Tuesday.
       2. Run /v1/resolve. Assert HTTP 200.
-      3. Check whether the feature is active (look for a task row with
-         source.kind=="meeting" matching our fixture). If absent → SKIP notice.
-      4. If active: assert the proposed schedule moves the meeting task to the
-         better slot (Wednesday 10:00), not the blocked slot (Tuesday 09:00).
-         Assert warnings is absent or empty (all attendees known).
-      5. Commit the plan. Assert the meeting's Google Calendar event is patched
-         to the new start/end (confirming sendUpdates=all fired).
+      3. Detect THIS fixture event's import (a task with source.kind "meeting"
+         and external_id == the event id) and gate on it.
+      4. If imported: assert the meeting is scheduled, moved off the blocked
+         slot (Tuesday 09:00), and the resolve carries no warnings.
+      5. Commit the plan. Assert the meeting's calendar event is patched off
+         the blocked slot to the planned start (sendUpdates=all fired).
     """
     started = datetime.now(tz=timezone.utc)
     plan_hashes: set[str] = set()
     monday: date | None = None
     try:
-        delete_regression_tasks_and_templates(sched)
+        swept = delete_regression_tasks_and_templates(sched)
         monday = find_blank_monday(cal, date.today(), 1)
-        delete_lom_calendar_events(cal, monday)
+        delete_lom_calendar_events(cal, monday, home_tz, swept)
 
         fx = gen_owned_meeting_fixture(monday, home_tz)
 
@@ -2393,46 +3007,25 @@ def run_level_owned_meetings(
 
         schedule = body.get("schedule", [])
 
-        # 3. Detect whether the feature is active: look for a scheduled task
-        #    whose chunk overlaps the BETTER slot (not the bad slot). If the
-        #    feature is OFF or the scope is absent, the meeting is either absent
-        #    from the schedule or placed at its original bad slot — skip cleanly.
-        meeting_task_id: str | None = None
-        r2 = sched.request("GET", "/v1/tasks")
-        r2.raise_for_status()
-        for t in r2.json().get("tasks", []):
-            src = t.get("source") or {}
-            if src.get("kind") == "meeting" and isinstance(t.get("id"), str):
-                meeting_task_id = t["id"]
-                break
-
-        if meeting_task_id is None:
-            print(
-                "owned-meetings SKIP: no meeting task found in /v1/tasks — "
-                "OWNED_MEETINGS_ENABLED is OFF or account has not re-consented "
-                "to calendar.freebusy (degrade to immovable is expected behaviour)"
-            )
+        # 3. Did the worker import THIS fixture event? Gate on it and the flag.
+        meeting_task_id = _find_imported_meeting(
+            list(_tasks_by_id(sched).values()), owned_event_id,
+        )
+        flag, flag_error = _read_owned_meetings_flag(_wrangler_env(env))
+        outcome, note = _owned_meetings_gate(flag, flag_error, imported=meeting_task_id is not None)
+        if outcome == "fail":
+            raise AssertionError(f"owned-meetings FAILED: {note}")
+        if outcome == "skip":
+            print(f"owned-meetings {note}")
             elapsed = (datetime.now(tz=timezone.utc) - started).total_seconds()
-            return LevelResult(
-                level="owned-meetings", passed=True, http_status=200,
-                scheduled_count=0, dropped_count=0, elapsed_seconds=elapsed,
-                notes="SKIP: feature OFF or scope not consented",
-            )
+            return _skip_result("owned-meetings", elapsed, note)
 
-        # 4. Feature IS active. Assert the meeting was moved to the better slot.
+        # 4. Imported. Assert the meeting is scheduled and moved off the bad slot.
         meeting_chunks = [c for c in schedule if c.get("task_id") == meeting_task_id]
         if not meeting_chunks:
-            print(
-                "owned-meetings SKIP: meeting task exists but is not in the "
-                "schedule — it may have been dropped (e.g. no attendee free/busy "
-                "data returned, attendees all unknown). This indicates the scope "
-                "was not consented; skipping move assertion."
-            )
-            elapsed = (datetime.now(tz=timezone.utc) - started).total_seconds()
-            return LevelResult(
-                level="owned-meetings", passed=True, http_status=200,
-                scheduled_count=0, dropped_count=0, elapsed_seconds=elapsed,
-                notes="SKIP: meeting scheduled but no free/busy gate fired",
+            raise AssertionError(
+                f"owned-meetings FAILED: imported meeting task {meeting_task_id} is not in "
+                f"the proposed schedule (dropped={body.get('dropped')!r})"
             )
 
         # The meeting must NOT be at the original bad slot and MUST be at or
@@ -2455,13 +3048,10 @@ def run_level_owned_meetings(
                 f"should have moved it (attendee busy at that slot)."
             )
 
-        # warnings should be absent or empty (all attendees resolved via freebusy).
-        warnings = body.get("warnings") or []
-        if warnings:
-            print(
-                f"owned-meetings NOTICE: resolve returned warnings={warnings!r} "
-                f"(attendee availability may be partially unknown — acceptable)"
-            )
+        # Every attendee's availability was known: no warnings.
+        warn = _warnings_problem(body, "owned-meetings FAILED")
+        if warn:
+            raise AssertionError(warn)
 
         print(
             f"owned-meetings: meeting task {meeting_task_id} moved away from "
@@ -2470,26 +3060,27 @@ def run_level_owned_meetings(
         )
 
         # 5. Commit the plan and verify the meeting event is patched on the calendar.
+        if not plan_hash:
+            raise AssertionError(f"owned-meetings: resolve returned no plan_hash: {body!r}")
         c_status, c_body = post_commit(sched, plan_hash)
-        if c_status != 200:
-            raise AssertionError(
-                f"owned-meetings: commit returned {c_status}: {c_body!r}"
-            )
+        problem = _commit_body_problem(c_status, c_body, schedule)
+        if problem:
+            raise AssertionError(f"owned-meetings: {problem}")
 
-        # Read back the meeting event from the calendar and verify start changed.
+        # Read back THIS meeting event from the calendar (by its id) and verify
+        # it now sits at the planned start.
         meeting_new_start = meeting_chunks[0]["start"]
         meeting_events_after = [
             ev for ev in cal.list_events(
-                f"{monday.isoformat()}T00:00:00Z",
-                f"{(monday + timedelta(days=7)).isoformat()}T00:00:00Z",
+                f"{(monday - timedelta(days=1)).isoformat()}T00:00:00Z",
+                f"{(monday + timedelta(days=8)).isoformat()}T00:00:00Z",
             )
-            if ev.get("summary", "").startswith(_LOM_TITLE_PREFIX)
-            and "attendee busy" not in ev.get("summary", "")
+            if ev.get("id") == owned_event_id
         ]
 
         if not meeting_events_after:
             raise AssertionError(
-                "owned-meetings: no meeting event found on the calendar after "
+                "owned-meetings: the meeting event is gone from the calendar after "
                 "commit — the event was not patched or was deleted unexpectedly"
             )
 
@@ -2508,6 +3099,11 @@ def run_level_owned_meetings(
                 f"Event: {meeting_events_after[0]!r}"
             )
 
+        if not _instants_equal(event_start_raw, meeting_new_start):
+            raise AssertionError(
+                f"owned-meetings: calendar event starts {event_start_raw!r} after commit, "
+                f"want the planned {meeting_new_start!r}"
+            )
         print(
             f"owned-meetings OK: calendar event patched to "
             f"{event_start_raw!r} (was {fx.slot_start_iso!r})"
@@ -2527,9 +3123,9 @@ def run_level_owned_meetings(
             elapsed_seconds=elapsed, notes=str(e),
         )
     finally:
-        delete_regression_tasks_and_templates(sched)
+        swept = delete_regression_tasks_and_templates(sched)
         if monday is not None:
-            delete_lom_calendar_events(cal, monday)
+            delete_lom_calendar_events(cal, monday, home_tz, swept)
         for h in plan_hashes:
             sched.request("DELETE", f"/v1/plans/{h}")
 
@@ -2558,7 +3154,26 @@ def create_meetings(cal: CalendarClient, meetings: list[MeetingFixture]) -> list
     return ids
 
 
-def delete_regression_calendar_events(cal: CalendarClient, monday: date, label: str) -> None:
+def _sweep_commit_residue(
+    cal: CalendarClient, monday: date, home_tz: str | None, task_ids: set[str], title_prefix: str,
+) -> None:
+    """The commit levels' calendar sweep over the owner's local week of
+    `monday`: a scheduler chunk of one of THIS run's tasks (`task_ids`, the
+    ids delete_regression_tasks_and_templates just deleted), or an event
+    carrying the level's task-title prefix (residue of a prior aborted run,
+    whose task ids are gone). Never any other chunk: a shared calendar can
+    carry another deployment's or a real task's chunks in the same week."""
+    time_min, time_max = _smoke_lib.local_week_span(monday, home_tz)
+    for ev in cal.list_events(time_min, time_max):
+        own = _task_id_of_chunk(ev) in task_ids
+        titled = (ev.get("summary") or "").startswith(title_prefix)
+        if own or titled:
+            cal.delete_event(ev["id"])
+
+
+def delete_regression_calendar_events(
+    cal: CalendarClient, monday: date, label: str, home_tz: str | None,
+) -> None:
     """Delete every event in the window whose summary starts with the level anchor.
 
     NOTE: this matches the '[regression-smoke L{label}]' summary the harness
@@ -2568,61 +3183,49 @@ def delete_regression_calendar_events(cal: CalendarClient, monday: date, label: 
     '[regsmoke L6] ...' lands with that summary, which this sweep would miss.
     L6 commits events, so it uses delete_l6_calendar_events instead."""
     prefix = f"[regression-smoke L{label}]"
-    time_min = f"{monday.isoformat()}T00:00:00Z"
-    time_max = f"{(monday + timedelta(days=7)).isoformat()}T00:00:00Z"
+    time_min, time_max = _smoke_lib.local_week_span(monday, home_tz)
     for ev in cal.list_events(time_min, time_max):
         if ev.get("summary", "").startswith(prefix):
             cal.delete_event(ev["id"])
 
 
-def delete_l6_calendar_events(cal: CalendarClient, monday: date) -> None:
+def delete_l6_calendar_events(
+    cal: CalendarClient, monday: date, home_tz: str | None, task_ids: set[str],
+) -> None:
     """Delete L6 residue from the calendar for the week of `monday`.
 
-    L6 is the only level that COMMITS, so it is the only one that creates
-    scheduler-owned chunk events. Deleting the D1 task rows
-    (delete_regression_tasks_and_templates) does NOT orphan-delete those events:
-    DELETE /v1/tasks/:id just removes the row; orphan deletion only happens
-    inside commit.ts when a committed task is absent from a NEW proposed plan.
+    L6 COMMITS (as do L7 and L8), so it creates scheduler-owned chunk events.
+    Deleting the D1 task rows (delete_regression_tasks_and_templates) removes
+    only the chunks from NOW onward (DELETE /v1/tasks/:id is best-effort and
+    future-only), and L6 runs the CURRENT week, so its earlier chunks survive.
     So the harness must remove the chunk events itself.
 
     The generic delete_regression_calendar_events(.., 6) sweep can't: on commit
     the worker sets each chunk event's summary to the owning task's TITLE
     ('[regsmoke L6] ...'), not '[regression-smoke L6]'. We instead match on the
-    worker-stamped scheduler_chunk_id private extended property (authoritative —
-    it identifies a scheduler-owned chunk regardless of summary) and, defensively,
-    on the '[regsmoke L6]' task-title prefix to catch any titled residue."""
-    time_min = f"{monday.isoformat()}T00:00:00Z"
-    time_max = f"{(monday + timedelta(days=7)).isoformat()}T00:00:00Z"
-    for ev in cal.list_events(time_min, time_max):
-        is_chunk = _scheduler_chunk_id(ev) is not None
-        is_titled = ev.get("summary", "").startswith(_L6_TITLE_PREFIX)
-        if is_chunk or is_titled:
-            cal.delete_event(ev["id"])
+    worker-stamped scheduler_chunk_id of one of this run's tasks (regardless of
+    summary) or on the '[regsmoke L6]' task-title prefix for titled residue
+    (_sweep_commit_residue); never another task's chunk."""
+    _sweep_commit_residue(cal, monday, home_tz, task_ids, _L6_TITLE_PREFIX)
 
 
-def delete_l7_calendar_events(cal: CalendarClient, monday: date) -> None:
+def delete_l7_calendar_events(
+    cal: CalendarClient, monday: date, home_tz: str | None, task_ids: set[str],
+) -> None:
     """Delete L7 residue from the calendar for the week of `monday`.
 
     L7, like L6, COMMITS — so it creates scheduler-owned chunk events that
-    DELETE /v1/tasks/:id does not orphan-delete (orphan deletion only happens
-    inside commit.ts when a committed task is absent from a NEW proposed plan).
-    The harness must remove those chunk events itself.
+    DELETE /v1/tasks/:id removes only from NOW onward (best-effort), and L7
+    runs the CURRENT week. The harness must remove those chunk events itself.
 
     Match is identical to delete_l6_calendar_events but on the L7 task-title
     prefix: on commit the worker stamps each chunk event's summary with the
     owning task's TITLE ('[regsmoke L7] ...'), not '[regression-smoke L7]', so
     the generic delete_regression_calendar_events(.., 7) sweep would miss them.
-    We match on the worker-stamped scheduler_chunk_id private extended property
-    (authoritative — identifies a scheduler-owned chunk regardless of summary)
-    and, defensively, on the '[regsmoke L7]' task-title prefix for titled
-    residue from a half-committed run."""
-    time_min = f"{monday.isoformat()}T00:00:00Z"
-    time_max = f"{(monday + timedelta(days=7)).isoformat()}T00:00:00Z"
-    for ev in cal.list_events(time_min, time_max):
-        is_chunk = _scheduler_chunk_id(ev) is not None
-        is_titled = ev.get("summary", "").startswith(_L7_TITLE_PREFIX)
-        if is_chunk or is_titled:
-            cal.delete_event(ev["id"])
+    We match on the worker-stamped scheduler_chunk_id of one of this run's tasks
+    or on the '[regsmoke L7]' task-title prefix for titled residue from a
+    half-committed run (_sweep_commit_residue)."""
+    _sweep_commit_residue(cal, monday, home_tz, task_ids, _L7_TITLE_PREFIX)
 
 
 def _task_is_harness(body: dict, template_ids: set[str]) -> bool:
@@ -2667,7 +3270,7 @@ def _harness_template_ids(sched: SchedulerClient) -> set[str]:
     }
 
 
-def delete_regression_tasks_and_templates(sched: SchedulerClient) -> None:
+def delete_regression_tasks_and_templates(sched: SchedulerClient) -> set[str]:
     """Delete every harness-tagged task + template via the public API.
 
     Order is load-bearing: we resolve the live harness template IDs FIRST, then
@@ -2675,17 +3278,22 @@ def delete_regression_tasks_and_templates(sched: SchedulerClient) -> None:
     templates. Deleting templates first would sever the template→occurrence link
     and orphan the occurrences (template gone → no template_id match → invisible
     to this loop). This per-level cleanup is orphan-free by construction; the
-    title-based catch-all that mops up legacy orphans lives in reset-smoke-env.py."""
+    title-based catch-all that mops up legacy orphans lives in reset-smoke-env.py.
+    Returns the deleted task ids: the commit levels' calendar sweeps delete only
+    those tasks' chunks."""
     template_ids = _harness_template_ids(sched)
     r = sched.request("GET", "/v1/tasks")
     r.raise_for_status()
+    deleted: set[str] = set()
     for t in r.json().get("tasks", []):
         if _task_is_harness(t, template_ids):
             tid = t.get("id")
             if isinstance(tid, str):
                 sched.request("DELETE", f"/v1/tasks/{tid}")
+                deleted.add(tid)
     for template_id in template_ids:
         sched.request("DELETE", f"/v1/templates/{template_id}")
+    return deleted
 
 
 def list_harness_task_ids(sched: SchedulerClient) -> set[str]:
@@ -2701,6 +3309,276 @@ def list_harness_task_ids(sched: SchedulerClient) -> set[str]:
     }
 
 
+def _dropped_count_problem(level: Level, n_dropped: int) -> str | None:
+    """Pure: the harness drop count against the level's exact count (where
+    the optimum is known) and ceiling."""
+    if level.expected_dropped_exact is not None and n_dropped != level.expected_dropped_exact:
+        return f"harness dropped={n_dropped}, want exactly {level.expected_dropped_exact}"
+    if level.expected_dropped_max is not None and n_dropped > level.expected_dropped_max:
+        return f"harness dropped={n_dropped} exceeds max {level.expected_dropped_max}"
+    return None
+
+
+def _warnings_problem(body: dict, label: str) -> str | None:
+    """Pure: resolve `warnings` come only from owned movable meetings (unknown
+    attendee availability, a must-include drop beside a kept meeting). None of
+    the generic levels' fixtures, nor the owned-meetings fixture's import path,
+    may produce one."""
+    warnings = body.get("warnings") or []
+    if warnings:
+        return f"{label}: resolve returned warnings={warnings!r}, want none"
+    return None
+
+
+def _task_label(
+    body: dict, fixtures: Fixtures, template_ids: dict[str, str] | None, home_tz: str | None,
+) -> str:
+    """Pure: how a coverage message names a harness task. A POSTed task by its
+    fixture external_id; a template occurrence (external_id None) by its
+    template (the fixture id when template_ids resolves its template_id, else
+    its title), occurrence_date, pinned_at and earliest_start. GET /v1/tasks
+    carries no occurrence_date, so it is pinned_at's date in the template's
+    pin zone (pinned_tz, else home_tz) — the materialiser's own occ — and "?"
+    when that can't be worked out."""
+    ext = (body.get("source") or {}).get("external_id")
+    if ext is not None or not body.get("template_id"):
+        return str(ext)
+    by_uuid = {u: fid for fid, u in (template_ids or {}).items()}
+    fid = by_uuid.get(body["template_id"])
+    tmpl = next((t for t in fixtures.templates if t.id == fid), None)
+    name = fid or body.get("title") or f"template_id {body['template_id']}"
+    occ = body.get("occurrence_date")
+    pa = body.get("pinned_at")
+    zone_name = (tmpl.body.get("pinned_tz") if tmpl else None) or home_tz
+    if occ is None and pa and zone_name:
+        pa_s = _to_ms(pa)
+        zone = tz.gettz(zone_name)
+        if pa_s is not None and zone is not None:
+            occ = datetime.fromtimestamp(pa_s, tz=zone).date().isoformat()
+    return (
+        f"template {name} occurrence_date={occ or '?'} pinned_at={pa} "
+        f"earliest_start={body.get('earliest_start')}"
+    )
+
+
+def _coverage_mismatches(
+    schedule: list[dict], dropped: list[dict], fixtures: Fixtures,
+    harness_tasks: dict[str, dict], *,
+    template_ids: dict[str, str] | None = None, home_tz: str | None = None,
+) -> list[str]:
+    """Pure: every harness task (`harness_tasks`: uuid -> GET /v1/tasks body)
+    is in exactly one of schedule and dropped — a task shed from the solve is
+    in neither, which a drop ceiling alone never notices. A scheduled task has
+    exactly its fixture's chunk count (len(chunks), else 1; a template
+    occurrence 1), and a hard-deadline task's chunks all end by deadline.at
+    (naive, read as UTC exactly as the worker does — Date.parse in
+    build-problem's projectDeadline). Returns one message per failure; a
+    template occurrence is named by _task_label (template_ids, home_tz)."""
+    harness_ids = set(harness_tasks)
+    chunks_by_task: dict[str, list[dict]] = {}
+    for c in schedule:
+        if c.get("task_id") in harness_ids:
+            chunks_by_task.setdefault(c["task_id"], []).append(c)
+    dropped_ids = {d.get("task_id") for d in dropped} & harness_ids
+    fx_by_ext = {t.id: t for t in fixtures.tasks}
+    out: list[str] = []
+    for tid in sorted(harness_ids):
+        placed, gone = tid in chunks_by_task, tid in dropped_ids
+        label = _task_label(harness_tasks[tid], fixtures, template_ids, home_tz)
+        if not placed and not gone:
+            out.append(f"task {tid} ({label}): in neither schedule nor dropped (shed from the solve)")
+        elif placed and gone:
+            out.append(f"task {tid} ({label}): both scheduled and dropped")
+    if len(chunks_by_task) + len(dropped_ids) != len(harness_ids):
+        out.append(
+            f"{len(chunks_by_task)} scheduled + {len(dropped_ids)} dropped harness tasks != "
+            f"{len(harness_ids)} harness tasks"
+        )
+    for tid, chunks in sorted(chunks_by_task.items()):
+        body = harness_tasks[tid]
+        ext = (body.get("source") or {}).get("external_id")
+        fx = fx_by_ext.get(ext)
+        if fx is None:
+            if not body.get("template_id"):
+                out.append(f"task {tid} ({ext}): harness task is not a fixture of this level")
+                continue
+            want, deadline = 1, None
+        else:
+            want = len(fx.body.get("chunks") or []) or 1
+            deadline = fx.body.get("deadline")
+        if len(chunks) != want:
+            out.append(f"task {tid} ({ext}): {len(chunks)} chunk(s) scheduled, want {want}")
+        if deadline and deadline.get("hard"):
+            due = _to_ms(deadline["at"])
+            for c in chunks:
+                end = _to_ms(c.get("end"))
+                if end is None or due is None or end > due:
+                    out.append(
+                        f"task {tid} ({ext}): chunk {c.get('chunk_id')} ends {c.get('end')} after "
+                        f"its hard deadline {deadline['at']} (UTC)"
+                    )
+    return out
+
+
+def _pinned_collision_mismatches(
+    schedule: list[dict], dropped: list[dict], pinned_ids: set[str],
+) -> list[str]:
+    """Pure: L5.1 pins several tasks to the SAME slot, so at most one can be
+    scheduled; every other one must be dropped with a reason."""
+    placed = sorted({c.get("task_id") for c in schedule} & pinned_ids)
+    out: list[str] = []
+    if len(placed) > 1:
+        out.append(
+            f"{len(placed)} of the {len(pinned_ids)} same-slot pinned tasks scheduled "
+            f"({placed!r}); at most one fits"
+        )
+    by_drop = {d.get("task_id"): d for d in dropped}
+    for tid in sorted(pinned_ids - set(placed)):
+        d = by_drop.get(tid)
+        if d is None:
+            out.append(f"pinned task {tid}: neither scheduled nor dropped")
+        elif not d.get("reason"):
+            out.append(f"pinned task {tid}: dropped without a reason: {d!r}")
+    return out
+
+
+_RRULE_DAYS = {"MO": 0, "TU": 1, "WE": 2, "TH": 3, "FR": 4, "SA": 5, "SU": 6}
+
+
+def _resolve_window(body: dict, monday: date) -> tuple[datetime, datetime]:
+    """The resolve window as UTC instants: body.window when present, else the
+    one the harness sent ("<monday>T00:00" .. +7d). Both are naive and the
+    worker reads them with Date.parse, i.e. as UTC — so the window is
+    [Mon 00:00Z, next Mon 00:00Z), not the home-zone week."""
+    win = body.get("window") or {}
+    ws, we = _to_ms(win.get("start")), _to_ms(win.get("end"))
+    if ws is None or we is None:
+        ws = _to_ms(f"{monday.isoformat()}T00:00")
+        we = _to_ms(f"{(monday + timedelta(days=7)).isoformat()}T00:00")
+    return (datetime.fromtimestamp(ws, tz=timezone.utc), datetime.fromtimestamp(we, tz=timezone.utc))
+
+
+def _replan_occurrence_ids(
+    harness_tasks: dict[str, dict], window_start: datetime, window_end: datetime,
+    monday: date, home_tz: str,
+) -> set[str]:
+    """Pure: template occurrences a concurrent webhook replan materialised,
+    not the harness's resolve. The level's calendar writes fire webhooks, and
+    the replan resolves the HOME-ZONE week [monday 00:00 home_tz, +7 d), while
+    the harness resolved the UTC week (_resolve_window). An occurrence pinned
+    inside the home week but outside the UTC window can only be the replan's;
+    a pin outside both stays in the checks (a real stray)."""
+    zone = tz.gettz(home_tz)
+    home_start = datetime.combine(monday, time(0, 0), tzinfo=zone)
+    home_end = datetime.combine(monday + timedelta(days=7), time(0, 0), tzinfo=zone)
+    out: set[str] = set()
+    for tid, b in harness_tasks.items():
+        pa_s = _to_ms(b.get("pinned_at"))
+        if not b.get("template_id") or pa_s is None:
+            continue
+        pa = datetime.fromtimestamp(pa_s, tz=timezone.utc)
+        if not (window_start <= pa < window_end) and home_start <= pa < home_end:
+            out.add(tid)
+    return out
+
+
+def _expected_template_instants(
+    tmpl_body: dict, window_start: datetime, window_end: datetime, home_tz: str,
+) -> list[datetime]:
+    """Pure: the UTC instants a pinned weekly template materialises in the
+    resolve window [window_start, window_end) (_resolve_window) — one per BYDAY
+    date at pinned_time in pinned_tz (else home_tz), kept only when the pin
+    falls inside the window (the materialiser's rule; the scan has a day of
+    margin each side because the pin zone's dates differ from UTC's). The
+    harness's templates are all FREQ=WEEKLY;BYDAY=… with a pinned_time."""
+    parts = dict(p.split("=", 1) for p in tmpl_body["rrule"].split(";"))
+    if parts.get("FREQ") != "WEEKLY" or not parts.get("BYDAY"):
+        raise ValueError(f"unsupported template rrule {tmpl_body['rrule']!r}")
+    days = {_RRULE_DAYS[d] for d in parts["BYDAY"].split(",")}
+    pin_zone = tz.gettz(tmpl_body.get("pinned_tz") or home_tz)
+    hh, mm = map(int, tmpl_body["pinned_time"].split(":"))
+    first = window_start.date() - timedelta(days=1)
+    n_days = (window_end.date() - first).days + 2
+    out: list[datetime] = []
+    for offset in range(n_days):
+        day = first + timedelta(days=offset)
+        if day.weekday() not in days:
+            continue
+        inst = datetime.combine(day, time(hh, mm), tzinfo=pin_zone)
+        if window_start <= inst < window_end:
+            out.append(inst.astimezone(timezone.utc))
+    return sorted(out)
+
+
+def _template_occurrence_mismatches(
+    templates: list[TemplateFixture], template_ids: dict[str, str],
+    harness_tasks: dict[str, dict], schedule: list[dict],
+    window_start: datetime, window_end: datetime, home_tz: str,
+) -> list[str]:
+    """Pure: per template fixture (`template_ids`: fixture id -> live template
+    uuid), the occurrences materialised in the week (tasks whose template_id is
+    that uuid) number exactly the expected count, each carries a pinned_at
+    equal to one expected instant (pinned_time in pinned_tz on its occurrence
+    date), no two share one, every scheduled chunk of an occurrence starts at
+    its pinned_at, and at least one occurrence is scheduled."""
+    starts: dict[str, list[str]] = {}
+    for c in schedule:
+        starts.setdefault(c.get("task_id"), []).append(c.get("start"))
+    out: list[str] = []
+    for tmpl in templates:
+        uuid = template_ids.get(tmpl.id)
+        if uuid is None:
+            out.append(f"template {tmpl.id}: not found among the live harness templates")
+            continue
+        want = _expected_template_instants(tmpl.body, window_start, window_end, home_tz)
+        want_s = [w.timestamp() for w in want]
+        where = f"{tmpl.body['pinned_time']} {tmpl.body.get('pinned_tz') or home_tz}"
+        occ = {tid: b for tid, b in harness_tasks.items() if b.get("template_id") == uuid}
+        if len(occ) != len(want):
+            out.append(f"template {tmpl.id}: {len(occ)} occurrence(s) materialised, want {len(want)} in the week")
+        seen_pins: set[int] = set()
+        any_scheduled = False
+        for tid, b in sorted(occ.items()):
+            pa = b.get("pinned_at")
+            pa_s = _to_ms(pa)
+            if pa_s is None or not any(abs(pa_s - w) < 1 for w in want_s):
+                out.append(f"template {tmpl.id}: occurrence {tid} pinned_at {pa!r} is not one of its {where} instants")
+            elif round(pa_s) in seen_pins:
+                out.append(f"template {tmpl.id}: occurrence {tid} duplicates pinned_at {pa!r}")
+            else:
+                seen_pins.add(round(pa_s))
+            for st in starts.get(tid, []):
+                any_scheduled = True
+                if not _instants_equal(st, pa):
+                    out.append(f"template {tmpl.id}: occurrence {tid} scheduled start {st!r} != its pinned_at {pa!r}")
+        if occ and not any_scheduled:
+            out.append(f"template {tmpl.id}: no occurrence scheduled")
+    return out
+
+
+def _pending_plans_in_window(plans: list[dict], start: datetime, end: datetime) -> list[str]:
+    """Pure: hashes of the GET /v1/plans summaries whose window overlaps
+    [start, end). Naive plan windows read as UTC (_to_ms). Legacy rows with no
+    window are ignored."""
+    out: list[str] = []
+    for p in plans:
+        win = p.get("window") or {}
+        ws, we = _to_ms(win.get("start")), _to_ms(win.get("end"))
+        if ws is None or we is None:
+            continue
+        if ws < end.timestamp() and start.timestamp() < we:
+            out.append(p.get("plan_hash"))
+    return out
+
+
+def _template_uuid_by_fixture(sched: SchedulerClient, templates: list[TemplateFixture]) -> dict[str, str]:
+    """Fixture id -> live template uuid, matched on the fixture's title."""
+    r = sched.request("GET", "/v1/templates")
+    r.raise_for_status()
+    by_title = {t.get("title"): t.get("id") for t in r.json().get("templates", []) if _template_is_harness(t)}
+    return {tm.id: by_title[tm.body["title"]] for tm in templates if isinstance(by_title.get(tm.body["title"]), str)}
+
+
 def assert_expectations(
     level: Level,
     http_status: int,
@@ -2708,15 +3586,26 @@ def assert_expectations(
     fixtures: Fixtures,
     home_tz: str,
     harness_task_ids: set[str],
+    *,
+    harness_tasks: dict[str, dict],
+    template_ids: dict[str, str],
+    monday: date,
 ) -> None:
     """Raises AssertionError on any failure.
 
     `harness_task_ids` is the set of task UUIDs that belong to this harness
-    invocation (POSTed tasks + template-materialised tasks). Counts and
-    template wall-clock checks are scoped to this set so pre-existing data
-    in the D1 doesn't corrupt the result. Meeting-overlap checks still run
-    on the full schedule — a non-harness chunk overlapping our meeting would
-    indicate a real solver bug."""
+    invocation (POSTed tasks + template-materialised tasks); `harness_tasks`
+    maps each to its GET /v1/tasks body, and `template_ids` maps each template
+    fixture id to its live uuid. Counts, coverage and template checks are
+    scoped to the harness so pre-existing data in the D1 doesn't corrupt the
+    result. Meeting-overlap checks still run on the full schedule — a
+    non-harness chunk overlapping our meeting would indicate a real solver
+    bug. A concurrent webhook replan's template occurrences
+    (_replan_occurrence_ids) are left out of every check."""
+    if http_status == 200:
+        replan = _replan_occurrence_ids(harness_tasks, *_resolve_window(body, monday), monday, home_tz)
+        harness_tasks = {k: v for k, v in harness_tasks.items() if k not in replan}
+        harness_task_ids = harness_task_ids - replan
     assert http_status == level.expected_status, (
         f"L{level.label}: expected HTTP {level.expected_status}, got {http_status}: {body!r}"
     )
@@ -2740,13 +3629,46 @@ def assert_expectations(
     schedule = body.get("schedule", [])
     dropped = body.get("dropped", [])
     harness_dropped = [d for d in dropped if d.get("task_id") in harness_task_ids]
-    harness_schedule = [c for c in schedule if c.get("task_id") in harness_task_ids]
-    # Dropped count (scoped to harness tasks)
-    if level.expected_dropped_max is not None:
-        assert len(harness_dropped) <= level.expected_dropped_max, (
-            f"L{level.label}: harness dropped={len(harness_dropped)} exceeds max "
-            f"{level.expected_dropped_max} (total dropped in response: {len(dropped)})"
+    # Dropped count (scoped to harness tasks): exact where the optimum is known.
+    problem = _dropped_count_problem(level, len(harness_dropped))
+    assert problem is None, (
+        f"L{level.label}: {problem} (total dropped in response: {len(dropped)})"
+    )
+    # No fixture here owns a movable meeting, so no warning may appear.
+    warn = _warnings_problem(body, f"L{level.label}")
+    assert warn is None, warn
+    # Every harness task scheduled (with its chunk count, by its hard deadline)
+    # or dropped — never silently shed.
+    coverage = _coverage_mismatches(
+        schedule, dropped, fixtures, harness_tasks, template_ids=template_ids, home_tz=home_tz,
+    )
+    # Each template materialised exactly its week's occurrences, each pinned
+    # (and scheduled) at pinned_time in its zone on its own date. Checked with
+    # coverage and reported together: a shed occurrence is usually also the
+    # template check's extra or mispinned one, and that names which.
+    win_start, win_end = _resolve_window(body, monday)
+    occurrences = _template_occurrence_mismatches(
+        fixtures.templates, template_ids, harness_tasks, schedule, win_start, win_end, home_tz,
+    )
+    if coverage or occurrences:
+        parts = []
+        if coverage:
+            parts.append(f"L{level.label} coverage: " + "; ".join(coverage))
+        if occurrences:
+            parts.append(f"L{level.label} templates: " + "; ".join(occurrences))
+        raise AssertionError(" | ".join(parts))
+    # 5.1's same-slot pins: at most one placed, the rest dropped with a reason.
+    pinned_ext = {t.id for t in fixtures.tasks if t.body.get("pinned_at")}
+    if pinned_ext:
+        pinned_ids = {
+            tid for tid, b in harness_tasks.items()
+            if (b.get("source") or {}).get("external_id") in pinned_ext
+        }
+        assert len(pinned_ids) == len(pinned_ext), (
+            f"L{level.label}: only {len(pinned_ids)} of {len(pinned_ext)} pinned fixtures found"
         )
+        collisions = _pinned_collision_mismatches(schedule, dropped, pinned_ids)
+        assert not collisions, f"L{level.label} pins: " + "; ".join(collisions)
     # No chunk (harness or not) overlaps any meeting we created.
     for chunk in schedule:
         c_start = datetime.fromisoformat(chunk["start"].replace("Z", "+00:00"))
@@ -2759,24 +3681,6 @@ def assert_expectations(
                     f"L{level.label}: chunk {chunk.get('chunk_id')} ({chunk['start']}–{chunk['end']}) "
                     f"overlaps meeting '{m.summary}' ({m.start_iso}–{m.end_iso})"
                 )
-    # For each template fixture, find at least one HARNESS chunk whose start
-    # matches the expected wall-clock time in the template's zone.
-    for tmpl in fixtures.templates:
-        zone = tz.gettz(tmpl.body.get("pinned_tz") or home_tz)
-        expected_hhmm = tmpl.body["pinned_time"]
-        if not expected_hhmm:
-            continue
-        eh, em = map(int, expected_hhmm.split(":"))
-        ok = False
-        for chunk in harness_schedule:
-            c_start = datetime.fromisoformat(chunk["start"].replace("Z", "+00:00")).astimezone(zone)
-            if (c_start.hour, c_start.minute) == (eh, em):
-                ok = True
-                break
-        assert ok, (
-            f"L{level.label}: no scheduled harness chunk matches template '{tmpl.id}' wall-clock "
-            f"{expected_hhmm} in {tmpl.body.get('pinned_tz') or home_tz}"
-        )
 
 
 def run_level(level: Level, env: Env, sched: SchedulerClient, cal: CalendarClient,
@@ -2790,21 +3694,39 @@ def run_level(level: Level, env: Env, sched: SchedulerClient, cal: CalendarClien
     started = datetime.now(tz=timezone.utc)
     try:
         delete_regression_tasks_and_templates(sched)
-        delete_regression_calendar_events(cal, monday, level.label)
+        delete_regression_calendar_events(cal, monday, level.label, home_tz)
         create_meetings(cal, fixtures.meetings)
         post_tasks(sched, fixtures.tasks)
         post_templates(sched, fixtures.templates)
         http_status, body = post_resolve(sched, monday)
-        # Snapshot the harness-owned task IDs AFTER resolve so we pick up
-        # tasks materialised by the recurrence sweep (UUIDs unknown to us
-        # at POST time).
-        harness_task_ids = list_harness_task_ids(sched)
+        # Snapshot the harness-owned tasks AFTER resolve so we pick up tasks
+        # materialised by the recurrence sweep (UUIDs unknown to us at POST
+        # time).
+        live_template_ids = _harness_template_ids(sched)
+        harness_tasks = {
+            tid: t for tid, t in _tasks_by_id(sched).items()
+            if _task_is_harness(t, live_template_ids)
+        }
+        harness_task_ids = set(harness_tasks)
+        template_ids = _template_uuid_by_fixture(sched, fixtures.templates)
         # Debug-dump the resolve body when SMOKE_DUMP=1 so an operator can
         # inspect chunk timings + cross-check against calendar manually.
         if os.environ.get("SMOKE_DUMP"):
             from pathlib import Path
             Path(f"/tmp/smoke-L{level.label}-body.json").write_text(json.dumps(body, indent=2))
-        assert_expectations(level, http_status, body, fixtures, home_tz, harness_task_ids)
+        assert_expectations(
+            level, http_status, body, fixtures, home_tz, harness_task_ids,
+            harness_tasks=harness_tasks, template_ids=template_ids, monday=monday,
+        )
+        if level.expected_status == 422:
+            # An unsat resolve must persist no plan for its week.
+            r = sched.request("GET", "/v1/plans")
+            r.raise_for_status()
+            # The window the harness sent (naive = UTC, as the worker reads it).
+            leaked = _pending_plans_in_window(r.json().get("plans", []), *_resolve_window({}, monday))
+            assert not leaked, (
+                f"L{level.label}: the 422 resolve left pending plan(s) for its week: {leaked!r}"
+            )
         # Recurrence-sweep idempotency (non-UTC home tz). When this level has
         # templates, the first /v1/resolve materialised one task per occurrence.
         # Resolving again must NOT re-materialise the same occurrences — the
@@ -2817,13 +3739,20 @@ def run_level(level: Level, env: Env, sched: SchedulerClient, cal: CalendarClien
         _home_offset = datetime.combine(monday, time(12, 0), tzinfo=_home_zone).utcoffset()
         _is_non_utc = bool(_home_offset) and _home_offset.total_seconds() != 0
         if fixtures.templates and _is_non_utc and http_status == 200:
-            count_after_first = len(harness_task_ids)
+            # A concurrent webhook replan's occurrences can land between the
+            # two reads, so both counts leave them out (_replan_occurrence_ids).
+            win = _resolve_window(body, monday)
+            count_after_first = len(
+                harness_task_ids - _replan_occurrence_ids(harness_tasks, *win, monday, home_tz))
             second_status, _second_body = post_resolve(sched, monday)
             assert second_status == 200, (
                 f"L{level.label}: second resolve (idempotency probe) returned "
                 f"HTTP {second_status}, expected 200"
             )
-            count_after_second = len(list_harness_task_ids(sched))
+            live_template_ids = _harness_template_ids(sched)
+            after = {tid: t for tid, t in _tasks_by_id(sched).items()
+                     if _task_is_harness(t, live_template_ids)}
+            count_after_second = len(set(after) - _replan_occurrence_ids(after, *win, monday, home_tz))
             assert count_after_second == count_after_first, (
                 f"L{level.label}: recurrence sweep is NOT idempotent in {home_tz}: "
                 f"harness task count grew {count_after_first} -> {count_after_second} "
@@ -2852,7 +3781,7 @@ def run_level(level: Level, env: Env, sched: SchedulerClient, cal: CalendarClien
         )
     finally:
         delete_regression_tasks_and_templates(sched)
-        delete_regression_calendar_events(cal, monday, level.label)
+        delete_regression_calendar_events(cal, monday, level.label, home_tz)
 
 
 # =============================================================================
@@ -3088,7 +4017,7 @@ def self_test() -> int:
     personal = {"id": "ev-personal", "summary": "Quarterly review"}
     other_lvl = {"id": "ev-l2", "summary": "[regression-smoke L2] Sync"}
     dc = _DelCal([l6_chunk, l6_titled, personal, other_lvl])
-    delete_l6_calendar_events(dc, mon)
+    delete_l6_calendar_events(dc, mon, None, {"uuid"})
     assert sorted(dc.deleted) == ["ev-chunk", "ev-titled"], dc.deleted
 
     # 7b. delete_l7_calendar_events sweeps the committed L7 chunk events (worker-
@@ -3106,7 +4035,7 @@ def self_test() -> int:
     l7_titled = {"id": "ev7-titled", "summary": "[regsmoke L7] filler 0"}
     l6_titled_only = {"id": "ev6-titled", "summary": "[regsmoke L6] floor 0"}
     dc7 = _DelCal([l7_chunk, l7_titled, l6_titled_only, personal, other_lvl])
-    delete_l7_calendar_events(dc7, mon)
+    delete_l7_calendar_events(dc7, mon, None, {"uuid7"})
     assert sorted(dc7.deleted) == ["ev7-chunk", "ev7-titled"], dc7.deleted
 
     # 7c. chunk-index parse: _chunk_index_of returns the suffix after the LAST '#'.
@@ -3158,7 +4087,7 @@ def self_test() -> int:
     lom_titled = {"id": "ev-lom-titled", "summary": "[regsmoke LOM] attendee busy"}
     personal_lom = {"id": "ev-personal-lom", "summary": "Team offsite"}
     dc_lom = _DelCal([lom_chunk, lom_titled, personal_lom])
-    delete_lom_calendar_events(dc_lom, om_mon)
+    delete_lom_calendar_events(dc_lom, om_mon, None, {"uuid-lom"})
     assert sorted(dc_lom.deleted) == ["ev-lom-chunk", "ev-lom-titled"], dc_lom.deleted
 
     print("self-test: OK", file=sys.stderr)
@@ -3186,13 +4115,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         "--levels 7. L8 (manual-move write-back) is WEBHOOK-DRIVEN: "
                         "it needs a live Google push subscription and finds its own "
                         "two future blank weeks; run it alone with --levels 8. "
-                        "'owned-meetings' is a gate-checked scenario requiring "
-                        "OWNED_MEETINGS_ENABLED=true and calendar.freebusy re-consent; "
-                        "it skips cleanly if either is absent.")
+                        "'owned-meetings' reads OWNED_MEETINGS_ENABLED off the deployment "
+                        "(CLOUDFLARE_API_TOKEN) and reports SKIP, never PASS, when it can't "
+                        "exercise the import (today always: its fixture event has no "
+                        "attendee; meeting-smoke is the import test).")
     p.add_argument("--baseline-record", action="store_true",
-                   help="write the per-level fixture+result to bin/regression-baselines/L<N>.json")
+                   help="not implemented (exits with an error)")
     p.add_argument("--baseline-check", action="store_true",
-                   help="compare per-level result against recorded baseline; non-zero exit on diff")
+                   help="not implemented (exits with an error)")
+    p.add_argument("--allow-unstamped", action="store_true",
+                   help="let a committed chunk event with NO optical_deployment stamp pass "
+                        "(a deployment still on the pre-stamp code); a foreign stamp still fails")
+    p.add_argument("--allow-no-d1", action="store_true",
+                   help="when wrangler can't read the D1 (no tool/creds), skip the D1 "
+                        "sub-checks with a notice instead of failing the level")
     p.add_argument("--dry-run", action="store_true",
                    help="generate + print fixtures; perform no mutations")
     p.add_argument("--verbose", action="store_true")
@@ -3206,14 +4142,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Run only the async webhook (Durable Object) smoke check and exit.")
     p.add_argument("--feed-check", action="store_true",
                    help="Run only the busy .ics feed smoke check and exit. "
-                        "Skips cleanly if CALENDAR_FEED_ENABLED is OFF in the target env.")
+                        "Exits 2 (skip, not a pass) if CALENDAR_FEED_ENABLED is OFF in the target env.")
     p.add_argument("--keep-artifacts", action="store_true",
                    help="L8 only: skip the post-run teardown so the dragged task "
                         "rows + calendar events survive for extra hand-inspection. "
                         "(L8 already asserts scheduled_for inline via wrangler, so "
                         "this is optional.) Leaves D1 + calendar residue; clean it up "
                         "afterward with bin/reset-smoke-env.py.")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.baseline_record or args.baseline_check:
+        raise SystemExit("--baseline-record/--baseline-check: not implemented")
+    return args
 
 
 def render_summary(console: Console, results: list[LevelResult], total_wall: float) -> None:
@@ -3226,7 +4165,10 @@ def render_summary(console: Console, results: list[LevelResult], total_wall: flo
     table.add_column("Wall(s)", justify="right")
     table.add_column("Notes")
     for r in results:
-        status = "[green]PASS[/]" if r.passed else "[red]FAIL[/]"
+        if r.skipped:
+            status = "[yellow]SKIP[/]"
+        else:
+            status = "[green]PASS[/]" if r.passed else "[red]FAIL[/]"
         table.add_row(
             f"L{r.level}",
             status,
@@ -3238,7 +4180,10 @@ def render_summary(console: Console, results: list[LevelResult], total_wall: flo
         )
     console.print(table)
     passed = sum(1 for r in results if r.passed)
-    console.print(f"TOTAL {passed}/{len(results)}  wall={total_wall:.1f}s")
+    skipped = sum(1 for r in results if r.skipped)
+    # Shape: "TOTAL <passed>/<run>  wall=<s>s  skipped=<n>". A skipped level
+    # counts in <run> but never in <passed>.
+    console.print(f"TOTAL {passed}/{len(results)}  wall={total_wall:.1f}s  skipped={skipped}")
 
 
 def main() -> int:
@@ -3274,17 +4219,19 @@ def main() -> int:
             return 1
         home_tz = active["home_tz"]
         set_marking(args.provider)
+        OPTIONS.allow_unstamped = args.allow_unstamped
+        OPTIONS.allow_no_d1 = args.allow_no_d1
         cal = _smoke_lib.make_calendar_client(sched, args.provider)
         try:
             console = Console(stderr=True)
             console.print(f"[dim]active account: {active['email']}  home_tz: {home_tz}  "
                           f"provider: {args.provider}  done colour: {MARKING.done!r}[/]")
             if args.webhook_check:
-                run_webhook_smoke(env, sched, cal)
-                return 0
+                # Exit 1 when the teardown left residue, even if the check passed.
+                return 0 if run_webhook_smoke(env, sched, cal) else 1
             if args.feed_check:
-                run_feed_smoke(env, sched)
-                return 0
+                # Exit 2 on the feature-disabled skip, same convention as the levels.
+                return 0 if run_feed_smoke(env, sched) else 2
             if args.dry_run:
                 # Show one level of fixtures and exit. No mutations.
                 # L6 has no generic gen_* fixtures — dump its done-marking set.
@@ -3439,9 +4386,8 @@ def main() -> int:
                     )
                     continue
                 if lvl.kind == "owned-meetings":
-                    # Gate-checked and self-contained: finds its own blank future
-                    # week. Skips cleanly if OWNED_MEETINGS_ENABLED is OFF or the
-                    # account has not re-consented to calendar.freebusy.
+                    # Self-contained: finds its own blank future week. Reports a
+                    # SKIP row (never PASS) when it can't exercise the import.
                     results.append(
                         run_level_owned_meetings(env, sched, cal, home_tz, current_monday)
                     )
@@ -3453,7 +4399,9 @@ def main() -> int:
                 monday = monday + timedelta(days=7)
             wall = (datetime.now(tz=timezone.utc) - run_start).total_seconds()
             render_summary(console, results, wall)
-            return 0 if all(r.passed for r in results) else 1
+            # 0 = every level run passed (skips aside); 1 = any FAIL; 2 = every
+            # level run skipped (nothing exercised — never a pass).
+            return _exit_code(results)
         finally:
             cal.close()
     finally:

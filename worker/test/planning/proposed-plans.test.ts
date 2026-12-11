@@ -14,6 +14,7 @@ import {
   supersedeOtherPendingPlansForWeek,
   getPendingPlansForSubject,
   deletePendingPlansForSubject,
+  getLivePlanWindows,
 } from "../../src/planning/proposed-plans";
 import { commitPlan } from "../../src/planning/commit";
 import { MockCalendarProvider } from "../../src/providers/mock-calendar-provider";
@@ -805,5 +806,91 @@ describe("deletePendingPlansForSubject", () => {
 
   it("returns 0 when the subject has no pending plans", async () => {
     expect(await deletePendingPlansForSubject(env.DB, "nobody@org")).toBe(0);
+  });
+});
+
+describe("getLivePlanWindows", () => {
+  const NOW = new Date("2026-05-18T00:00:00.000Z");
+  async function plan(
+    hash: string,
+    subject: string,
+    window: { start: string; end: string },
+    opts: { committed?: boolean; expiresAt?: string; columns?: boolean } = {},
+  ): Promise<void> {
+    const b = { schedule: [], dropped: [], window };
+    const columns = opts.columns ?? true;
+    await env.DB.prepare(
+      "INSERT INTO proposed_plans (plan_hash, body, created_at, expires_at, committed_at, subject, window_start, window_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+      .bind(
+        hash,
+        JSON.stringify(b),
+        "2026-05-17T00:00:00Z",
+        opts.expiresAt ?? "2026-05-21T00:00:00Z",
+        opts.committed ? "2026-05-17T01:00:00Z" : null,
+        subject,
+        columns ? window.start : null,
+        columns ? window.end : null,
+      )
+      .run();
+  }
+  const ms = (ws: { start: string; end: string }[]) => ws.map((w) => [Date.parse(w.start), Date.parse(w.end)]);
+  const W3 = { start: "2026-05-31T14:00:00.000Z", end: "2026-06-07T14:00:00.000Z" };
+  const W4 = { start: "2026-06-07T14:00:00.000Z", end: "2026-06-14T14:00:00.000Z" };
+
+  beforeEach(async () => {
+    await env.DB.prepare("DELETE FROM proposed_plans").run();
+  });
+
+  it("returns [] when the subject has no plans", async () => {
+    expect(await getLivePlanWindows(env.DB, "a@org", NOW)).toEqual([]);
+  });
+
+  it("returns pending and committed windows as UTC ISO instants, latest end first", async () => {
+    await plan("p1", "a@org", W3);
+    await plan("c1", "a@org", W4, { committed: true });
+    const ws = await getLivePlanWindows(env.DB, "a@org", NOW);
+    expect(ms(ws)).toEqual(ms([W4, W3]));
+    for (const w of ws) {
+      expect(w.start).toMatch(/Z$/);
+      expect(w.end).toMatch(/Z$/);
+    }
+  });
+
+  it("orders offset-form window_end values as instants, not strings", async () => {
+    // "+10:00" sorts after "Z" as a string; the Z value is the later instant.
+    await plan("p1", "a@org", { start: "2026-06-01T00:00:00+10:00", end: "2026-06-08T00:00:00+10:00" }); // ends 2026-06-07T14:00Z
+    await plan("p2", "a@org", { start: "2026-05-31T15:00:00.000Z", end: "2026-06-07T15:00:00.000Z" });
+    const ws = await getLivePlanWindows(env.DB, "a@org", NOW);
+    expect(Date.parse(ws[0]!.end)).toBe(Date.parse("2026-06-07T15:00:00.000Z"));
+    expect(Date.parse(ws[1]!.start)).toBe(Date.parse("2026-05-31T14:00:00.000Z"));
+  });
+
+  it("ignores plans whose window has already ended", async () => {
+    await plan("old", "a@org", { start: "2026-05-10T14:00:00.000Z", end: "2026-05-17T14:00:00.000Z" }, { committed: true });
+    expect(await getLivePlanWindows(env.DB, "a@org", NOW)).toEqual([]);
+  });
+
+  it("ignores an expired pending plan, but never a committed one", async () => {
+    await plan("exp", "a@org", W4, { expiresAt: "2026-05-17T00:00:00Z" });
+    expect(await getLivePlanWindows(env.DB, "a@org", NOW)).toEqual([]);
+    await plan("com", "a@org", W3, { committed: true, expiresAt: "2026-05-17T00:00:00Z" });
+    expect(ms(await getLivePlanWindows(env.DB, "a@org", NOW))).toEqual(ms([W3]));
+  });
+
+  it("ignores other subjects' plans", async () => {
+    await plan("b1", "b@org", W4);
+    expect(await getLivePlanWindows(env.DB, "a@org", NOW)).toEqual([]);
+  });
+
+  it("falls back to body.window for a row without the window columns", async () => {
+    await plan("legacy", "a@org", W4, { columns: false });
+    expect(ms(await getLivePlanWindows(env.DB, "a@org", NOW))).toEqual(ms([W4]));
+  });
+
+  it("returns each distinct window once", async () => {
+    await plan("p1", "a@org", W4);
+    await plan("c1", "a@org", W4, { committed: true });
+    expect(ms(await getLivePlanWindows(env.DB, "a@org", NOW))).toEqual(ms([W4]));
   });
 });

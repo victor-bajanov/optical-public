@@ -1,8 +1,19 @@
 SETUP — TURNSTILE_SECRET swapped to Cloudflare's test secret for this run
-B3 PASS — 4 bookable slot(s); first is 2026-09-03T09:00:00+10:00
+B1 PASS — booking page configured (slug=smoke-book, 30-min, phone location, horizon 7 of 14 days)
 SETUP — waited 6s for the TURNSTILE_SECRET swap to reach the edge
-B6 PASS — claimed 2026-09-03T09:00:00+10:00 as booking bk_abc123 (location_kind=phone)
+B2 PASS — page loads, references the hashed client module and a Turnstile site key
+B3 PASS — 4 bookable slot(s) on page 0 (has_more); first is 2026-09-03T09:00:00+10:00
+B4 PASS — claiming an unoffered location kind rejected 400 location_unavailable
+B5 PASS — phone claim missing location_detail rejected 400 invalid_body
+B6 PASS — claimed 2026-09-03T09:00:00+10:00 as booking bk_abc123 (location_kind=phone, with a note)
+B7 PASS — double-claim rejected 409 slot_unavailable, start gone from the refusal's list; 3 slot(s) still held
+B8 PASS — booking confirmed with calendar event evt_123: location carries the booker's number only; stamped optical_booking + optical_deployment=https://scheduler-dev.example; booker invited (needsAction); title substituted; no conference
+B8b SKIP — the owner's Sent folder is not readable (403 insufficient scope); needs GOOGLE_GMAIL_READ_SCOPE_ENABLED / MICROSOFT_MAIL_READ_SCOPE_ENABLED on the target and a re-consented A
+B9 PASS — claimed start no longer offered
+B10 PASS — page 1 holds 5 later slot(s); both windows exactly 7 days, no overlap
+B10b PASS — claimed page-1 start 2026-09-11T09:00:00+10:00 as bk_p1, gone from page 1; page 0 unchanged
 ALL PASS
 CLEANUP — cleaned:
   - booking bk_abc123 deleted
-CLEANUP — NOT cleaned:
+  - booking bk_p1 deleted
+  - TURNSTILE_SECRET restore verified: the dummy token is refused 403 challenge_failed

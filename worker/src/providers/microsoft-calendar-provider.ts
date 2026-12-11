@@ -1,10 +1,16 @@
 import type {
   BusyInterval, CalendarProvider, CreateEventOptions, FreeBusyResult, UpdateEventOptions,
 } from "./calendar-provider";
-import { SyncTokenInvalidatedError } from "./calendar-provider";
+import {
+  CalendarAccessDeniedError,
+  CalendarWriteRejectedError,
+  SyncTokenInvalidatedError,
+  type DelegatedPair,
+} from "./calendar-provider";
 import type { CalendarEvent, Change, IncrementalResult, Subscription } from "./types";
 import {
-  OPTICAL_BOOKING_KEY, OPTICAL_DEPLOYMENT_KEY, OPTICAL_MEETING_TASK_ID_KEY, OPTICAL_POLL_ID_KEY, SCHEDULER_CHUNK_ID_KEY,
+  OPTICAL_BOOKING_KEY, OPTICAL_DEPLOYMENT_KEY, OPTICAL_FIND_KEY, OPTICAL_MEETING_TASK_ID_KEY, OPTICAL_POLL_ID_KEY,
+  SCHEDULER_CHUNK_ID_KEY,
 } from "./types";
 import { scopeEventToDeployment, withDeploymentStamp } from "./deployment-scope";
 import {
@@ -21,6 +27,16 @@ export interface MicrosoftCalendarProviderOptions {
   now?: () => Date;
   /** See CalendarProvider.deploymentId. */
   deploymentId?: string;
+  /** Mailbox every calendar request addresses: "/me" (default, the
+   *  credential's own) or "/users/{id-or-address}" (a principal's calendar
+   *  under delegated access, plan §4.3). The segment must arrive encoded. */
+  userPath?: string;
+  /** The credential belongs to a delegate, not the mailbox owner: an access
+   *  failure on the mailbox throws CalendarAccessDeniedError instead of an
+   *  untyped Error. The route-aware factory passes the pair it built for,
+   *  which the error then carries (CalendarAccessDeniedError.delegation);
+   *  `true` throws it unstamped. */
+  delegated?: boolean | DelegatedPair;
 }
 
 const GRAPH = "https://graph.microsoft.com/v1.0";
@@ -44,6 +60,47 @@ const DELTA_PAST_DAYS = 28;
 const DELTA_FUTURE_DAYS = 365;
 const DAY_MS = 24 * 3600 * 1000;
 
+// Delegated sync never uses delta (live probe, 2026-11-03): Graph lets a
+// delegate START /users/{oid}/calendarView/delta on a principal's calendar
+// (200) but refuses to RESUME the @odata.deltaLink it handed back (403
+// ErrorAccessDenied, with or without Prefer), while the same delegate's own
+// /me delta resumes fine. A stored deltaLink therefore failed every webhook
+// replan and every poll pass for a delegated principal. A delegated
+// provider's sync token is instead this marker plus the ISO instant its read
+// started; the incremental read is a plain calendarView over the delta's
+// wide horizon, keeping the events whose lastModifiedDateTime is at or after
+// the marker less MODIFIED_SINCE_SKEW_MS (worker vs Exchange clock, and
+// calendarView's read-after-write lag). Without delta there are no
+// tombstones, so a deleted event is never reported (the webhook ignores
+// deletes anyway: they carry no time to bucket); a cancelled one still is.
+const MODIFIED_SINCE_PREFIX = "modified-since:";
+const MODIFIED_SINCE_SKEW_MS = 2 * 60_000;
+// GRAPH_EVENT_SELECT stays the mapper's exact field list (its test pins it);
+// only the modified-since read needs the timestamp on top.
+const MODIFIED_SINCE_SELECT = `${GRAPH_EVENT_SELECT},lastModifiedDateTime`;
+
+function modifiedSinceMarker(at: Date): string {
+  return `${MODIFIED_SINCE_PREFIX}${at.toISOString()}`;
+}
+
+/** The marker's instant in ms, or null for anything else (a legacy
+ *  deltaLink, a malformed marker). */
+function parseModifiedSince(token: string): number | null {
+  if (!token.startsWith(MODIFIED_SINCE_PREFIX)) return null;
+  const ms = Date.parse(token.slice(MODIFIED_SINCE_PREFIX.length));
+  return Number.isNaN(ms) ? null : ms;
+}
+
+const USER_PATH = /^\/(me|users\/[^/?#\s]+)$/;
+
+function graphErrorCode(text: string): string {
+  try {
+    return (JSON.parse(text) as { error?: { code?: string } }).error?.code ?? "";
+  } catch {
+    return "";
+  }
+}
+
 /** A Graph item is "deleted" for our purposes either as a delta tombstone
  *  (`@removed`, incremental path only) or a cancelled event (both paths).
  *  Single source of truth so fetchEventsInWindow and fetchIncrementalChanges
@@ -57,7 +114,8 @@ function isDeletedGraphEvent(g: GraphEvent): boolean {
  *  a key missing here is invisible on Outlook. Without the deployment stamp a
  *  foreign chunk reads as a legacy (own) one; without the poll id a
  *  poll-booked meeting is imported as movable (meetings/identify.ts); without
- *  the booking id decline auto-cancel never recognises its own bookings. */
+ *  the booking id decline auto-cancel never recognises its own bookings;
+ *  without the find id a found meeting is not frozen. */
 function expandOpticalProperties(): string {
   const ids = [
     SCHEDULER_CHUNK_ID_KEY,
@@ -65,6 +123,7 @@ function expandOpticalProperties(): string {
     OPTICAL_DEPLOYMENT_KEY,
     OPTICAL_POLL_ID_KEY,
     OPTICAL_BOOKING_KEY,
+    OPTICAL_FIND_KEY,
   ].map(graphPropId);
   return `singleValueExtendedProperties($filter=${ids.map((id) => `id eq '${id}'`).join(" or ")})`;
 }
@@ -82,8 +141,19 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
   readonly defaultDoneColorId = OPTICAL_DONE_CATEGORY;
   private readonly now: () => Date;
   readonly deploymentId?: string;
+  private readonly userPath: string;
+  private readonly delegated: boolean;
+  private readonly pair?: DelegatedPair;
 
   constructor(opts: MicrosoftCalendarProviderOptions) {
+    const userPath = opts.userPath ?? "/me";
+    if (!USER_PATH.test(userPath)) throw new Error("invalid Graph userPath");
+    this.delegated = opts.delegated === true || typeof opts.delegated === "object";
+    if (typeof opts.delegated === "object") this.pair = opts.delegated;
+    // A delegated provider must address the principal, never the caller's
+    // own mailbox: /me under a delegate's token is the delegate's calendar.
+    if (this.delegated && userPath === "/me") throw new Error("delegated Graph provider needs a /users userPath");
+    this.userPath = userPath;
     this.getAccessToken = opts.getAccessToken;
     this.deploymentId = opts.deploymentId;
     this.now = opts.now ?? (() => new Date());
@@ -106,6 +176,24 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
     return res;
   }
 
+  /** The error to throw for a failed response. Under a delegated credential
+   *  a 403 ErrorAccessDenied on any mailbox request, or ANY 404 on a
+   *  calendar-level one (`calendarPath`: calendarView, delta, event insert,
+   *  subscribe; not a single event, whose 404 means the event is gone), is
+   *  CalendarAccessDeniedError. A calendar-level 404 means the principal's
+   *  mailbox is unreachable whatever the code (ErrorItemNotFound,
+   *  ErrorInvalidUser, MailboxNotEnabledForRESTAPI, an empty body), the same
+   *  rule as the Google provider; reason is the Graph code or "http_404". */
+  private async failure(res: Response, what: string, calendarPath: boolean): Promise<Error> {
+    const text = await res.text();
+    if (this.delegated) {
+      const code = graphErrorCode(text);
+      if (res.status === 403 && code === "ErrorAccessDenied") return new CalendarAccessDeniedError(403, code, this.pair);
+      if (res.status === 404 && calendarPath) return new CalendarAccessDeniedError(404, code || "http_404", this.pair);
+    }
+    return new Error(`${what}: ${res.status} ${text}`);
+  }
+
   /** Every read maps through here, so another deployment's event never
    *  surfaces with its ownership tags (providers/deployment-scope.ts). */
   private toEvent(g: GraphEvent): CalendarEvent {
@@ -123,7 +211,7 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
     while (url) {
       const res = await this.authedFetch(url);
       if (res.status === 410) return { invalidated: true };
-      if (!res.ok) throw new Error(`Graph delta failed: ${res.status} ${await res.text()}`);
+      if (!res.ok) throw await this.failure(res, "Graph delta failed", true);
       const body = (await res.json()) as {
         value?: GraphEvent[]; "@odata.nextLink"?: string; "@odata.deltaLink"?: string;
       };
@@ -165,6 +253,15 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
 
   async fetchEventsInWindow(start: string, end: string, opts?: { syncToken?: boolean }) {
     if (opts?.syncToken === false) return this.fetchEventsInWindowPlain(start, end);
+    if (this.delegated) {
+      // No delta to open (see MODIFIED_SINCE_PREFIX): the marker is a time,
+      // not window-bound like a deltaLink, so the caller's window is all
+      // this read needs. Stamped before the read, so a change landing
+      // during it is reported again rather than lost.
+      const marker = modifiedSinceMarker(this.now());
+      const { events } = await this.fetchEventsInWindowPlain(start, end);
+      return { events, nextSyncToken: marker };
+    }
     const nowMs = this.now().getTime();
     const deltaStart = new Date(Math.min(nowMs - DELTA_PAST_DAYS * DAY_MS, Date.parse(start))).toISOString();
     const deltaEnd = new Date(Math.max(nowMs + DELTA_FUTURE_DAYS * DAY_MS, Date.parse(end))).toISOString();
@@ -176,7 +273,7 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
     // No $select here, deliberately: Microsoft Learn (event: delta, v1.0)
     // documents $select as unsupported on calendarView/delta. body and
     // location therefore still arrive on this path; the mapper drops them.
-    const r = await this.runDelta(`${GRAPH}/me/calendarView/delta?${params.toString()}`);
+    const r = await this.runDelta(`${GRAPH}${this.userPath}/calendarView/delta?${params.toString()}`);
     if (r.invalidated) {
       // A fresh initial sync can't be stale; surface loudly rather than loop.
       throw new SyncTokenInvalidatedError();
@@ -201,33 +298,81 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
     return { events, nextSyncToken: r.deltaLink };
   }
 
-  /** Contract 2's { syncToken: false } path: a plain bounded /me/calendarView
+  /** Contract 2's { syncToken: false } path: a plain bounded calendarView
    *  read (no delta), used by callers that discard nextSyncToken anyway and
    *  don't need — or want — the wide horizon a delta subscription requires. */
   private async fetchEventsInWindowPlain(start: string, end: string) {
-    const params = new URLSearchParams({
-      startDateTime: new Date(start).toISOString(),
-      endDateTime: new Date(end).toISOString(),
-    });
-    params.set("$select", GRAPH_EVENT_SELECT);
-    params.set("$expand", expandOpticalProperties());
     const events: CalendarEvent[] = [];
     const warnState = { warned: false };
-    let url: string | undefined = `${GRAPH}/me/calendarView?${params.toString()}`;
-    while (url) {
-      const res = await this.authedFetch(url);
-      if (!res.ok) throw new Error(`Graph calendarView failed: ${res.status} ${await res.text()}`);
-      const body = (await res.json()) as { value?: GraphEvent[]; "@odata.nextLink"?: string };
-      for (const g of body.value ?? []) {
-        const ev = this.mapAcceptedGraphEvent(g, warnState);
-        if (ev) events.push(ev);
-      }
-      url = body["@odata.nextLink"];
+    for (const g of await this.readCalendarView(start, end, GRAPH_EVENT_SELECT)) {
+      const ev = this.mapAcceptedGraphEvent(g, warnState);
+      if (ev) events.push(ev);
     }
     return { events, nextSyncToken: "" };
   }
 
+  /** Every raw item of a plain calendarView read over [start, end),
+   *  following @odata.nextLink. */
+  private async readCalendarView(start: string, end: string, select: string): Promise<GraphEvent[]> {
+    const params = new URLSearchParams({
+      startDateTime: new Date(start).toISOString(),
+      endDateTime: new Date(end).toISOString(),
+    });
+    params.set("$select", select);
+    params.set("$expand", expandOpticalProperties());
+    const items: GraphEvent[] = [];
+    let url: string | undefined = `${GRAPH}${this.userPath}/calendarView?${params.toString()}`;
+    while (url) {
+      const res = await this.authedFetch(url);
+      if (!res.ok) throw await this.failure(res, "Graph calendarView failed", true);
+      const body = (await res.json()) as { value?: GraphEvent[]; "@odata.nextLink"?: string };
+      items.push(...(body.value ?? []));
+      url = body["@odata.nextLink"];
+    }
+    return items;
+  }
+
+  /** The delegated incremental read (see MODIFIED_SINCE_PREFIX): the delta's
+   *  wide horizon read plainly, keeping what changed since `sinceMs` less the
+   *  skew. An item with no lastModifiedDateTime is kept: reporting an
+   *  unchanged event costs a no-op replan, dropping a changed one loses it. */
+  private async fetchModifiedSince(sinceMs: number): Promise<IncrementalResult> {
+    const readAt = this.now();
+    const nowMs = readAt.getTime();
+    const items = await this.readCalendarView(
+      new Date(nowMs - DELTA_PAST_DAYS * DAY_MS).toISOString(),
+      new Date(nowMs + DELTA_FUTURE_DAYS * DAY_MS).toISOString(),
+      MODIFIED_SINCE_SELECT,
+    );
+    const floorMs = sinceMs - MODIFIED_SINCE_SKEW_MS;
+    const changed = items.filter((g) => {
+      const modifiedMs = g.lastModifiedDateTime ? Date.parse(g.lastModifiedDateTime) : NaN;
+      return Number.isNaN(modifiedMs) || modifiedMs >= floorMs;
+    });
+    return { changes: this.toChanges(changed), nextSyncToken: modifiedSinceMarker(readAt), syncTokenInvalidated: false };
+  }
+
   async fetchIncrementalChanges(syncToken: string): Promise<IncrementalResult> {
+    const sinceMs = parseModifiedSince(syncToken);
+    if (this.delegated) {
+      // Only a modified-since marker continues a delegated sync. Anything
+      // else (a deltaLink stored before delegated reads stopped using delta,
+      // which Graph would refuse to resume; a /me link from the own route,
+      // which would read the delegate's mailbox; garbage) re-baselines once
+      // through the caller's full fetch.
+      if (sinceMs === null) return { changes: [], nextSyncToken: "", syncTokenInvalidated: true };
+      return this.fetchModifiedSince(sinceMs);
+    }
+    // A marker is a delegated read's token; the own route can't continue it
+    // (alignSyncCredential nulls the token on a credential change, so this is
+    // belt and braces). Re-baseline with a delta. Likewise a /me deltaLink
+    // under a /users provider would read the credential's own mailbox.
+    if (
+      syncToken.startsWith(MODIFIED_SINCE_PREFIX) ||
+      (this.userPath !== "/me" && syncToken.startsWith(`${GRAPH}/me/`))
+    ) {
+      return { changes: [], nextSyncToken: "", syncTokenInvalidated: true };
+    }
     // syncToken IS the deltaLink (absolute URL) — use verbatim, like Google's
     // opaque syncToken. Window-bound: rolling the resolve window invalidates it,
     // which surfaces as 410 → full refetch, the existing recovery path.
@@ -239,9 +384,15 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
       // handing back a nextSyncToken of "" that looks like valid sync state.
       return { changes: [], nextSyncToken: "", syncTokenInvalidated: true };
     }
+    return { changes: this.toChanges(r.items), nextSyncToken: r.deltaLink, syncTokenInvalidated: false };
+  }
+
+  /** Incremental items to Changes, shared by the delta and the delegated
+   *  modified-since reads. */
+  private toChanges(items: GraphEvent[]): Change[] {
     const changes: Change[] = [];
     let warnedUnparseable = false;
-    for (const g of r.items) {
+    for (const g of items) {
       if (isDeletedGraphEvent(g)) {
         changes.push({ kind: "delete", eventId: g.id });
       } else if (isBusyGraphEvent(g)) {
@@ -265,7 +416,7 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
         changes.push({ kind: "upsert", event: ev });
       }
     }
-    return { changes, nextSyncToken: r.deltaLink, syncTokenInvalidated: false };
+    return changes;
   }
 
   async createEvent(
@@ -310,12 +461,17 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
     // in (Google's provider has the same gap — createEvent never surfaces
     // hangoutLink either). Once such a field exists, read it off `body` below
     // and thread it through.
-    const res = await this.authedFetch(`${GRAPH}/me/events`, {
+    const res = await this.authedFetch(`${GRAPH}${this.userPath}/events`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload),
     });
-    if (!res.ok) throw new Error(`Graph create failed: ${res.status} ${await res.text()}`);
+    if (res.status === 400 || res.status === 422) {
+      // The event itself was refused (an attendee address Graph won't take,
+      // or addMeet on a mailbox without Teams): permanent for every slot. Code only, never the body (SR-32).
+      throw new CalendarWriteRejectedError(res.status, graphErrorCode(await res.text()) || `http_${res.status}`);
+    }
+    if (!res.ok) throw await this.failure(res, "Graph create failed", true);
     const body = (await res.json()) as { id: string };
     return { eventId: body.id };
   }
@@ -336,23 +492,21 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
       // wipe them. Read the current categories and merge: add/remove only the
       // done marker, keep everything else untouched.
       const getRes = await this.authedFetch(
-        `${GRAPH}/me/events/${encodeURIComponent(eventId)}?$select=categories`,
+        `${GRAPH}${this.userPath}/events/${encodeURIComponent(eventId)}?$select=categories`,
       );
-      if (!getRes.ok) {
-        throw new Error(`Graph get categories failed: ${getRes.status} ${await getRes.text()}`);
-      }
+      if (!getRes.ok) throw await this.failure(getRes, "Graph get categories failed", false);
       const current = (await getRes.json()) as { categories?: string[] };
       const others = (current.categories ?? []).filter((c) => c !== OPTICAL_DONE_CATEGORY);
       patch.categories = changes.colorId === OPTICAL_DONE_CATEGORY
         ? [...others, OPTICAL_DONE_CATEGORY]
         : others;
     }
-    const res = await this.authedFetch(`${GRAPH}/me/events/${encodeURIComponent(eventId)}`, {
+    const res = await this.authedFetch(`${GRAPH}${this.userPath}/events/${encodeURIComponent(eventId)}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(patch),
     });
-    if (!res.ok) throw new Error(`Graph update failed: ${res.status} ${await res.text()}`);
+    if (!res.ok) throw await this.failure(res, "Graph update failed", false);
   }
 
   async getEvent(eventId: string): Promise<CalendarEvent | null> {
@@ -361,18 +515,20 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
     const params = new URLSearchParams();
     params.set("$select", GRAPH_EVENT_SELECT);
     params.set("$expand", expandOpticalProperties());
-    const res = await this.authedFetch(`${GRAPH}/me/events/${encodeURIComponent(eventId)}?${params.toString()}`);
+    const res = await this.authedFetch(`${GRAPH}${this.userPath}/events/${encodeURIComponent(eventId)}?${params.toString()}`);
     if (res.status === 404 || res.status === 410) return null;
-    if (!res.ok) throw new Error(`Graph get failed: ${res.status} ${await res.text()}`);
+    if (!res.ok) throw await this.failure(res, "Graph get failed", false);
     // A cancelled Graph event maps to status "cancelled" (not null), mirroring
     // the Google provider's contract — callers check status first.
     return this.toEvent((await res.json()) as GraphEvent);
   }
 
   async deleteEvent(eventId: string): Promise<void> {
-    const res = await this.authedFetch(`${GRAPH}/me/events/${encodeURIComponent(eventId)}`, { method: "DELETE" });
+    const res = await this.authedFetch(`${GRAPH}${this.userPath}/events/${encodeURIComponent(eventId)}`, {
+      method: "DELETE",
+    });
     if (!res.ok && res.status !== 404 && res.status !== 410) {
-      throw new Error(`Graph delete failed: ${res.status} ${await res.text()}`);
+      throw await this.failure(res, "Graph delete failed", false);
     }
   }
   async queryFreeBusy(
@@ -403,7 +559,7 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
     window: { start: string; end: string },
     out: Map<string, FreeBusyResult>,
   ): Promise<void> {
-    const res = await this.authedFetch(`${GRAPH}/me/calendar/getSchedule`, {
+    const res = await this.authedFetch(`${GRAPH}${this.userPath}/calendar/getSchedule`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -417,7 +573,8 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
       // Whole-batch failure → every id unreadable; caller degrades + warns
       // instead of failing the resolve (same contract as Google).
       const reason = `freebusy_http_${res.status}`;
-      for (const id of batch) out.set(id, { error: reason });
+      const retryable = res.status === 429 || res.status >= 500;
+      for (const id of batch) out.set(id, retryable ? { error: reason, retryable: true } : { error: reason });
       return;
     }
     const body = (await res.json()) as {
@@ -500,14 +657,14 @@ export class MicrosoftCalendarProvider implements CalendarProvider {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         changeType: "created,updated,deleted",
-        resource: "/me/events",
+        resource: `${this.userPath}/events`,
         notificationUrl: callbackUrl,
         lifecycleNotificationUrl: callbackUrl,
         clientState: channelToken,
         expirationDateTime: this.subscriptionExpiry(),
       }),
     });
-    if (!res.ok) throw new Error(`Graph subscribe failed: ${res.status} ${await res.text()}`);
+    if (!res.ok) throw await this.failure(res, "Graph subscribe failed", true);
     const body = (await res.json()) as { id: string; expirationDateTime: string };
     return { channelId: body.id, channelToken, resourceId: "", expiresAt: body.expirationDateTime };
   }

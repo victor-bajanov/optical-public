@@ -49,6 +49,10 @@ const MARKED: Array<[string, string, string]> = [
   ["/v1/tasks", "get", "tasks[].title"],
   ["/v1/tasks", "get", "tasks[].location"],
   ["/v1/tasks/{id}", "get", "title"],
+  // G18: attendee addresses copied from the meeting's calendar event.
+  ["/v1/tasks", "get", "tasks[].meeting_attendees"],
+  ["/v1/tasks/{id}", "get", "meeting_attendees"],
+  ["/v1/tasks/{id}", "patch", "meeting_attendees"],
   ["/v1/resolve", "post", "dropped[].title"],
   ["/v1/resolve", "post", "warnings"],
   ["/v1/plans/{plan_hash}", "get", "body.dropped[].title"],
@@ -62,6 +66,10 @@ const MARKED: Array<[string, string, string]> = [
   ["/v1/replan-now", "post", "model.dropped[].title"],
   ["/v1/replan-now", "post", "model.warnings"],
   ["/v1/polls/{id}/nudge", "post", "nudged"],
+  // Delegated access: the owner address comes from the provider's calendar
+  // id, the actor's from another account's sign-in.
+  ["/v1/act-as", "get", "can_act_for[].owner"],
+  ["/v1/act-as", "get", "acting_for_me[].actor"],
 ];
 
 describe("x-optical-untrusted markers (O9.6)", () => {

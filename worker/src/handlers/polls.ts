@@ -21,13 +21,15 @@ import {
   bookBestView,
   updateView,
 } from "../polls/confirm-views";
-import type { AppVariables } from "../index-providers";
+import type { AppVariables, ActAsOpts } from "../index-providers";
 import { requireOwner } from "../middleware/owner-gate";
 import { defaultCalendarProvider, defaultNotificationProvider } from "../index-providers";
 import { ownerNotificationEmail } from "../db/owner-email";
 import { hasOutboundMailBudget, OutboundMailCapExceeded, reserveOutboundMail } from "../mail/outbound-cap";
+import { POLLS_ROW_QUOTA, quotaExceeded, quotaExceededResponse } from "../db/quotas";
 import {
-  createPoll,
+  createPollWithinQuota,
+  countPollsInQuotaWindow,
   getPollForSubject,
   listInvitees,
   aggregateResponses,
@@ -83,6 +85,8 @@ import { readMeetingConfig } from "../meetings/config";
 import { resolveBookableOverIds } from "../booking/bookable-over";
 import { taskIdOfEvent } from "../calendar-feed/build-busy-ics";
 import type { CalendarProvider } from "../providers/calendar-provider";
+import { inviteeTokenExpiry } from "../polls/invitee-token";
+import { D } from "../schema/descriptions";
 
 // ── Poll booking engine seam ────────────────────────────────────────────────
 //
@@ -115,9 +119,11 @@ export type BookBestOutcome =
     };
 
 export interface PollBookingEngine {
-  bookPollSlot(env: Env, pollId: string, slotStartUtc: string): Promise<BookOutcome>;
-  maybeBookOnAllIn(env: Env, pollId: string): Promise<void>;
-  bookBestNow(env: Env, pollId: string): Promise<BookBestOutcome>;
+  // `opts.actor` (SR-51): the act-as actor, so the booking's calendar work
+  // and mail run on the actor's own pair (polls/booking.ts resolveCalendar).
+  bookPollSlot(env: Env, pollId: string, slotStartUtc: string, opts?: ActAsOpts): Promise<BookOutcome>;
+  maybeBookOnAllIn(env: Env, pollId: string, opts?: ActAsOpts): Promise<void>;
+  bookBestNow(env: Env, pollId: string, opts?: ActAsOpts): Promise<BookBestOutcome>;
 }
 
 let bookingEngineOverride: PollBookingEngine | null = null;
@@ -148,9 +154,10 @@ async function mintInviteeToken(
   deadlineUtc: string,
   now: Date,
 ): Promise<{ token: string; tokenHash: string }> {
-  // Expiry = deadline + 7 days grace (covers the escalation/resolve window).
-  const ttlSeconds = Math.max(1, Math.round((Date.parse(deadlineUtc) - now.getTime()) / 1000)) + 7 * 86_400;
-  const token = await signCapabilityWithEnv({ purpose: "poll-response", pollId, inviteeId, subject, ttlSeconds }, env);
+  // Expiry = deadline + 7 days grace, absolute: an unchanged deadline re-mints
+  // the same token, so a nudge keeps the invitee's older link working.
+  const expiresAt = inviteeTokenExpiry(deadlineUtc, now);
+  const token = await signCapabilityWithEnv({ purpose: "poll-response", pollId, inviteeId, subject, expiresAt }, env);
   const tokenHash = await hashToken(token, hashingKey(env));
   return { token, tokenHash };
 }
@@ -588,6 +595,8 @@ const errsMailCap = {
     content: { "application/json": { schema: ErrorResponse } },
     description:
       "mail_cap_exceeded: the emails this request would send from your mailbox exceed today's per-account outbound mail cap (OUTBOUND_MAIL_DAILY_CAP recipients per UTC day; mail to yourself is not counted). Checked before any write, so nothing was changed (a nudge racing a concurrent request can stop part-way, having emailed some invitees). Retry after 00:00 UTC. Or " +
+      D.error.write_rate_limited +
+      " Or " +
       TOO_MANY_PENDING_ACTIONS_429,
   },
 } as const;
@@ -607,7 +616,7 @@ function mailCapExceeded(c: { json: (body: unknown, status: 429) => Response }):
 // replay to refuse when the people about to be emailed include someone the
 // user wasn't shown. With no checkpoint an op behaves exactly as before O9.3.
 
-type ErrBody = { error: string; detail?: string };
+type ErrBody = { error: string; detail?: string; resource?: string; limit?: number };
 type CoreErrStatus = 400 | 404 | 409 | 429 | 502;
 type PollCoreResult<T, H> =
   | { kind: "ok"; status: 200 | 201; body: T }
@@ -615,6 +624,10 @@ type PollCoreResult<T, H> =
   | { kind: "halt"; value: H };
 
 interface CoreIO<Plan, H> {
+  /** SR-51: the act-as actor (c.var.actorSubject live, ReplayDeps.actorSubject
+   *  in a confirm replay); the providers and the mail-cap pre-flight are
+   *  built for it, so the actor's own credential carries the work. */
+  actor?: string;
   notification?: NotificationProvider;
   calendar?: CalendarProvider;
   checkpoint?: (plan: Plan) => Promise<H | null>;
@@ -625,6 +638,13 @@ function fail(status: CoreErrStatus, error: string, detail?: string): { kind: "e
 }
 
 const MAIL_CAP = () => fail(429, "mail_cap_exceeded", "daily outbound mail cap reached; retry after 00:00 UTC");
+
+/** SR-02: the owner created POLLS_ROW_QUOTA polls in the last 365 days (every status counted). */
+const POLL_QUOTA = () => ({ kind: "err" as const, status: 409 as const, body: quotaExceeded("polls", POLLS_ROW_QUOTA) });
+
+async function pollQuotaFull(db: D1Database, owner: string, now: Date): Promise<boolean> {
+  return (await countPollsInQuotaWindow(db, owner, now)) >= POLLS_ROW_QUOTA;
+}
 
 async function stopAt<Plan, H>(io: CoreIO<Plan, H>, plan: Plan): Promise<{ kind: "halt"; value: H } | null> {
   if (!io.checkpoint) return null;
@@ -657,7 +677,11 @@ async function createPollCore<H>(
 
   const location = { kind: body.location.kind, detail: (body.location.detail ?? "").trim() || null };
 
-  if (!(await hasOutboundMailBudget(env, owner, invitees.map((i) => i.email)))) return MAIL_CAP();
+  if (!(await hasOutboundMailBudget(env, owner, invitees.map((i) => i.email), now, io.actor))) return MAIL_CAP();
+  // A full quota is refused before an agent-confirm deferral, so the user is
+  // never mailed a link that can only fail. The INSERT below re-checks
+  // atomically; this read only answers early.
+  if (await pollQuotaFull(db, owner, now)) return POLL_QUOTA();
 
   const halted = await stopAt(io, { invitees, location });
   if (halted) return halted;
@@ -669,7 +693,7 @@ async function createPollCore<H>(
     guestTokenHash = await hashToken(guestToken, hashingKey(env));
   }
 
-  const poll = await createPoll(db, {
+  const poll = await createPollWithinQuota(db, {
     subject: owner,
     title: body.title,
     durationMin: body.durationMin,
@@ -679,13 +703,15 @@ async function createPollCore<H>(
     location,
     guestTokenHash,
     now: now.toISOString(),
-  });
+  }, POLLS_ROW_QUOTA);
+  // Nothing was written or sent yet: the invites go out below.
+  if (!poll) return POLL_QUOTA();
 
   const taken = new Set<string>();
   // R4-H1: production never sets c.var.notificationProvider (only test
   // middleware does) — mirrors the established fallback idiom at
   // replan-now.ts:50 / admin/run-cron-route.ts:20.
-  const notification = io.notification ?? await defaultNotificationProvider(env, owner);
+  const notification = io.notification ?? await defaultNotificationProvider(env, owner, undefined, { actor: io.actor });
   // Invitees see (and may reply to) this name, so it is the owner's current
   // address, never the subject (db/owner-email.ts).
   const organiserName = await ownerNotificationEmail(db, owner);
@@ -751,10 +777,10 @@ async function nudgePollCore<H>(
   // now live (Card B unlocked it for invitee edits), so this is no longer
   // about the link opening a dead page — the gate stays for reasons that
   // still hold: (a) nudge only emails non-responders, and an escalated
-  // poll typically has none left to chase; (b) nudge rotates each
-  // non-responder's token (setInviteeTokenHash below), which would kill
-  // the very links the escalation email now tells the organiser still
-  // work; (c) the sanctioned way to re-open/re-deliver on an escalated
+  // poll typically has none left to chase; (b) past the deadline a nudge
+  // re-issues each non-responder's token (setInviteeTokenHash below; the
+  // expiry becomes now + 7d, polls/invitee-token.ts), which would kill the
+  // very links the escalation email now tells the organiser still work; (c) the sanctioned way to re-open/re-deliver on an escalated
   // poll is updateMeetingPoll's deadlineUtc arm, not nudge. booked/
   // cancelled must obviously not still email "please respond" either.
   if (poll.status !== "open") return fail(409, "invalid_status", `poll is ${poll.status}`);
@@ -771,7 +797,7 @@ async function nudgePollCore<H>(
   // R4-H1: production never sets c.var.notificationProvider (only test
   // middleware does) — mirrors the established fallback idiom at
   // replan-now.ts:50 / admin/run-cron-route.ts:20.
-  const notification = io.notification ?? await defaultNotificationProvider(env, owner);
+  const notification = io.notification ?? await defaultNotificationProvider(env, owner, undefined, { actor: io.actor });
   // Invitees see (and may reply to) this name, so it is the owner's current
   // address, never the subject (db/owner-email.ts).
   const organiserName = await ownerNotificationEmail(db, owner);
@@ -853,7 +879,7 @@ async function cancelPollCore<H>(
   // R4-H1: production never sets c.var.notificationProvider (only test
   // middleware does) — mirrors the established fallback idiom at
   // replan-now.ts:50 / admin/run-cron-route.ts:20.
-  const notification = io.notification ?? await defaultNotificationProvider(env, owner);
+  const notification = io.notification ?? await defaultNotificationProvider(env, owner, undefined, { actor: io.actor });
   const content = renderPollCancelledEmail({
     pollTitle: poll.title,
     organiserName,
@@ -893,7 +919,7 @@ async function resolvePollCore<H>(
   if (poll.status === "booked" || poll.status === "cancelled") return fail(409, "invalid_status", `poll is ${poll.status}`);
 
   if (body.action === "book") {
-    const cal = io.calendar ?? await defaultCalendarProvider(env, owner);
+    const cal = io.calendar ?? await defaultCalendarProvider(env, owner, undefined, { actor: io.actor });
     const now = new Date();
     let ranking: PollRanking;
     try {
@@ -916,7 +942,7 @@ async function resolvePollCore<H>(
     }
     const halted = await stopAt(io, { poll, action: "book", slotStartUtc: canonicalSlot });
     if (halted) return halted;
-    const outcome = await (await pollBookingEngine()).bookPollSlot(env, poll.id, canonicalSlot);
+    const outcome = await (await pollBookingEngine()).bookPollSlot(env, poll.id, canonicalSlot, { actor: io.actor });
     if (!outcome.ok) return fail(409, "book_failed", outcome.reason);
     return {
       kind: "ok",
@@ -927,7 +953,7 @@ async function resolvePollCore<H>(
 
   const halted = await stopAt(io, { poll, action: "bookBest" });
   if (halted) return halted;
-  const outcome = await (await pollBookingEngine()).bookBestNow(env, poll.id);
+  const outcome = await (await pollBookingEngine()).bookBestNow(env, poll.id, { actor: io.actor });
   if (outcome.ok) {
     return {
       kind: "ok",
@@ -1070,7 +1096,7 @@ async function updatePollCore<H>(
       ? currentInvitees.filter((i) => droppedFinal.get(i.id) === false && !addedOrRestoredEmails.has(i.email))
       : [];
   const recipients = [...addPlan.map((e) => e.email), ...removing.map((t) => t.email), ...deadlineNotified.map((i) => i.email)];
-  if (!(await hasOutboundMailBudget(env, owner, recipients, now))) return MAIL_CAP();
+  if (!(await hasOutboundMailBudget(env, owner, recipients, now, io.actor))) return MAIL_CAP();
 
   const guestChange =
     body.guestLink === true && poll.guestTokenHash === null
@@ -1200,7 +1226,7 @@ async function updatePollCore<H>(
   // dropped a row, or the guest-link wait-for-deadline guard just lifted. ----
   if (actuallyRemoved.length > 0 || guestLinkDisabled) {
     try {
-      await (await pollBookingEngine()).maybeBookOnAllIn(env, poll.id);
+      await (await pollBookingEngine()).maybeBookOnAllIn(env, poll.id, { actor: io.actor });
     } catch {
       // Non-fatal, same posture as the old dropInvitee resolve action: the
       // poll stays open/needs_attention and a later trigger (response,
@@ -1217,7 +1243,7 @@ async function updatePollCore<H>(
   // R4-H1: production never sets c.var.notificationProvider (only test
   // middleware does) — mirrors the established fallback idiom at
   // replan-now.ts:50 / admin/run-cron-route.ts:20.
-  const notification = io.notification ?? await defaultNotificationProvider(env, owner);
+  const notification = io.notification ?? await defaultNotificationProvider(env, owner, undefined, { actor: io.actor });
   // Invitees see (and may reply to) this name, so it is the owner's current
   // address, never the subject (db/owner-email.ts).
   const organiserName = await ownerNotificationEmail(db, owner);
@@ -1375,7 +1401,7 @@ const CONTENT_CHANGED: ReplayOutcome = {
   ok: false,
   reason: "content_changed",
   message:
-    "Nothing was done: the poll's title, location or deadline changed after you were asked, so what would be sent no longer matches what you reviewed. Ask your assistant again to see the current version.",
+    "Nothing was done: the poll's title, location or deadline changed after you were asked, so what would be sent no longer matches what you reviewed. Ask your AI agent again to see the current version.",
 };
 
 /** Replay guard: the live poll must still read as the user reviewed it. */
@@ -1393,7 +1419,7 @@ const RECIPIENTS_CHANGED: ReplayOutcome = {
   ok: false,
   reason: "recipients_changed",
   message:
-    "Nothing was done: the people this would email have changed since you were asked (someone joined or was added). Ask your assistant again to see the current list.",
+    "Nothing was done: the people this would email have changed since you were asked (someone joined or was added). Ask your AI agent again to see the current list.",
 };
 
 /** Replay guard: refuse if anyone about to be emailed wasn't on the page the
@@ -1411,6 +1437,7 @@ const BOOK_FAILED_COPY: Record<string, string> = {
   slot_not_feasible: "that slot is no longer free on your calendar",
   slot_taken: "that slot was just taken",
   calendar_write_failed: "your calendar couldn't be written to",
+  calendar_write_rejected: "your calendar refused the event (an attendee address, or a meeting option it doesn't support, such as a video link)",
   location_invalid: "the poll's location is invalid",
 };
 
@@ -1424,6 +1451,8 @@ function refusal(b: ErrBody): string {
       return "Nothing was done: your calendar couldn't be reached. Try again later.";
     case "book_failed":
       return `Nothing was booked: ${BOOK_FAILED_COPY[b.detail ?? ""] ?? "the booking didn't go through"}.`;
+    case "quota_exceeded":
+      return `Nothing was done: you have created the maximum number of polls for now (${b.limit ?? POLLS_ROW_QUOTA} in any 365 days).`;
     default:
       return `Nothing was done: ${b.detail ?? b.error.replace(/_/g, " ")}.`;
   }
@@ -1468,7 +1497,7 @@ async function deferCreate(c: PollCtx, owner: string, body: CreatePollInput, pla
 async function deferNudge(c: PollCtx, owner: string, plan: NudgePlan): Promise<Response | null> {
   if (plan.nonResponders.length === 0) return null; // sends nothing: run it
   const recipients = plan.nonResponders.map((i) => i.email);
-  if (!(await hasOutboundMailBudget(c.env, owner, recipients))) return mailCapExceeded(c);
+  if (!(await hasOutboundMailBudget(c.env, owner, recipients, new Date(), c.var.actorSubject))) return mailCapExceeded(c);
   return deferForConfirmation(c, {
     op: "nudgeMeetingPoll",
     payload: { pollId: plan.poll.id, recipients, content: contentOf(plan.poll) },
@@ -1551,7 +1580,7 @@ export function mountMeetingPollRoutes(v1: OpenAPIHono<{ Bindings: Env; Variable
     tags: ["polls"],
     summary: "Create a meeting poll",
     description:
-      "Create a meeting poll: invitees paint availability over an open date range; optical books the best mutual slot automatically once everyone responds (or at the deadline). Sends each invitee a personal, tokenised link." +
+      "Create a meeting poll: invitees paint availability over an open date range; optical books the best mutual slot automatically once everyone responds (or at the deadline). Sends each invitee a personal, tokenised link. An owner may create at most 2,000 polls in any 365 days, every status counted; past that a create is 409 quota_exceeded {resource:'polls', limit}, checked before anything is created or sent." +
       AGENT_CONFIRM_SUFFIX +
       ": after validation and the mail-cap check nothing is created or sent, and the user is emailed a single-use link to review the poll, its recipients and the exact invite text. The poll is created and the invites sent only if they confirm in their browser within 24 hours, after every check is re-run; the status page and any guest link are shown to the user on that confirmation, not returned to the caller.",
     security: [{ BearerAuth: [] }],
@@ -1559,6 +1588,7 @@ export function mountMeetingPollRoutes(v1: OpenAPIHono<{ Bindings: Env; Variable
     responses: {
       201: { content: { "application/json": { schema: CreatePollResponse } }, description: "Poll created; invites sent." },
       400: { content: { "application/json": { schema: ErrorResponse } }, description: "Validation error." },
+      ...quotaExceededResponse("polls", POLLS_ROW_QUOTA, "polls created in any 365 days", "Every poll counts, booked and cancelled ones included; retry once older polls pass 365 days."),
       ...confirmationResponses,
       ...errsMailCap,
       ...errsAuth,
@@ -1569,6 +1599,7 @@ export function mountMeetingPollRoutes(v1: OpenAPIHono<{ Bindings: Env; Variable
     const body = c.req.valid("json");
     const gated = confirmationRequired(c);
     const r = await createPollCore<Response>(c.env, owner, body, {
+      actor: c.var.actorSubject,
       notification: c.var.notificationProvider,
       checkpoint: gated ? (plan) => deferCreate(c, owner, body, plan) : undefined,
     });
@@ -1620,7 +1651,7 @@ export function mountMeetingPollRoutes(v1: OpenAPIHono<{ Bindings: Env; Variable
     let qualifyingCount = 0;
     let allIn = false;
     if (poll.status === "open" || poll.status === "needs_attention") {
-      const cal = c.var.calendarProvider ?? await defaultCalendarProvider(env, owner);
+      const cal = c.var.calendarProvider ?? await defaultCalendarProvider(env, owner, undefined, { actor: c.var.actorSubject });
       const ranking = await rankPollCandidates(env, db, cal, owner, poll, new Date());
       // L5: a long (up to 6-week) poll range can produce hundreds of
       // qualifying slots — cap what's returned to the top MAX_POLL_CANDIDATES
@@ -1681,6 +1712,7 @@ export function mountMeetingPollRoutes(v1: OpenAPIHono<{ Bindings: Env; Variable
     const { id } = c.req.valid("param");
     const gated = confirmationRequired(c);
     const r = await nudgePollCore<Response>(c.env, owner, id, {
+      actor: c.var.actorSubject,
       notification: c.var.notificationProvider,
       checkpoint: gated ? (plan) => deferNudge(c, owner, plan) : undefined,
     });
@@ -1718,6 +1750,7 @@ export function mountMeetingPollRoutes(v1: OpenAPIHono<{ Bindings: Env; Variable
     const { id } = c.req.valid("param");
     const gated = confirmationRequired(c);
     const r = await cancelPollCore<Response>(c.env, owner, id, {
+      actor: c.var.actorSubject,
       notification: c.var.notificationProvider,
       checkpoint: gated ? (plan) => deferCancel(c, owner, plan) : undefined,
     });
@@ -1750,13 +1783,13 @@ export function mountMeetingPollRoutes(v1: OpenAPIHono<{ Bindings: Env; Variable
       },
       409: {
         content: { "application/json": { schema: ErrorResponse } },
-        description: "Poll is already booked or cancelled, or (bookBest) no qualifying slot / the poll was already claimed by a concurrent booking (`book_failed`).",
+        description: "Poll is already booked or cancelled, or (bookBest) no qualifying slot / the poll was already claimed by a concurrent booking (`book_failed`). For `book`, `book_failed` carries the engine's reason in `detail`; `calendar_write_rejected` means the calendar provider refused the event's content (an invitee address it won't accept, or a meeting option such as a video link the account can't create), so no other slot would book either: drop or correct the invitee, or change the poll's location (`updateMeetingPoll`).",
       },
       404: errs404[404],
       502: {
         content: { "application/json": { schema: ErrorResponse } },
         description:
-          "The calendar provider was unreachable. For `book`, this is always a read failure while re-checking candidates. For `bookBest`, it can be either a read failure computing candidates, or a write failure creating the booked event — `bookBest` aborts on the FIRST such write failure rather than retrying every remaining ranked candidate.",
+          "The calendar provider was unreachable. For `book`, this is always a read failure while re-checking candidates. For `bookBest`, it can be either a read failure computing candidates, or a write failure creating the booked event — `bookBest` aborts on the FIRST such write failure rather than retrying every remaining ranked candidate, or the provider rejected the event's content (for example an invitee address it refuses, or a meeting option it doesn't support), which also aborts on the first attempt.",
       },
       ...errsAuth,
     },
@@ -1767,6 +1800,7 @@ export function mountMeetingPollRoutes(v1: OpenAPIHono<{ Bindings: Env; Variable
     const body = c.req.valid("json");
     const gated = confirmationRequired(c);
     const r = await resolvePollCore<Response>(c.env, owner, id, body, {
+      actor: c.var.actorSubject,
       calendar: c.var.calendarProvider,
       checkpoint: gated ? (plan) => deferResolve(c, owner, body, plan) : undefined,
     });
@@ -1819,6 +1853,7 @@ export function mountMeetingPollRoutes(v1: OpenAPIHono<{ Bindings: Env; Variable
     const body = c.req.valid("json");
     const gated = confirmationRequired(c);
     const r = await updatePollCore<Response>(c.env, owner, id, body, {
+      actor: c.var.actorSubject,
       notification: c.var.notificationProvider,
       checkpoint: gated ? (plan) => deferUpdate(c, owner, body, plan) : undefined,
     });
@@ -1849,7 +1884,7 @@ registerConfirmableOp("createMeetingPoll", {
   replay: async (env, owner, payload, deps) => {
     const off = pollsDisabled(env);
     if (off) return off;
-    const r = await createPollCore<ReplayOutcome>(env, owner, payload, { notification: deps.notificationProvider });
+    const r = await createPollCore<ReplayOutcome>(env, owner, payload, { actor: deps.actorSubject, notification: deps.notificationProvider });
     return outcomeOf(r, (b) => ({
       message: "The poll was created and the invites were sent.",
       links: [{ label: "Open your poll status page", url: b.statusUrl }, ...guestLink(b.guestUrl)],
@@ -1867,6 +1902,7 @@ registerConfirmableOp("nudgeMeetingPoll", {
     if (off) return off;
     const check = onlyConfirmedRecipients(payload.recipients);
     const r = await nudgePollCore<ReplayOutcome>(env, owner, payload.pollId, {
+      actor: deps.actorSubject,
       notification: deps.notificationProvider,
       checkpoint: async (plan) =>
         contentUnchanged(payload.content, plan.poll) ?? check(plan.nonResponders.map((i) => i.email)),
@@ -1890,6 +1926,7 @@ registerConfirmableOp("cancelMeetingPoll", {
     // No recipient guard: the notice only reaches people already on the poll
     // (a guest who joined since should hear it was cancelled too).
     const r = await cancelPollCore<ReplayOutcome>(env, owner, payload.pollId, {
+      actor: deps.actorSubject,
       notification: deps.notificationProvider,
       checkpoint: async (plan) => contentUnchanged(payload.content, plan.poll),
     });
@@ -1907,6 +1944,7 @@ registerConfirmableOp("resolveMeetingPoll", {
     if (off) return off;
     const check = onlyConfirmedRecipients(payload.recipients);
     const r = await resolvePollCore<ReplayOutcome>(env, owner, payload.pollId, payload.body, {
+      actor: deps.actorSubject,
       calendar: deps.calendarProvider,
       checkpoint: async (plan) =>
         contentUnchanged(payload.content, plan.poll) ??
@@ -1937,6 +1975,7 @@ registerConfirmableOp("updateMeetingPoll", {
     const mailCheck = onlyConfirmedRecipients(payload.recipients);
     const inviteCheck = onlyConfirmedRecipients(payload.bookingAttendees);
     const r = await updatePollCore<ReplayOutcome>(env, owner, payload.pollId, payload.body, {
+      actor: deps.actorSubject,
       notification: deps.notificationProvider,
       checkpoint: async (plan) =>
         contentUnchanged(payload.content, plan.poll) ??

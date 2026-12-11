@@ -120,8 +120,9 @@ class MultiEnv:
                    provider=provider)
 
     def d1(self) -> DevD1:
-        """The DevD1 for whichever env owns D1_DATABASE_ID (SMOKE_WRANGLER_ENV
-        wins when set — the runner sets it as part of the target triple)."""
+        """The DevD1 for whichever env owns D1_DATABASE_ID. An explicit
+        SMOKE_WRANGLER_ENV (the runner sets it as part of a consistent target
+        triple) must be a smoke env that owns the id, else SystemExit (INF-02)."""
         return d1_for_db_id(self.d1_database_id, self.repo_root)
 
 
@@ -238,6 +239,36 @@ def run_live(args: argparse.Namespace) -> int:
             s.close()
 
 
+# What a green full run destroys (bin/local-smoke.py's cleanup diff): M7's
+# admin offboard of B removes B's credential, calendar_sync row and Optical
+# sessions, so B's bearer is dead (re-mint B); on Microsoft B's users row
+# keeps the offboard's reset done colour. Every other level (Core's 1-6, M8)
+# destroys nothing. Exact, no glob; local_smoke_destroys scopes it per run.
+LOCAL_SMOKE_DESTROYS = (
+    "d1:users:changed:{B}",
+    "d1:identity_tokens:removed:{B}",
+    "d1:calendar_sync:removed:{B}/primary",
+    "d1:oauth_tokens:removed:{B}/smoke-cli/access",
+    "d1:oauth_tokens:removed:{B}/smoke-cli/refresh",
+    "bearer:whoami:removed:{B}/B_BEARER",
+)
+
+
+def local_smoke_destroys(provider, argv):
+    """This run's share of LOCAL_SMOKE_DESTROYS (read by bin/local-smoke.py
+    without importing this file: self-contained, builtins only). Only M7
+    destroys anything, and B's users row changes only on Microsoft."""
+    levels = "1,2,3,4,5,6,8,7"  # --levels' default
+    for i, a in enumerate(argv):
+        if a == "--levels" and i + 1 < len(argv):
+            levels = argv[i + 1]
+        elif a.startswith("--levels="):
+            levels = a[len("--levels="):]
+    if "7" not in [x.strip() for x in levels.split(",")]:
+        return []
+    return [p for p in LOCAL_SMOKE_DESTROYS if provider == "microsoft" or p != "d1:users:changed:{B}"]
+
+
 LEVELS: dict[str, object] = {}
 
 
@@ -293,6 +324,48 @@ def _cleanup_templates(s: SchedulerClient) -> None:
             s.request("DELETE", f"/v1/templates/{t['id']}")
 
 
+def check_subscribe_body(body: dict, who: str) -> str | None:
+    """None when POST /v1/webhook/subscribe reports a live push channel.
+
+    The route answers 200 even when the caller's grant is unusable, with
+    `subscribed: false` (worker/src/handlers/subscribe.ts), so the status
+    alone proves nothing: every call site reads the body."""
+    if body.get("subscribed") is True:
+        return None
+    return f"{who}: /v1/webhook/subscribe answered subscribed={body.get('subscribed')!r} (no live push channel): {body}"
+
+
+def _subscribe(s: SchedulerClient, who: str) -> None:
+    r = s.request("POST", "/v1/webhook/subscribe")
+    r.raise_for_status()
+    msg = check_subscribe_body(r.json(), who)
+    assert msg is None, msg
+
+
+def expect_rejection(status: int, body: dict, want_status: int, want_error: str) -> str | None:
+    """None when a response is exactly the rejection expected (status AND
+    `error` code). The message names status and error only, never the body,
+    so a token in a wrongly-successful response is never printed."""
+    got_error = body.get("error") if isinstance(body, dict) else None
+    if status == want_status and got_error == want_error:
+        return None
+    return f"expected {want_status} {{error: {want_error}}}, got {status} {{error: {got_error!r}}}"
+
+
+def expect_dead_bearer(status: int, body: dict) -> str | None:
+    """A bearer whose oauth_tokens row is gone: requireBearer answers 401
+    invalid_token (worker/src/middleware/auth-bearer.ts)."""
+    return expect_rejection(status, body, 401, "invalid_token")
+
+
+def _safe_json(r) -> dict:
+    try:
+        body = r.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
 def run_m1(menv, d1, sa, sb, ca, cb) -> None:
     """Read isolation: each caller sees only their own tasks."""
     try:
@@ -340,6 +413,27 @@ def _next_monday(day: date) -> date:
     return day + timedelta(days=days or 7)
 
 
+def _seed_config_rows(s: SchedulerClient) -> None:
+    """M7 (L9): give the caller a config_weights row and a config_contexts
+    'deep' row through the real PATCH endpoints, each patching one field
+    back to its current effective value. A PATCH stores a complete snapshot;
+    a hand-written `{}` row is one the API never writes, and the engine read
+    its missing fields as NaN (B's resolve 500'd)."""
+    r = s.request("GET", "/v1/weights")
+    r.raise_for_status()
+    churn = r.json()["weights"]["churn_per_15min_moved"]
+    r = s.request("PATCH", "/v1/weights", json={"churn_per_15min_moved": churn})
+    r.raise_for_status()
+    assert r.json().get("source") == "custom", f"M7: PATCH /v1/weights left source {r.json().get('source')!r}, not custom"
+    r = s.request("GET", "/v1/contexts")
+    r.raise_for_status()
+    deep = next(c for c in r.json()["contexts"] if c["context"] == "deep")
+    penalty = deep["body"]["over_daily_cap_penalty_per_15min"]
+    r = s.request("PATCH", "/v1/contexts/deep", json={"over_daily_cap_penalty_per_15min": penalty})
+    r.raise_for_status()
+    assert r.json().get("source") == "custom", f"M7: PATCH /v1/contexts/deep left source {r.json().get('source')!r}, not custom"
+
+
 def _resolve(s: SchedulerClient, monday: date) -> dict:
     r = s.request("POST", "/v1/resolve", json={
         "window_start": f"{monday.isoformat()}T00:00",
@@ -349,30 +443,38 @@ def _resolve(s: SchedulerClient, monday: date) -> dict:
     return r.json()
 
 
+def _scheduled_task_ids(plan: dict) -> set[str]:
+    return {c.get("task_id") for c in plan.get("schedule", []) or []}
+
+
 def run_m3(menv, d1, sa, sb, ca, cb) -> None:
     """Resolve scoping: A's solve schedules only A's tasks, never B's."""
     monday = _next_monday(date.today())
+    hashes: list[tuple[SchedulerClient, str]] = []
     try:
         a_uuids = {_post_task(sa, f"{TASK_PREFIX}-a-{i}", earliest=monday) for i in range(3)}
         b_uuids = {_post_task(sb, f"{TASK_PREFIX}-b-{i}", earliest=monday) for i in range(3)}
         a_plan = _resolve(sa, monday)
-        sched_ids = {c.get("task_id") for c in a_plan.get("schedule", [])}
-        assert a_uuids & sched_ids, "M3: A's own tasks were not scheduled in A's plan"
+        if a_plan.get("plan_hash"):
+            hashes.append((sa, a_plan["plan_hash"]))
+        sched_ids = _scheduled_task_ids(a_plan)
+        missing = a_uuids - sched_ids
+        assert not missing, f"M3: A's own tasks were not scheduled in A's plan: {missing}"
         leaked = b_uuids & sched_ids
         assert not leaked, f"M3: A's plan scheduled B's tasks (LEAK): {leaked}"
         # Symmetric: B's plan never contains A's tasks.
         b_plan = _resolve(sb, monday)
-        b_sched = {c.get("task_id") for c in b_plan.get("schedule", [])}
+        if b_plan.get("plan_hash"):
+            hashes.append((sb, b_plan["plan_hash"]))
+        b_sched = _scheduled_task_ids(b_plan)
         assert not (a_uuids & b_sched), f"M3: B's plan scheduled A's tasks (LEAK): {a_uuids & b_sched}"
     finally:
         for h in (sa, sb):
             _cleanup_tasks(h)
-        # Drop any plans the resolves committed for this window.
-        for h in (sa, sb):
+        # Drop exactly the plans this level's resolves proposed.
+        for h, plan_hash in hashes:
             try:
-                plan = _resolve(h, monday)
-                if plan.get("plan_hash"):
-                    h.request("DELETE", f"/v1/plans/{plan['plan_hash']}")
+                h.request("DELETE", f"/v1/plans/{plan_hash}")
             except Exception:
                 pass
 
@@ -443,9 +545,11 @@ def run_m4(menv, d1, sa, sb, ca, cb) -> None:
         # Fallback: a user with no override resolves against '__default__' (no crash, schedules).
         _cleanup_config(d1, a_sub)
         _set_home_tz(d1, a_sub, None)
-        _post_task(sa, f"{TASK_PREFIX}-a-default", earliest=monday)
+        a_default_id = _post_task(sa, f"{TASK_PREFIX}-a-default", earliest=monday)
         a_default_plan = _resolve(sa, monday)
-        assert a_default_plan.get("schedule"), "M4: A with no override failed to resolve against default"
+        assert a_default_id in _scheduled_task_ids(a_default_plan), (
+            "M4: A with no override did not schedule its -a-default task against '__default__'"
+        )
     finally:
         _cleanup_config(d1, a_sub)
         _cleanup_config(d1, b_sub)
@@ -467,14 +571,16 @@ LEVELS["4"] = run_m4
 def run_m5(menv, d1, sa, sb, ca, cb) -> None:
     """Fail-closed auth: no/invalid bearer is rejected; members succeed."""
     url = menv.a.scheduler_url
-    raw = httpx.Client(timeout=30.0)
+    raw = _smoke_lib.http_client(timeout=30.0)
     try:
         # No Authorization header at all -> rejected (401).
         r = raw.get(f"{url}/v1/tasks")
-        assert r.status_code in (401, 403), f"M5: missing bearer expected 401/403, got {r.status_code}"
-        # Garbage bearer -> rejected (401).
+        msg = expect_rejection(r.status_code, _safe_json(r), 401, "missing_bearer")
+        assert msg is None, f"M5: missing bearer: {msg}"
+        # Garbage bearer -> rejected (401 invalid_token).
         r = raw.get(f"{url}/v1/tasks", headers={"Authorization": "Bearer not-a-real-token"})
-        assert r.status_code in (401, 403), f"M5: garbage bearer expected 401/403, got {r.status_code}"
+        msg = expect_dead_bearer(r.status_code, _safe_json(r))
+        assert msg is None, f"M5: garbage bearer: {msg}"
         # Allow path: both members can list their own tasks (200).
         for who, s in (("A", sa), ("B", sb)):
             ok = s.request("GET", "/v1/tasks")
@@ -486,9 +592,14 @@ def run_m5(menv, d1, sa, sb, ca, cb) -> None:
 LEVELS["5"] = run_m5
 
 
-def _find_blank_monday(cal: CalendarClientLike, start_after: date) -> date:
+# The offboard's chunk sweep covers now + 366 days (SCHEDULER_HORIZON_MS), so
+# M7's blank week must end well inside it or leftovers would be its own miss.
+M7_BLANK_WEEK_HORIZON_DAYS = 350
+
+
+def _find_blank_monday(cal: CalendarClientLike, start_after: date, horizon_days: int = 400) -> date:
     candidate = _next_monday(start_after)
-    horizon = start_after + timedelta(days=400)
+    horizon = start_after + timedelta(days=horizon_days)
     while candidate <= horizon:
         span_end = candidate + timedelta(days=7)
         events = cal.list_events(f"{candidate.isoformat()}T00:00:00Z",
@@ -505,11 +616,80 @@ def _latest_plan(s: SchedulerClient, covers_iso: str) -> dict | None:
     return r.json().get("plan")
 
 
+def _parse_instant(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def overlaps(a_start: str, a_end: str, b_start: str, b_end: str) -> bool:
+    """Half-open [start, end) intervals given as ISO instants; touching is not overlap."""
+    return (_parse_instant(a_start) < _parse_instant(b_end)
+            and _parse_instant(b_start) < _parse_instant(a_end))
+
+
+def conflicting_chunks(schedule: list[dict], task_ids: set[str],
+                       conflict_start: str, conflict_end: str) -> list[dict]:
+    """Chunks of `task_ids` that overlap the conflict event."""
+    return [c for c in schedule
+            if c.get("task_id") in task_ids
+            and overlaps(c["start"], c["end"], conflict_start, conflict_end)]
+
+
+def m6_leak_verdict(a_created_before: str | None, a_created_after: str | None,
+                    a_webhook_calls: int, b_webhook_calls: int,
+                    b_conflicts: list[dict]) -> str | None:
+    """None when B's push replanned B only. plan_hash is a content hash, so an
+    identical replan of A keeps A's hash; it does bump the plan row's
+    created_at (the proposed_plans upsert is ON CONFLICT(plan_hash) DO UPDATE
+    SET created_at), and every solve writes a solver_calls row with its
+    trigger. Those two, not the hash, show whether A was replanned."""
+    if a_created_before is None or a_created_before != a_created_after:
+        return (f"M6: A's baseline plan was re-proposed by B's push (LEAK): "
+                f"created_at {a_created_before} -> {a_created_after}")
+    if a_webhook_calls != 0:
+        return f"M6: A had {a_webhook_calls} webhook-triggered solve(s) after B's push (LEAK)"
+    if b_webhook_calls < 1:
+        return "M6: no webhook-triggered solve recorded for B after its push (solver_calls)"
+    if b_conflicts:
+        return f"M6: B's replan still places its tasks on the conflict event: {b_conflicts}"
+    return None
+
+
+def _d1_now(d1: DevD1, environ=None, now=None) -> str:
+    """Now on D1's clock, in the worker's toISOString shape (…T…:SS.mmmZ), so a
+    `>= t0` compare against worker-written timestamps has no local skew.
+
+    Under SMOKE_TARGET=local the worker stamps rows on the stack's virtual
+    clock, which this process shares (bin/_local_clock.py); the local D1
+    CLI's SQLite 'now' is wall time, so the harness's own clock is the one
+    that matches."""
+    if _smoke_lib.is_local_target(environ):
+        t = (now or (lambda: datetime.now(tz=timezone.utc)))().astimezone(timezone.utc)
+        return t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
+    rows = d1.query("SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS now")
+    assert len(rows) == 1 and isinstance(rows[0].get("now"), str), f"D1 clock read failed: {rows}"
+    return rows[0]["now"]
+
+
+def _webhook_calls(d1: DevD1, owner: str, since: str) -> int:
+    rows = d1.query(
+        f"SELECT COUNT(*) AS n FROM solver_calls WHERE owner = {sql_str(owner)} "
+        f"AND trigger = 'webhook' AND at > {sql_str(since)}"
+    )
+    return count_from_rows(rows, "solver_calls")
+
+
+def _plan(s: SchedulerClient, plan_hash: str) -> dict:
+    r = s.request("GET", f"/v1/plans/{plan_hash}")
+    r.raise_for_status()
+    return r.json()
+
+
 def run_m6(menv, d1, sa, sb, ca, cb) -> None:
     """Per-user webhook routing: a push on B's calendar replans B only, not A."""
-    sb.request("POST", "/v1/webhook/subscribe").raise_for_status()
-    sa.request("POST", "/v1/webhook/subscribe").raise_for_status()
+    _subscribe(sb, "M6 B")
+    _subscribe(sa, "M6 A")
 
+    a_sub, b_sub = menv.a.expected_email, menv.b.expected_email
     monday = _find_blank_monday(cb, date.today())
     earliest = f"{monday.isoformat()}T00:00"
     b_task_ids: list[str] = []
@@ -530,10 +710,15 @@ def run_m6(menv, d1, sa, sb, ca, cb) -> None:
         b_base = _resolve(sb, monday); b_base_hash = b_base.get("plan_hash")
         a_base = _resolve(sa, monday); a_base_hash = a_base.get("plan_hash")
         if b_base_hash: b_hashes.add(b_base_hash)
+        assert a_base_hash and b_base_hash, (
+            f"M6: baseline resolve proposed no plan (A {a_base_hash!r}, B {b_base_hash!r})"
+        )
+        a_created_before = _plan(sa, a_base_hash).get("created_at")
 
         # Conflicting event on B's calendar -> webhook on B's channel.
         start = datetime.combine(monday, datetime.min.time(), tzinfo=timezone.utc).replace(hour=23)
         end = start + timedelta(hours=1)
+        t0 = _d1_now(d1)
         event_id = cb.create_event(f"{EVENT_PREFIX} routing conflict]", start.isoformat(), end.isoformat())
         covers = start.isoformat()
 
@@ -546,12 +731,23 @@ def run_m6(menv, d1, sa, sb, ca, cb) -> None:
             _time.sleep(3.0)
         assert replanned is not None, "M6: B's calendar push did not replan B within 120s"
 
-        # A must be untouched: A's latest plan hash for the same week is unchanged.
+        # A must be untouched: same hash for the week (no different plan) ...
         a_now = _latest_plan(sa, covers)
         a_now_hash = a_now.get("plan_hash") if a_now else None
         assert a_now_hash == a_base_hash, (
             f"M6: A was replanned by B's push (LEAK): {a_base_hash} -> {a_now_hash}"
         )
+        # ... and no identical re-proposal either (see m6_leak_verdict).
+        a_created_after = _plan(sa, a_base_hash).get("created_at")
+        b_schedule = (_plan(sb, replanned["plan_hash"]).get("body") or {}).get("schedule") or []
+        b_calls = poll_count(lambda: _webhook_calls(d1, b_sub, t0), done=lambda n: n >= 1)
+        verdict = m6_leak_verdict(
+            a_created_before, a_created_after,
+            a_webhook_calls=_webhook_calls(d1, a_sub, t0),
+            b_webhook_calls=b_calls,
+            b_conflicts=conflicting_chunks(b_schedule, set(b_task_ids), start.isoformat(), end.isoformat()),
+        )
+        assert verdict is None, verdict
     finally:
         if event_id:
             try: cb.delete_event(event_id)
@@ -565,24 +761,125 @@ def run_m6(menv, d1, sa, sb, ca, cb) -> None:
 LEVELS["6"] = run_m6
 
 
+# The per-user column of each owner-scoped table M7 counts (the `column` of
+# worker/src/lifecycle/owner-scoped-tables.ts, which offboard deletes by).
+SUBJECT_COLUMN: dict[str, str] = {
+    "tasks": "owner_subject", "task_templates": "owner_subject",
+    "projects": "owner_subject", "calendar_sync": "owner_subject",
+    "calendar_feed_tokens": "owner_subject", "calendar_feed_reveals": "owner_subject",
+    "config_weights": "owner_subject", "config_contexts": "owner_subject",
+    "config_business_hours": "owner_subject", "pending_actions": "owner_subject",
+    "delegations": "owner_subject",
+    "proposed_plans": "subject", "oauth_tokens": "subject",
+    "solver_calls": "owner", "identity_tokens": "account_email",
+}
+
+
+def count_from_rows(rows: list[dict], table: str) -> int:
+    """The `n` of a COUNT(*) AS n query: exactly one row carrying an integer
+    n, else AssertionError (an empty or malformed wrangler result must never
+    read as 0, which is what every purge check wants to see)."""
+    if len(rows) != 1 or not isinstance(rows[0].get("n"), int):
+        raise AssertionError(f"COUNT on {table}: expected exactly one row with n, got {rows!r}")
+    return rows[0]["n"]
+
+
 def _count(d1: DevD1, table: str, subject: str) -> int:
-    rows = d1.query(f"SELECT COUNT(*) AS n FROM {table} WHERE owner_subject = {sql_str(subject)}")
-    return int(rows[0]["n"]) if rows else 0
+    column = SUBJECT_COLUMN.get(table, "owner_subject")
+    rows = d1.query(f"SELECT COUNT(*) AS n FROM {table} WHERE {column} = {sql_str(subject)}")
+    return count_from_rows(rows, table)
 
 
-# Owner-scoped tables M7 seeds a B row into (beyond tasks), and every table
-# it asserts empty for B after the offboard. pending_actions (0042) holds
-# agent-confirm deferrals; it has no API path a smoke client can reach without
-# AGENT_CONFIRM_CLIENT_IDS, so its row is seeded straight into D1.
+def poll_count(reader, done, attempts: int = 5, sleep: float = 2.0, sleeper=_time.sleep) -> int:
+    """Re-read `reader()` up to `attempts` times, `sleep` s apart, until
+    `done(n)`; returns the last value read. Absorbs D1 read-after-write lag
+    on the external wrangler path without turning a real residue into a
+    pass: the caller still asserts on the returned value."""
+    n = reader()
+    for _ in range(attempts - 1):
+        if done(n):
+            return n
+        sleeper(sleep)
+        n = reader()
+    return n
+
+
+def wait_until_zero(reader, attempts: int = 5, sleep: float = 2.0, sleeper=_time.sleep) -> int:
+    return poll_count(reader, lambda n: n == 0, attempts=attempts, sleep=sleep, sleeper=sleeper)
+
+
+# Owner-scoped tables M7 holds a B row in before the offboard (each is a
+# precondition, so no purge check compares 0 to 0), and every table it asserts
+# empty for B after. pending_actions (0042) holds agent-confirm deferrals; it
+# has no API path a smoke client can reach without AGENT_CONFIRM_CLIENT_IDS, so
+# its row is seeded straight into D1. oauth_tokens/identity_tokens hold B's
+# sign-in; proposed_plans/solver_calls come from M7's own B resolve.
 M7_SEEDED_TABLES = (
+    "tasks", "task_templates", "projects", "calendar_sync",
+    "proposed_plans", "solver_calls", "oauth_tokens", "identity_tokens",
     "calendar_feed_tokens", "calendar_feed_reveals",
     "config_weights", "config_contexts", "config_business_hours",
     "pending_actions",
 )
-M7_PURGED_TABLES = (
-    "tasks", "task_templates", "calendar_sync",
-    *M7_SEEDED_TABLES,
-)
+# delegations (0048): offboard deletes the leaver's delegated-access pairs, as
+# principal (owner_subject, counted here) and as delegate. M7 seeds none (a
+# pair needs real calendar sharing; bin/delegation-smoke.py covers that), so
+# its count is a guard that the purge never leaves one behind.
+M7_PURGED_TABLES = (*M7_SEEDED_TABLES, "delegations")
+# M7 posts two tasks; every other seeded table needs one row.
+_M7_MIN_ROWS = {"tasks": 2}
+
+
+def m7_precondition_failures(counts: dict[str, int]) -> list[str]:
+    return [
+        f"M7: precondition — B has {counts.get(t, 0)} {t} row(s), needs >= {_M7_MIN_ROWS.get(t, 1)}"
+        for t in M7_SEEDED_TABLES if counts.get(t, 0) < _M7_MIN_ROWS.get(t, 1)
+    ]
+
+
+def m7_channel_verdict(rows: list[dict], now: datetime) -> str | None:
+    """B's calendar_sync row must carry a live push channel, so the offboard's
+    channel stop and calendar_sync purge have something to act on."""
+    if not rows:
+        return "M7: precondition — B has no calendar_sync row"
+    row = rows[0]
+    if not row.get("channel_id"):
+        return f"M7: precondition — B's calendar_sync has no channel_id: {row}"
+    exp = row.get("channel_expires_at")
+    if not isinstance(exp, str) or _parse_instant(exp) <= now:
+        return f"M7: precondition — B's push channel has expired: channel_expires_at={exp!r}"
+    return None
+
+
+def offboard_audit_rows(rows: list[dict], subject: str, actor: str, t0: str) -> list[dict]:
+    """The audit rows THIS run's offboard wrote (offboard.ts writeAudit:
+    action 'offboard', source 'admin', actor = the admin caller)."""
+    return [r for r in rows
+            if r.get("subject") == subject and r.get("actor") == actor
+            and r.get("action") == "offboard" and r.get("source") == "admin"
+            and isinstance(r.get("created_at"), str) and r["created_at"] >= t0]
+
+
+def m7_user_verdict(rows: list[dict]) -> str | None:
+    """deactivateUser: is_active 0, deactivated_at stamped, home_tz cleared."""
+    if len(rows) != 1:
+        return f"M7: expected exactly one users row for B, got {rows}"
+    row = rows[0]
+    if int(row.get("is_active", 1)) != 0:
+        return f"M7: B not deactivated (is_active): {row}"
+    if not row.get("deactivated_at"):
+        return f"M7: B's deactivated_at not stamped: {row}"
+    if row.get("home_tz") is not None:
+        return f"M7: B's home_tz not cleared: {row}"
+    return None
+
+
+def scheduler_owned(event: dict) -> bool:
+    """A chunk event the scheduler wrote: it carries the private
+    scheduler_chunk_id extended property (both providers' clients normalise
+    to Google's extendedProperties shape)."""
+    priv = ((event.get("extendedProperties") or {}).get("private")) or {}
+    return isinstance(priv.get("scheduler_chunk_id"), str)
 
 
 def _seed_pending_action(d1: DevD1, subject: str) -> None:
@@ -594,16 +891,28 @@ def _seed_pending_action(d1: DevD1, subject: str) -> None:
     )
 
 
+def _week_span(monday: date) -> tuple[str, str]:
+    return (f"{monday.isoformat()}T00:00:00Z",
+            f"{(monday + timedelta(days=7)).isoformat()}T00:00:00Z")
+
+
+def _chunk_events(cal: CalendarClientLike, monday: date) -> list[dict]:
+    return [e for e in cal.list_events(*_week_span(monday)) if scheduler_owned(e)]
+
+
 def run_m7(menv, d1, sa, sb, ca, cb) -> None:
-    """Offboarding: admin A offboards B; B's data is purged + audited; then re-onboard B.
+    """Offboarding: admin A offboards B; B's data is purged + audited, its
+    tokens are dead and its chunk events are swept; then B is reactivated.
 
     Covers the offboard-completeness fixes (fix/offboard-security): besides
-    tasks/templates/calendar_sync, the purge must also clear B's busy-feed
-    endpoint + its pending reveal (OS2, calendar_feed_tokens and
-    calendar_feed_reveals — the multi-endpoint /v1/calendar-feeds surface) and
-    per-user config (L9, the three config_* tables), and agent-confirm
-    deferrals awaiting B's emailed confirmation (O9.1, pending_actions; needs
-    migration 0042 on the target D1).
+    tasks/templates/projects/calendar_sync/plans/solver_calls/tokens, the
+    purge must also clear B's busy-feed endpoint + its pending reveal (OS2,
+    calendar_feed_tokens and calendar_feed_reveals — the multi-endpoint
+    /v1/calendar-feeds surface) and per-user config (L9, the three config_*
+    tables), and agent-confirm deferrals awaiting B's emailed confirmation
+    (O9.1, pending_actions; needs migration 0042 on the target D1). Every
+    purged table holds a B row first (precondition), so no check compares 0
+    to 0.
 
     Under --provider microsoft, the calendar-side cleanup in this same path
     runs because MS_PROVIDER_ENABLED is on for the target env — offboard
@@ -612,69 +921,139 @@ def run_m7(menv, d1, sa, sb, ca, cb) -> None:
     before any B-dependent level runs again: `eval "$(bin/mu-smoke-login.py B
     --provider microsoft)"` under this provider, plain `B` (no flag) under
     Google."""
-    b_sub = menv.b.expected_email
-    monday = _next_monday(date.today())
-    empty = sql_str("{}")
+    a_sub, b_sub = menv.a.expected_email, menv.b.expected_email
+    blank: date | None = None
+    committed = False
+    offboarded = False
     try:
-        # Give B some assets so the purge is observable.
-        _post_task(sb, f"{TASK_PREFIX}-b-offb-0")
+        # A blank week on B's calendar: M7 commits one B plan there so the
+        # offboard's scheduler-chunk sweep has events to delete.
+        blank = _find_blank_monday(cb, date.today(), horizon_days=M7_BLANK_WEEK_HORIZON_DAYS)
+        # Give B some assets so the purge is observable. offb-0 is placed in
+        # the blank week (earliest = its Monday; see _task_body).
+        _post_task(sb, f"{TASK_PREFIX}-b-offb-0", earliest=blank)
         _post_task(sb, f"{TASK_PREFIX}-b-offb-1")
-        sb.request("POST", "/v1/webhook/subscribe").raise_for_status()
+        _subscribe(sb, "M7 B")
         # OS2: mint a real busy-feed endpoint via the API (exercises the hash
         # path). Creating a feed also stages a calendar_feed_reveals row (the
         # single-use reveal token for the label below), so both tables have a
-        # row to purge — asserted in the OS2/L9 precondition + purge loops.
+        # row to purge.
         sb.request("POST", "/v1/calendar-feeds", json={"label": f"{TASK_PREFIX}-b-offb-feed"}).raise_for_status()
+        # A template (active far in the future: it never generates an
+        # occurrence into any resolve) and a project.
+        sb.request("POST", "/v1/templates", json={
+            "title": f"{TEMPLATE_PREFIX} offb", "context": "deep",
+            "rrule": "FREQ=WEEKLY;BYDAY=MO", "duration_minutes": 30,
+            "active_from": "2099-01-01",
+        }).raise_for_status()
+        sb.request("POST", "/v1/projects", json={"title": f"{TEMPLATE_PREFIX} offb"}).raise_for_status()
         # L9: seed a row in each of the three per-user config_* tables.
         _seed_business_hours(d1, b_sub, "09:00", "17:00")
-        d1.execute(f"INSERT OR REPLACE INTO config_weights (owner_subject, body) VALUES ({sql_str(b_sub)}, {empty})")
-        d1.execute(f"INSERT OR REPLACE INTO config_contexts (owner_subject, context, body) VALUES ({sql_str(b_sub)}, {sql_str('deep')}, {empty})")
+        _seed_config_rows(sb)
         # O9.1: an agent-confirm deferral awaiting B's emailed confirmation.
         _seed_pending_action(d1, b_sub)
+        # One B resolve (proposed_plans + solver_calls rows), committed so
+        # the blank week holds B's chunk events.
+        plan = _resolve(sb, blank)
+        plan_hash = plan.get("plan_hash")
+        assert plan_hash, f"M7: B's resolve of {blank} proposed no plan: {plan}"
+        status, body = _smoke_lib.post_commit(sb, plan_hash)
+        assert status == 200, f"M7: commit of B's plan answered {status}: {body}"
+        committed = True
+        placed = poll_count(lambda: len(_chunk_events(cb, blank)), done=lambda n: n >= 1)
+        assert placed >= 1, f"M7: precondition — no scheduler chunk event on B's calendar in {blank} after commit"
 
-        assert _count(d1, "tasks", b_sub) >= 2, "M7: precondition — B has no tasks to purge"
-        # OS2/L9 preconditions: the new owner-scoped tables actually hold B rows.
-        # calendar_feed_reveals is included because creating a feed above also
-        # stages a reveal row for the same owner; offboard must purge both.
-        for table in M7_SEEDED_TABLES:
-            assert _count(d1, table, b_sub) >= 1, f"M7: precondition — B has no {table} row to purge"
+        sync_rows = d1.query(
+            f"SELECT channel_id, channel_expires_at FROM calendar_sync WHERE owner_subject = {sql_str(b_sub)}"
+        )
+        msg = m7_channel_verdict(sync_rows, datetime.now(tz=timezone.utc))
+        assert msg is None, msg
+        fails = m7_precondition_failures({t: _count(d1, t, b_sub) for t in M7_SEEDED_TABLES})
+        assert not fails, "; ".join(fails)
+
+        # Save B's credentials before they die: the raw calendar token (cached
+        # on cb, freshly minted) for the post-offboard sweep check, and the
+        # bearer/refresh pair for the dead-token checks.
+        cb._get_token(force_refresh=True)
+        stale_bearer, stale_refresh = sb.bearer, sb.refresh_token
+        t0 = _d1_now(d1)
 
         # Admin A offboards B.
         r = sa.request("POST", "/admin/offboard", json={"subject": b_sub})
         assert r.status_code == 200, f"M7: offboard expected 200, got {r.status_code}: {r.text[:200]}"
+        offboarded = True
 
-        # B's owned rows are gone — incl. OS2 feed tokens/reveals + L9 per-user config.
+        # B's owned rows are gone. Bounded re-read: D1 reads over the external
+        # wrangler path can lag the offboard's batch by a few seconds.
         for table in M7_PURGED_TABLES:
-            n = _count(d1, table, b_sub)
+            n = wait_until_zero(lambda t=table: _count(d1, t, b_sub))
             assert n == 0, f"M7: B still has {n} rows in {table} after offboard"
-        # B deactivated.
-        urow = d1.query(f"SELECT is_active FROM users WHERE subject = {sql_str(b_sub)}")
-        assert urow and int(urow[0]["is_active"]) == 0, f"M7: B not deactivated: {urow}"
-        # Audit row written for the offboard, actor = A's email, source = admin.
-        audit = d1.query(
-            f"SELECT actor, source FROM audit_log WHERE subject = {sql_str(b_sub)} "
-            f"AND source = 'admin' ORDER BY rowid DESC LIMIT 5"
+        # B deactivated: is_active 0, deactivated_at stamped, home_tz cleared.
+        msg = m7_user_verdict(d1.query(
+            f"SELECT is_active, deactivated_at, home_tz FROM users WHERE subject = {sql_str(b_sub)}"
+        ))
+        assert msg is None, msg
+        # Exactly one audit row for THIS offboard (a prior run's row is older than t0).
+        audit = offboard_audit_rows(d1.query(
+            f"SELECT subject, actor, action, source, created_at FROM audit_log "
+            f"WHERE subject = {sql_str(b_sub)} AND created_at >= {sql_str(t0)}"
+        ), b_sub, a_sub, t0)
+        assert len(audit) == 1, (
+            f"M7: expected exactly one offboard audit row (actor {a_sub}, source admin) since {t0}, got {audit}"
         )
-        assert any(a.get("actor") == menv.a.expected_email for a in audit), (
-            f"M7: no admin offboard audit row by actor {menv.a.expected_email}: {audit}"
-        )
+
+        # B's tokens are dead: raw calls, NOT SchedulerClient (whose 401 path
+        # would refresh and hide the result).
+        with _smoke_lib.http_client(timeout=30.0) as raw:
+            r = raw.get(f"{menv.b.scheduler_url}/v1/whoami",
+                        headers={"Authorization": f"Bearer {stale_bearer}"})
+            msg = expect_dead_bearer(r.status_code, _safe_json(r))
+            assert msg is None, f"M7: B's bearer after offboard: {msg}"
+            r = raw.post(f"{menv.b.scheduler_url}/oauth/token", data={
+                "grant_type": "refresh_token", "refresh_token": stale_refresh,
+                "client_id": menv.b.client_id,
+            })
+            msg = expect_rejection(r.status_code, _safe_json(r), 400, "invalid_grant")
+            assert msg is None, f"M7: B's refresh token after offboard: {msg}"
+
+        # The offboard swept B's scheduler-owned chunk events (OS3), read with
+        # the raw calendar token saved above.
+        try:
+            left = _chunk_events(cb, blank)
+        except _smoke_lib.RefreshRejected as e:
+            raise AssertionError(
+                f"M7: the saved calendar token was refused after offboard; sweep unverified ({e})"
+            ) from None
+        assert not left, f"M7: {len(left)} scheduler chunk event(s) left on B's calendar in {blank}"
     finally:
         # Offboarding revokes B's OAuth tokens, so B's bearer is now dead — teardown
         # must not touch the API as B (it would 401 -> refresh -> 400 and mask the
-        # result). Offboard already purged B's tasks/templates/calendar_sync, so the
-        # only repeatability step is reactivating B's users row via D1. B must be
-        # re-minted (`eval "$(bin/mu-smoke-login.py B)"`, or under --provider
+        # result). The only repeatability step after a successful offboard is
+        # reactivating B's users row via D1. B must be re-minted
+        # (`eval "$(bin/mu-smoke-login.py B)"`, or under --provider
         # microsoft `eval "$(bin/mu-smoke-login.py B --provider microsoft)"`)
         # before any B-dependent level is run again.
+        if committed and not offboarded and blank is not None:
+            # Failed before the offboard: B's credentials still work, so undo
+            # the commit's chunk events (the week was blank before it).
+            try:
+                for e in _chunk_events(cb, blank):
+                    cb.delete_event(e["id"])
+            except Exception:
+                pass
         try:
-            d1.execute(f"UPDATE users SET is_active = 1 WHERE subject = {sql_str(b_sub)}")
+            d1.execute(f"UPDATE users SET is_active = 1, deactivated_at = NULL WHERE subject = {sql_str(b_sub)}")
             # On a mid-level failure offboard may not have run; drop any seeded
-            # feed/config rows so a re-run starts clean (on success these are no-ops,
+            # rows so a re-run starts clean (on success these are no-ops,
             # already purged). Bound to B's real subject — __default__ is untouched.
             _cleanup_config(d1, b_sub)
             d1.execute(f"DELETE FROM calendar_feed_tokens WHERE owner_subject = {sql_str(b_sub)}")
             d1.execute(f"DELETE FROM calendar_feed_reveals WHERE owner_subject = {sql_str(b_sub)}")
             d1.execute(f"DELETE FROM pending_actions WHERE owner_subject = {sql_str(b_sub)}")
+            prefix = sql_str(f"{TEMPLATE_PREFIX}%")
+            for tbl in ("task_templates", "projects"):   # title lives in the JSON body
+                d1.execute(f"DELETE FROM {tbl} WHERE owner_subject = {sql_str(b_sub)} "
+                           f"AND json_extract(body, '$.title') LIKE {prefix}")
         except Exception:
             pass
 
@@ -713,7 +1092,7 @@ def run_m8(menv, d1, sa, sb, ca, cb) -> None:
     """Channel renewal: a lapsed push channel is renewed by the sweep — rotated
     on Google, renewed in place on Graph (see m8_renewal_verdict)."""
     b_sub = menv.b.expected_email
-    sb.request("POST", "/v1/webhook/subscribe").raise_for_status()
+    _subscribe(sb, "M8 B")
     rows = d1.query(
         f"SELECT channel_id FROM calendar_sync WHERE owner_subject = {sql_str(b_sub)}"
     )

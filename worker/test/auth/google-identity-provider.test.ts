@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { GoogleIdentityProvider } from "../../src/auth/google-identity-provider";
+import { RefreshGrantRejectedError } from "../../src/auth/identity-provider";
 
 const ACL = "https://www.googleapis.com/auth/calendar.acls";
 const GMAIL_READ = "https://www.googleapis.com/auth/gmail.readonly";
@@ -129,5 +130,35 @@ describe("GoogleIdentityProvider.revokeGrant", () => {
     stub(() => new Response("echo secret-tok", { status: 500 }));
     const err = await idp.revokeGrant("secret-tok").catch((e: unknown) => e);
     expect(String(err)).not.toContain("secret-tok");
+  });
+});
+
+describe("GoogleIdentityProvider.refreshAccessToken: a rejected grant is a typed error", () => {
+  const idp = new GoogleIdentityProvider({ clientId: "cid", clientSecret: "sec" });
+  afterEach(() => vi.unstubAllGlobals());
+  const respond = (status: number, body: string) =>
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status })));
+
+  it("throws RefreshGrantRejectedError for invalid_grant, message unchanged", async () => {
+    const body = JSON.stringify({ error: "invalid_grant", error_description: "Token has been expired or revoked." });
+    respond(400, body);
+    const err = await idp.refreshAccessToken("rt").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(RefreshGrantRejectedError);
+    expect((err as RefreshGrantRejectedError).oauthError).toBe("invalid_grant");
+    expect((err as Error).message).toBe(`google refresh failed: ${body}`);
+  });
+
+  it("throws a plain Error for any other error body", async () => {
+    for (const [status, body] of [
+      [400, JSON.stringify({ error: "invalid_client" })],
+      [400, JSON.stringify({ error: "interaction_required" })],
+      [503, "upstream sad"],
+    ] as const) {
+      respond(status, body);
+      const err = await idp.refreshAccessToken("rt").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(RefreshGrantRejectedError);
+      expect((err as Error).message).toBe(`google refresh failed: ${body}`);
+    }
   });
 });

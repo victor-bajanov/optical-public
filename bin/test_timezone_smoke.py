@@ -273,5 +273,158 @@ def test_invalid_zones_cover_an_unknown_name_an_offset_and_a_bare_legacy_name():
     assert "+10:00" in tzs.INVALID_ZONES
     assert "EST" in tzs.INVALID_ZONES
 
+
+# --- Z2 error code + alias canonicalisation (T5) ------------------------------
+
+
+def test_invalid_zone_refusal_needs_400_validation_failed():
+    assert tzs.invalid_zone_refusal_ok(400, {"error": "validation_failed"})
+    assert not tzs.invalid_zone_refusal_ok(400, {"error": "invalid_tz"})
+    assert not tzs.invalid_zone_refusal_ok(200, {"error": "validation_failed"})
+    assert not tzs.invalid_zone_refusal_ok(400, {})
+
+
+def test_alias_zone_is_a_legacy_spelling_with_its_canonical_target():
+    alias, canonical = tzs.ALIAS_ZONE
+    assert alias == "Asia/Calcutta" and canonical == "Asia/Kolkata"
+
+
+# --- Z1/Z6/Z7: base tz vs the deployed SCHEDULER_TZ (T3) -----------------------
+
+
+def test_scheduler_tz_verdict_skips_without_deployed_vars():
+    status, msg = tzs.scheduler_tz_verdict("Australia/Sydney", None)
+    assert status == "SKIP" and "CLOUDFLARE_API_TOKEN" in msg
+
+
+def test_scheduler_tz_verdict_passes_on_a_match_and_fails_otherwise():
+    assert tzs.scheduler_tz_verdict("Australia/Sydney", {"SCHEDULER_TZ": "Australia/Sydney"})[0] == "PASS"
+    status, msg = tzs.scheduler_tz_verdict("Australia/Sydney", {"SCHEDULER_TZ": "Europe/London"})
+    assert status == "FAIL" and "Europe/London" in msg
+
+
+def test_scheduler_tz_verdict_fails_when_the_var_is_missing():
+    status, msg = tzs.scheduler_tz_verdict("Australia/Sydney", {"OTHER": "x"})
+    assert status == "FAIL" and "SCHEDULER_TZ" in msg
+
+
+# --- Z3 full placement + band width (T4) ---------------------------------------
+
+
+def test_all_placed_needs_every_task_placed_and_none_dropped():
+    body = {"schedule": [chunk("2026-10-19T00:00:00Z", "2026-10-19T01:00:00Z", "a"),
+                         chunk("2026-10-19T02:00:00Z", "2026-10-19T03:00:00Z", "b")],
+            "dropped": [{"task_id": "other"}]}
+    assert tzs.all_placed(body, {"a", "b"})
+    assert not tzs.all_placed(body, {"a", "b", "c"})
+    dropped = {**body, "dropped": [{"task_id": "b"}]}
+    assert not tzs.all_placed(dropped, {"a", "b"})
+
+
+def test_band_wide_enough_at_four_hours():
+    assert tzs.band_wide_enough(tzs.Band(9 * 60, 13 * 60))
+    assert not tzs.band_wide_enough(tzs.Band(9 * 60, 12 * 60 + 45))
+    assert tzs.MIN_BAND_MINUTES == 240
+
+
+# --- Z3/Z5/Z6 plan listing (T2) -------------------------------------------------
+
+
+def test_plan_listed():
+    plans = {"plans": [{"plan_hash": "h1", "window": None}, {"plan_hash": "h2"}]}
+    assert tzs.plan_listed(plans, "h1")
+    assert not tzs.plan_listed(plans, "h3")
+    assert not tzs.plan_listed({}, "h1")
+
+
+def test_listed_run_hashes():
+    plans = {"plans": [{"plan_hash": "h1"}, {"plan_hash": "x"}]}
+    assert tzs.listed_run_hashes(plans, {"h1", "h2"}) == {"h1"}
+
+
+# --- Z4 preferred_windows stamping (T1) ------------------------------------------
+
+
+def test_exactly_one_fixture_has_an_untimezoned_window():
+    bodies = tzs.task_bodies("run1", "2026-10-18T13:00:00Z")
+    windowed = [b for b in bodies if b["preferred_windows"]]
+    assert len(windowed) == 1
+    assert bodies.index(windowed[0]) == tzs.WINDOWED_INDEX
+    (w,) = windowed[0]["preferred_windows"]
+    assert "tz" not in w
+    assert w["hard"] is False and w["days"] and w["start"] < w["end"]
+
+
+def test_stamped_windows_ok_needs_every_window_on_the_old_zone():
+    win = {"days": ["mon"], "start": "10:00", "end": "12:00", "hard": False}
+    assert tzs.stamped_windows_ok({"preferred_windows": [{**win, "tz": "Australia/Sydney"}]}, "Australia/Sydney")
+    assert not tzs.stamped_windows_ok({"preferred_windows": [win]}, "Australia/Sydney")
+    assert not tzs.stamped_windows_ok({"preferred_windows": [{**win, "tz": "Europe/London"}]}, "Australia/Sydney")
+    assert not tzs.stamped_windows_ok({"preferred_windows": []}, "Australia/Sydney")
+    assert not tzs.stamped_windows_ok({}, "Australia/Sydney")
+
+
+def test_stamped_windows_ok_keeps_the_window_itself():
+    win = {"days": ["mon"], "start": "10:00", "end": "12:00", "hard": False}
+    stamped = {"preferred_windows": [{**win, "tz": "UTC"}]}
+    assert tzs.stamped_windows_ok(stamped, "UTC", expected_window=win)
+    moved = {"preferred_windows": [{**win, "start": "11:00", "tz": "UTC"}]}
+    assert not tzs.stamped_windows_ok(moved, "UTC", expected_window=win)
+
+
+# --- review fixes: Z7 per-hash 404, deployed-var env guard -----------------------
+
+
+def test_plans_still_present_needs_404_for_every_hash():
+    assert tzs.plans_still_present({"a": 404, "b": 404}) == []
+    assert tzs.plans_still_present({"a": 404, "b": 200, "c": 500}) == ["b", "c"]
+
+
+def test_read_deployed_vars_none_without_a_token():
+    calls = []
+    assert tzs.read_deployed_vars("https://x", {}, fetch=lambda *a: calls.append(a)) is None
+    assert calls == []
+
+
+def test_read_deployed_vars_checks_the_url_against_the_env_before_reading():
+    calls = []
+    url = "https://" + tzs._smoke_lib._DEV_HOST
+    env = {"CLOUDFLARE_API_TOKEN": "t", "SMOKE_WRANGLER_ENV": "ms"}
+    with pytest.raises(SystemExit):
+        tzs.read_deployed_vars(url, env, fetch=lambda *a: calls.append(a) or {})
+    assert calls == []
+
+
+def test_read_deployed_vars_reads_the_matching_script():
+    calls = []
+    url = "https://" + tzs._smoke_lib._DEV_HOST
+    env = {"CLOUDFLARE_API_TOKEN": "t", "SMOKE_WRANGLER_ENV": "dev", "CLOUDFLARE_ACCOUNT_ID": "acct"}
+    out = tzs.read_deployed_vars(url, env, fetch=lambda *a: calls.append(a) or {"SCHEDULER_TZ": "UTC"})
+    assert out == {"SCHEDULER_TZ": "UTC"}
+    assert calls == [("acct", tzs.script_name_for("dev"), "t")]
+
+
+def test_read_deployed_vars_local_target_reads_the_launcher_without_a_token():
+    """SMOKE_TARGET=local: Z1.tz is checked against /__local/vars (plan item 4),
+    with no Cloudflare token, account or script name involved."""
+    calls = []
+    env = {"SMOKE_TARGET": "local", "SCHEDULER_URL": "http://127.0.0.1:19400"}
+
+    def fetch_local(*, environ):
+        calls.append(dict(environ))
+        return {"SCHEDULER_TZ": "Australia/Sydney"}
+    out = tzs.read_deployed_vars("http://127.0.0.1:19400", env, fetch_local=fetch_local)
+    assert out == {"SCHEDULER_TZ": "Australia/Sydney"}
+    assert calls == [env]
+
+
+def test_read_deployed_vars_local_target_never_calls_the_cloudflare_fetch():
+    env = {"SMOKE_TARGET": "local", "SCHEDULER_URL": "http://127.0.0.1:19400", "CLOUDFLARE_API_TOKEN": "t"}
+    live = []
+    out = tzs.read_deployed_vars("http://127.0.0.1:19400", env, fetch=lambda *a: live.append(a),
+                                 fetch_local=lambda *, environ: {"SCHEDULER_TZ": "UTC"})
+    assert out == {"SCHEDULER_TZ": "UTC"} and live == []
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, *(sys.argv[1:] or ["-v"])]))

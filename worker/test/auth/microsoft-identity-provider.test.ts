@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { MicrosoftIdentityProvider } from "../../src/auth/microsoft-identity-provider";
+import { RefreshGrantRejectedError } from "../../src/auth/identity-provider";
 
 const cfg = { clientId: "cid", clientSecret: "sec" };
 afterEach(() => vi.unstubAllGlobals());
@@ -182,5 +183,36 @@ describe("MicrosoftIdentityProvider.revokeGrant", () => {
     const idp = new MicrosoftIdentityProvider({ clientId: "c", clientSecret: "s" });
     await expect(idp.revokeGrant("any-token")).resolves.toBeUndefined();
     expect(f).not.toHaveBeenCalled();
+  });
+});
+
+describe("MicrosoftIdentityProvider.refreshAccessToken: a rejected grant is a typed error", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const respond = (status: number, body: string) =>
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status })));
+
+  for (const code of ["invalid_grant", "interaction_required"]) {
+    it(`throws RefreshGrantRejectedError for ${code}, message unchanged`, async () => {
+      const body = JSON.stringify({ error: code, error_description: "AADSTS50076: ...", error_codes: [50076] });
+      respond(400, body);
+      const err = await new MicrosoftIdentityProvider(cfg).refreshAccessToken("rt").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(RefreshGrantRejectedError);
+      expect((err as RefreshGrantRejectedError).oauthError).toBe(code);
+      expect((err as Error).message).toBe(`microsoft refresh failed: ${body}`);
+    });
+  }
+
+  it("throws a plain Error for any other error body", async () => {
+    for (const [status, body] of [
+      [400, JSON.stringify({ error: "invalid_client" })],
+      [400, "not json"],
+      [503, "upstream sad"],
+    ] as const) {
+      respond(status, body);
+      const err = await new MicrosoftIdentityProvider(cfg).refreshAccessToken("rt").catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(RefreshGrantRejectedError);
+      expect((err as Error).message).toBe(`microsoft refresh failed: ${body}`);
+    }
   });
 });

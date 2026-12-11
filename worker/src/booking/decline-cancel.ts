@@ -1,5 +1,6 @@
 import type { CalendarEvent } from "../providers/types";
 import { markCancelPending, clearCancelPending } from "../db/bookings";
+import { stampGoneEvents } from "../db/booking-release";
 
 /** True iff the event has at least one counted attendee and every counted
  *  attendee has declined. "Counted" excludes `self` (the organiser's own copy)
@@ -33,10 +34,15 @@ export function isAllDeclined(event: CalendarEvent): boolean {
  *    is just a CAS no-op, never resets the clock);
  *  - not all-declined → `clearCancelPending` (the fast un-decline abort; a
  *    no-op if no clock was running);
- *  - a Google-cancelled event (`status: "cancelled"`), or an event whose
- *    start has already passed while still declined, is left alone entirely —
- *    no stamp, no clear. (A past-start decline is the sweep's fire-time
- *    re-verify's job, not detection's — Card D.)
+ *  - a Google-cancelled event (`status: "cancelled"`) is the owner deleting
+ *    it (SR-31): it joins `goneEventIds`, and every gone id starts the same
+ *    grace clock through `stampGoneEvents`, keyed by event id because a
+ *    cancelled item may carry no tag at all. The sweep then closes the row
+ *    quietly if the event is still gone, or clears the stamp if it came back
+ *    (an undo keeps the id). A cancelled event never clears a stamp;
+ *  - an event whose start has already passed while still declined is left
+ *    alone entirely — no stamp, no clear. (A past-start decline is the
+ *    sweep's fire-time re-verify's job, not detection's — Card D.)
  *  - an event with no `optical_booking` tag — including one tagged
  *    `optical_poll_id` instead — is never a booking-page event and is
  *    skipped outright; this is the "ignore non-booking-page events" rule. */
@@ -45,10 +51,17 @@ export async function detectBookingDeclines(
   subject: string,
   events: CalendarEvent[],
   now: Date,
+  /** Event ids the provider reported deleted (the webhook's `delete`
+   *  changes, which carry no event body). */
+  goneEventIds: string[] = [],
 ): Promise<void> {
   const nowIso = now.toISOString();
+  const gone = [...goneEventIds];
   for (const event of events) {
-    if (event.status === "cancelled") continue;
+    if (event.status === "cancelled") {
+      gone.push(event.id);
+      continue;
+    }
     // Defense-in-depth: a poll-booked event never carries `optical_booking`
     // (a different tag, polls/booking.ts:600), so this is normally redundant
     // with the tag check below — but poll bookings are explicitly out of
@@ -68,4 +81,5 @@ export async function detectBookingDeclines(
       await clearCancelPending(db, bookingId, subject, event.id, nowIso);
     }
   }
+  if (gone.length > 0) await stampGoneEvents(db, subject, gone, nowIso);
 }

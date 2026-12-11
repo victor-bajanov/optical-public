@@ -1,28 +1,102 @@
 name: CI
 
+# Runs once per PR, before merge, not on every push (a push runs only the
+# scrub-check leak guard). Adding the `merge` label dispatches this workflow
+# on the PR's head branch (merge-label.yml); `gh workflow run ci.yml --ref
+# <head branch> -f pr=<n>` starts it by hand. It tests the PR's merge commit,
+# and the final `merge` job merges the PR with a merge commit pinned to the
+# tested head, or removes the label and says why. Dispatch, not a
+# pull_request trigger: a label filter on pull_request would leave skipped
+# jobs, and a skipped job reports a passing required check on untested code.
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: PR number to test and merge
+        required: true
+        type: number
 
-# Cancel superseded runs on the same ref (e.g. rapid pushes to a PR branch).
+# A relabel (or a second dispatch) cancels the PR's run in flight.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-pr-${{ inputs.pr }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  # Pins what this run tests: the PR's head (the merge is refused if it moves)
+  # and GitHub's test merge commit of that head into main, which every job
+  # checks out. Its labels feed the local e2e tier.
+  pr:
+    name: resolve PR
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      test_sha: ${{ steps.pr.outputs.test_sha }}
+      labels: ${{ steps.pr.outputs.labels }}
+    steps:
+      - name: Resolve the PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+        run: |
+          # mergeable is computed lazily: poll until GitHub has the merge commit
+          # for the current head.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            pull="$(gh api "repos/$GH_REPO/pulls/$PR")"
+            state="$(jq -r .state <<<"$pull")"
+            head_sha="$(jq -r .head.sha <<<"$pull")"
+            mergeable="$(jq -r .mergeable <<<"$pull")"
+            merge_commit_sha="$(jq -r '.merge_commit_sha // ""' <<<"$pull")"
+            if [ "$state" != "open" ]; then
+              echo "::error::PR #$PR is $state"; exit 1
+            fi
+            if [ "$mergeable" = "false" ]; then
+              echo "::error::PR #$PR has conflicts with its base"; exit 1
+            fi
+            if [ "$mergeable" = "true" ] && [ -n "$merge_commit_sha" ]; then
+              parents="$(gh api "repos/$GH_REPO/commits/$merge_commit_sha" --jq '[.parents[].sha] | join(" ")')"
+              if [ "${parents#* }" = "$head_sha" ]; then break; fi
+            fi
+            merge_commit_sha=""
+            sleep 6
+          done
+          if [ -z "$merge_commit_sha" ]; then
+            echo "::error::GitHub has no merge commit for PR #$PR's head $head_sha yet; relabel to retry"; exit 1
+          fi
+          # Checks attach to the dispatched commit: it must be the PR's head.
+          if [ "$GITHUB_SHA" != "$head_sha" ]; then
+            echo "::error::dispatched on $GITHUB_SHA, but PR #$PR's head is $head_sha: dispatch with --ref <head branch>, or relabel"; exit 1
+          fi
+          {
+            echo "head_sha=$head_sha"
+            echo "test_sha=$merge_commit_sha"
+            echo "labels=$(jq -c '[.labels[].name]' <<<"$pull")"
+          } >> "$GITHUB_OUTPUT"
+          echo "PR #$PR: head $head_sha, testing merge commit $merge_commit_sha"
+
+  # The heavy jobs (this one and the two local e2e jobs) run on the runner the
+  # repo variable HEAVY_RUNNER names (a third-party runner label), else
+  # GitHub's ubuntu-latest: unset it to fall back, e.g. during an outage
+  # there. The light jobs always run on GitHub. Pinned by
+  # bin/test_ci_runners.py; runbook "CI", "Heavy-job runner".
   worker:
     name: worker typecheck + tests
-    runs-on: ubuntu-latest
+    needs: pr
+    runs-on: ${{ vars.HEAVY_RUNNER || 'ubuntu-latest' }}
     defaults:
       run:
         working-directory: worker
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.pr.outputs.test_sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -34,11 +108,22 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # The local e2e launcher's unit tests (worker/local/test; plain Node
+      # under tsx, no workerd). The runtime conformance test
+      # (test:local-conformance) runs in the local-e2e job.
+      - name: Local e2e launcher unit tests
+        run: npm run test:local
+
       - name: Typecheck
         run: npm run typecheck
 
       # Batched: the cloudflare:test pool can't collect the whole suite in one
-      # process, so scripts/ci-test.sh runs each test/ subdirectory separately.
+      # process, so scripts/ci-test.sh runs each test/ subdirectory separately,
+      # concurrently from 4 cores up, one lane (its own copy of worker/) per
+      # core. GitHub's 2-vCPU runner stays serial (`auto`: 1 below 4 cores;
+      # two lanes there starved the pool's keepalive, run #528). The repo
+      # variable CI_TEST_LANES overrides `auto`: set it where a "vCPU" is a
+      # hyperthread, so lanes don't outnumber physical cores.
       # SKIP_SOLVER_CONTRACT skips solver-contract.test.ts, which shells out to
       # `uv run --project ../solver` (Python + ortools) — not available in this
       # Node-only job. See the solver-contract job if/when enabled.
@@ -46,13 +131,16 @@ jobs:
         run: npm run test:ci
         env:
           SKIP_SOLVER_CONTRACT: "1"
+          CI_TEST_LANES: ${{ vars.CI_TEST_LANES || 'auto' }}
 
   solver-contract:
     name: solver contract (TS↔Pydantic)
+    needs: pr
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.pr.outputs.test_sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -86,6 +174,7 @@ jobs:
 
   solver:
     name: solver unit tests
+    needs: pr
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -93,6 +182,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ needs.pr.outputs.test_sha }}
           persist-credentials: false
 
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
@@ -104,3 +194,315 @@ jobs:
       # a correctness signal on shared CI runners.
       - name: Test
         run: uv run --frozen --extra dev pytest -q --ignore=tests/perf
+
+  # The harnesses' own unit tests (bin/test_*.py: PEP 723 + pytest, mocked
+  # transports, no network, no Node). Every file runs; the step fails at the
+  # end if any did.
+  harness-tests:
+    name: harness unit tests (bin/test_*.py)
+    needs: pr
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.pr.outputs.test_sha }}
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.18"
+          enable-cache: true
+
+      - name: Run every bin/test_*.py
+        run: |
+          failed=""
+          for f in bin/test_*.py; do
+            echo "::group::$f"
+            uv run "$f" -q || failed="$failed $f"
+            echo "::endgroup::"
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::failed:$failed"
+            exit 1
+          fi
+
+  # Local e2e smoke (plan internal design notes, "CI
+  # integration"): the real worker under workerd on loopback, every provider
+  # replaced by the calendar-mocks fake. ADVISORY: not required checks (card
+  # Q5 makes the core tier required once it has earned it), and no
+  # continue-on-error, so a red result shows on the PR, and the merge job
+  # refuses to merge past it. Each harness gets its own stack: bring-up,
+  # headless mint, run, leak check, teardown. Tiers (bin/local-suites.toml):
+  #   skip      the PR touches only docs, marketing, analysis or bench: nothing runs;
+  #   core      the `core` suite, both providers (local-e2e), also for an
+  #             "everything" path without the label;
+  #   affected  core plus the harnesses the path map adds for the PR's diff (local-e2e);
+  #   full      the `local-e2e:full` label, and only it: local-e2e runs core,
+  #             and local-e2e-full runs the rest of every mirrored harness
+  #             (--suite full-extra), one job per provider in parallel, then
+  #             the (quirk, harness, step) mutation table (--mutate, card Q3).
+  # `--provider both` is every provider the tree has a stack for (the public
+  # tree: Google alone).
+  local-e2e-tier:
+    name: local e2e tier
+    needs: pr
+    runs-on: ubuntu-latest
+    outputs:
+      tier: ${{ steps.tier.outputs.tier }}
+    steps:
+      # Depth 2: the PR merge commit and its first parent, the base.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.pr.outputs.test_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.18"
+          enable-cache: true
+
+      - name: Pick the tier
+        id: tier
+        # --no-renames: a file moved out of worker/src lists its old path too.
+        # Labels come in through the environment, never spliced into the script.
+        env:
+          PR_LABELS: ${{ needs.pr.outputs.labels }}
+        run: |
+          git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/changed-files.txt"
+          tier="$(uv run bin/local-smoke.py --print-tier "$RUNNER_TEMP/changed-files.txt" --labels-json "$PR_LABELS")"
+          echo "local-e2e tier: $tier"
+          echo "tier=$tier" >> "$GITHUB_OUTPUT"
+
+  local-e2e:
+    name: local e2e (advisory)
+    needs: [pr, local-e2e-tier]
+    if: needs.local-e2e-tier.outputs.tier != 'skip'
+    runs-on: ${{ vars.HEAVY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    env:
+      RUN_DIR: worker/.local-e2e/ci  # git-ignored
+    steps:
+      # Depth 2: the PR merge commit and its first parent, the base.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.pr.outputs.test_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.18"
+          enable-cache: true
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+
+      - name: Install worker dependencies
+        working-directory: worker
+        run: npm ci
+
+      # The fake-dump redaction test needs the real calendar-mocks installed
+      # above, which harness-tests doesn't have; here it may not skip.
+      - name: Fake dump redaction (real calendar-mocks)
+        env:
+          LOCAL_E2E_REQUIRE_FAKE: "1"
+        run: uv run bin/test_local_smoke.py -q -k real_fake_dump
+
+      # From cold, and checks no cf.json cache appeared. Linux has no
+      # no-egress sandbox (macOS runs it under sandbox-exec), so this opts out
+      # explicitly; the launcher's router and outbound log still refuse and
+      # record any off-loopback call (runbook "Local target").
+      - name: Launcher runtime conformance
+        working-directory: worker
+        env:
+          LOCAL_E2E_EGRESS_SANDBOX: none
+        run: npm run test:local-conformance
+
+      # The leak check stays strict: a fake 501 (an unmodelled call) fails
+      # the run; nothing is filtered out here.
+      - name: Core and affected suites
+        if: needs.local-e2e-tier.outputs.tier == 'affected'
+        run: uv run bin/local-smoke.py --suite affected --base HEAD^1 --provider both --parallel 4 --state keep-on-failure --run-dir "$RUN_DIR"
+
+      # Core, and Full (the rest runs in local-e2e-full, one job per
+      # provider). An "everything" path without the local-e2e:full label is
+      # Core: `--suite affected` would expand it to Full here.
+      - name: Core suite
+        if: needs.local-e2e-tier.outputs.tier != 'affected'
+        run: uv run bin/local-smoke.py --suite core --provider both --parallel 4 --state keep-on-failure --run-dir "$RUN_DIR"
+
+      - name: Upload the run on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: local-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            ${{ env.RUN_DIR }}/summary.json
+            ${{ env.RUN_DIR }}/*/*.log
+            ${{ env.RUN_DIR }}/*/fake-journal.json
+            ${{ env.RUN_DIR }}/*/fake-state.json
+            ${{ env.RUN_DIR }}/*/state/worker-log.jsonl
+            ${{ env.RUN_DIR }}/*/state/outbound.jsonl
+
+  local-e2e-full:
+    name: local e2e full, ${{ matrix.provider }} (advisory)
+    needs: [pr, local-e2e-tier]
+    if: needs.local-e2e-tier.outputs.tier == 'full'
+    runs-on: ${{ vars.HEAVY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        provider:
+          - google
+    env:
+      RUN_DIR: worker/.local-e2e/ci  # git-ignored
+    steps:
+      # Depth 2: the PR merge commit and its first parent, the base.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.pr.outputs.test_sha }}
+          persist-credentials: false
+          fetch-depth: 2
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
+        with:
+          version: "0.12.18"
+          enable-cache: true
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+
+      - name: Install worker dependencies
+        working-directory: worker
+        run: npm ci
+
+      # The fake-dump redaction test needs the real calendar-mocks installed
+      # above, which harness-tests doesn't have; here it may not skip.
+      - name: Fake dump redaction (real calendar-mocks)
+        env:
+          LOCAL_E2E_REQUIRE_FAKE: "1"
+        run: uv run bin/test_local_smoke.py -q -k real_fake_dump
+
+      # From cold, and checks no cf.json cache appeared. Linux has no
+      # no-egress sandbox (macOS runs it under sandbox-exec), so this opts out
+      # explicitly; the launcher's router and outbound log still refuse and
+      # record any off-loopback call (runbook "Local target").
+      - name: Launcher runtime conformance
+        working-directory: worker
+        env:
+          LOCAL_E2E_EGRESS_SANDBOX: none
+        run: npm run test:local-conformance
+
+      # full-extra: Full minus Core, which local-e2e runs on every provider.
+      - name: Full suite
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: uv run bin/local-smoke.py --suite full-extra --provider "$PROVIDER" --parallel 4 --state keep-on-failure --run-dir "$RUN_DIR"
+
+      # The (quirk, harness, step) table (card Q3, [[mutate]] in
+      # bin/local-suites.toml): each row's harness with a fake quirk on,
+      # passing when the named step goes red, or when the harness rides a
+      # tolerated quirk out. Its own invocation, so no suite run turns a
+      # quirk on; it runs even when the Full suite failed.
+      - name: Mutation table
+        if: success() || failure()
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: uv run bin/local-smoke.py --mutate --provider "$PROVIDER" --parallel 4 --state keep-on-failure --run-dir "$RUN_DIR/mutate"
+
+      - name: Upload the run on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: local-e2e-full-${{ matrix.provider }}-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            ${{ env.RUN_DIR }}/summary.json
+            ${{ env.RUN_DIR }}/*/*.log
+            ${{ env.RUN_DIR }}/*/fake-journal.json
+            ${{ env.RUN_DIR }}/*/fake-state.json
+            ${{ env.RUN_DIR }}/*/state/worker-log.jsonl
+            ${{ env.RUN_DIR }}/*/state/outbound.jsonl
+            ${{ env.RUN_DIR }}/mutate/summary.json
+            ${{ env.RUN_DIR }}/mutate/*/*.log
+            ${{ env.RUN_DIR }}/mutate/*/fake-journal.json
+            ${{ env.RUN_DIR }}/mutate/*/fake-state.json
+
+  # Merges the PR when every job above passed (a skip passes; the advisory
+  # local e2e jobs count too: a red one needs a look before merge, so it is
+  # a manual merge), with a merge commit, only while the PR's head is still
+  # the tested one (--match-head-commit). Otherwise it removes the `merge`
+  # label and comments with the failed jobs, or "head moved". Not always():
+  # a run cancelled by a relabel must not strip the new run's label. It
+  # checks nothing out and runs no repo code: only its own script holds the
+  # write token. A merge made with GITHUB_TOKEN starts no other workflow;
+  # nothing runs on a push to main.
+  merge:
+    name: merge
+    needs: [pr, worker, solver-contract, solver, harness-tests, local-e2e-tier, local-e2e, local-e2e-full]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Merge, or unlabel and say why
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ needs.pr.outputs.head_sha }}
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # Every job must pass or be skipped by its tier; these must have run.
+          failed="$(jq -r '
+            ["pr", "worker", "solver-contract", "solver", "harness-tests", "local-e2e-tier"] as $must
+            | to_entries[]
+            | select(.value.result != "success"
+                     and (.value.result != "skipped" or (.key as $k | $must | any(. == $k))))
+            | "\(.key) (\(.value.result))"' <<<"$NEEDS" | paste -sd, - | sed 's/,/, /g')"
+          reason=""
+          if [ -n "$failed" ]; then
+            reason="CI failed: $failed."
+          else
+            head_now="$(gh api "repos/$GH_REPO/pulls/$PR" --jq .head.sha)"
+            if [ "$head_now" != "$HEAD_SHA" ]; then
+              reason="The head moved during the run (tested $HEAD_SHA, now $head_now): head moved, relabel to test the new head."
+            else
+              # A dispatched run's check runs aren't linked to the PR, so the
+              # main ruleset never counts them. Commit statuses on the tested
+              # head are counted: post one per required CI check, then merge.
+              for ctx in "worker typecheck + tests" "solver contract (TS↔Pydantic)" "solver unit tests"; do
+                gh api "repos/$GH_REPO/statuses/$HEAD_SHA" -f state=success -f context="$ctx" \
+                  -f target_url="$RUN_URL" -f description="passed in the merge-label run" >/dev/null
+              done
+              # One retry: the ruleset can take a moment to see the new statuses.
+              if ! out="$(gh pr merge "$PR" --merge --match-head-commit "$HEAD_SHA" 2>&1)"; then
+                sleep "${MERGE_RETRY_DELAY:-10}"
+                if ! out="$(gh pr merge "$PR" --merge --match-head-commit "$HEAD_SHA" 2>&1)"; then
+                  reason="gh pr merge refused: $out"
+                fi
+              fi
+              if [ -z "$reason" ]; then
+                echo "merged PR #$PR at $HEAD_SHA"
+                exit 0
+              fi
+            fi
+          fi
+          echo "::error::$reason"
+          gh api -X DELETE "repos/$GH_REPO/issues/$PR/labels/merge" >/dev/null || true
+          gh api "repos/$GH_REPO/issues/$PR/comments" -f body="Not merged: $reason Removed the \`merge\` label. Run: $RUN_URL" >/dev/null
+          exit 1

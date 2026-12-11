@@ -45,13 +45,16 @@ function timeLines(e: CalendarEvent): string[] {
 
 /** Emit a busy VCALENDAR from already-selected events. Titles that full-match
  *  a reveal regex AND pass the content screen are shown verbatim (escaped);
- *  everything else is an opaque `SUMMARY:Busy` block. Returns the escaped
- *  revealed titles so the output guard can allow exactly those. */
+ *  everything else is an opaque `SUMMARY:Busy` block. With `hidePrivate`
+ *  (decision 37: the owner has a delegate without private-event access), a
+ *  private event is never revealed. Returns the escaped revealed titles so
+ *  the output guard can allow exactly those. */
 export async function buildBusyIcs(
   events: CalendarEvent[],
   now: Date,
   env: Env,
   revealRegexes: RegExp[] = [],
+  opts: { hidePrivate?: boolean } = {},
 ): Promise<{ ics: string; allowedSummaries: Set<string> }> {
   const key = capabilityHmacKey(env);
   const dtstamp = utcStamp(now);
@@ -65,7 +68,8 @@ export async function buildBusyIcs(
   for (const e of events) {
     const uid = await hashEventUid(e.id, key);
     let summary = "Busy";
-    if (titleMatches(e.summary, revealRegexes) && contentLeakLabel(e.summary) === null) {
+    const hidden = opts.hidePrivate === true && e.private === true;
+    if (!hidden && titleMatches(e.summary, revealRegexes) && contentLeakLabel(e.summary) === null) {
       summary = escapeText(e.summary);
       allowedSummaries.add(summary);
     }

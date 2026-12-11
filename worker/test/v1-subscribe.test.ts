@@ -17,6 +17,9 @@ import type { CalendarProvider } from "../src/providers/calendar-provider";
 import { MockCalendarProvider } from "../src/providers/mock-calendar-provider";
 import { upsertCalendarSync, getCalendarSync } from "../src/db/calendar-sync";
 import { webhookCallbackUrl } from "../src/webhooks/callback-url";
+import { upsertDiscovered } from "../src/db/delegations";
+import { DELEGATION_SCOPES } from "../src/auth/delegation-scopes";
+import { DELEGATION_TEST_ALLOWLIST } from "./fixtures/delegation-env";
 
 async function seedBearer(token: string, subject: string, scopes = "scheduler:read scheduler:write") {
   const h = await hashToken(token, hashingKey(env));
@@ -205,5 +208,37 @@ describe("POST /v1/webhook/subscribe — subscribed reports the stored channel",
     );
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true, subscribed: false });
+  });
+});
+
+// Delegated access, card T5 (plan §4.6): subscribeWebhook for a principal
+// reached only through a delegate arms the channel through that route,
+// recording the delegate's credential, on the route provider's webhook.
+describe("POST /v1/webhook/subscribe — a principal reached through a delegate (card T5)", () => {
+  const P = "exec@example.com";
+  const D = "asst@example.com";
+  const ON = { ...env, DELEGATION_ENABLED: "true", MEMBERSHIP_ALLOWLIST: DELEGATION_TEST_ALLOWLIST } as Env;
+  beforeEach(async () => {
+    for (const t of ["delegations"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+    await upsertUser(env.DB, P);
+    await upsertUser(env.DB, D);
+    await seedBearer("tok", P);
+    await storeIdentityTokens(env, D, {
+      refreshToken: "r", accessToken: "a", expiresIn: 3600,
+      scope: ["https://www.googleapis.com/auth/calendar.events", ...DELEGATION_SCOPES.google].join(" "),
+    }, "google");
+    await upsertDiscovered(env.DB, { owner: P, delegate: D, provider: "google", calendarTarget: P, accessRole: "writer" });
+  });
+
+  it("arms the channel with the delegate's credential and reports it", async () => {
+    const wrapped = new OpenAPIHono<{ Bindings: Env; Variables: { calendarProvider?: CalendarProvider } }>();
+    wrapped.use("*", async (c, next) => { c.set("calendarProvider", new MockCalendarProvider()); await next(); });
+    wrapped.route("/", app);
+    const res = await wrapped.request("/webhook/subscribe", { method: "POST", headers: { Authorization: "Bearer tok" } }, ON);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, subscribed: true });
+    const row = await getCalendarSync(env.DB, P, "primary");
+    expect(row?.credential_subject).toBe(D);
+    expect(row?.channel_callback_url).toBe(webhookCallbackUrl(env, "google"));
   });
 });

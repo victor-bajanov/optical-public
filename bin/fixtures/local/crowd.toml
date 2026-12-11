@@ -1,0 +1,57 @@
+# The `crowd` fixture (plan internal design notes, "Local-only
+# scenarios" and "Snapshots and instant reset"; card LS1): more accounts than any
+# live environment has, for bin/local-scenarios/many-accounts.py.
+#
+# The standard cast (worker/local/cast.json: A, B, C, A_DLG and, on Microsoft,
+# the MSA) is minted at build time as usual. The [crowd.<provider>] tables below
+# EXTEND it for this fixture only: the seed step (bin/local-crowd-seed.py) adds
+# them to the fake's directory through its control plane, seeds their sharing,
+# and signs in the Optical members, so the snapshot holds their users rows. The
+# default cast every other harness uses is unchanged. Each provider's stack gets
+# its own provider's crowd, in the cast's tenant on Microsoft (free/busy and
+# delegate access stop at a tenant's edge); the other tenant stays the cast's.
+#
+# Reserved test addresses only. "Signed in" means an Optical account; every other
+# address is calendar-only (a fake account Optical never saw).
+description = "The cast plus 19 crowd accounts per provider: 7 signed in, 12 calendar-only, with the sharing many-accounts.py acts through."
+provider = "any"
+
+[cast]
+mint = "build"
+
+[[seed]]
+run = "local-crowd-seed.py"
+args = ["--provider", "{provider}"]
+
+[crowd.google]
+# Signed in. `delegate` acts for the five `principals`; `delegates` (oldest
+# first) all act for `shared_principal`; `attendees` are the meeting find's
+# Optical attendees beside B and C; `members` completes the ten users the
+# isolation step pairs (A, B, C and these seven).
+delegate = "cg-d@example.test"
+delegates = ["cg-e1@example.test", "cg-e2@example.test", "cg-e3@example.test"]
+attendees = ["cg-f1@example.test", "cg-f2@example.test"]
+members = ["cg-m1@example.test"]
+# Never signed in. Each principal's calendar is shared writable with
+# `delegate`, the shared principal's with every one of `delegates`.
+principals = ["cg-p1@example.test", "cg-p2@example.test", "cg-p3@example.test", "cg-p4@example.test",
+              "cg-p5@example.test"]
+shared_principal = "cg-q@example.test"
+# The find's calendar-only attendees (the last one is the ninth, refused) and
+# the poll's: free/busy readable across the crowd.
+calendar_only = ["cg-k1@example.test", "cg-k2@example.test", "cg-k3@example.test", "cg-k4@example.test",
+                 "cg-k5@example.test"]
+# Joins the poll through its guest link.
+guest = "cg-g@example.test"
+
+[crowd.microsoft]
+delegate = "cm-d@example.test"
+delegates = ["cm-e1@example.test", "cm-e2@example.test", "cm-e3@example.test"]
+attendees = ["cm-f1@example.test", "cm-f2@example.test"]
+members = ["cm-m1@example.test"]
+principals = ["cm-p1@example.test", "cm-p2@example.test", "cm-p3@example.test", "cm-p4@example.test",
+              "cm-p5@example.test"]
+shared_principal = "cm-q@example.test"
+calendar_only = ["cm-k1@example.test", "cm-k2@example.test", "cm-k3@example.test", "cm-k4@example.test",
+                 "cm-k5@example.test"]
+guest = "cm-g@example.test"

@@ -1,0 +1,12 @@
+active account: a@example.com
+starting Monday: 2026-09-07
+wiped delegations for the cast: 0 row(s)
+wiped harness D1: 0 task(s) + 0 template(s)
+wiped harness polls: 0 poll(s) (+ cascaded invitees/responses/bookings)
+cleared entire primary calendar (all events, all time): 212 event(s) deleted
+  seeded week 1/5 (2026-09-07): 16 events
+  seeded week 2/5 (2026-09-14): 16 events
+  seeded week 3/5 (2026-09-21): 16 events
+  seeded week 4/5 (2026-09-28): 16 events
+  seeded week 5/5 (2026-10-05): 16 events
+seeded 80 events across 2026-09-07 → 2026-10-05

@@ -1,0 +1,13 @@
+-- 0051_calendar_feed_tokens_actor_subject.sql — delegated access, decision 37
+-- (plan 2026-11-01 §5, card T13).
+--
+-- The delegate who issued the feed's current secret under act-as (created or
+-- regenerated it naming the owner in Optical-On-Behalf-Of). NULL means the
+-- owner itself, which is every row before 0051; the owner regenerating a feed
+-- sets it back to NULL. A feed a delegate issued reveals the owner's PRIVATE
+-- events' titles only while that delegate's pairing is active with
+-- private-event access (calendar-feed/feed-route.ts).
+--
+-- Load-bearing: feed create, regenerate and every feed fetch read or write
+-- it, so deploying ahead of this migration fails them.
+ALTER TABLE calendar_feed_tokens ADD COLUMN actor_subject TEXT;

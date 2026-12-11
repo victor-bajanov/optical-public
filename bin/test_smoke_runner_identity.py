@@ -835,11 +835,39 @@ def test_classify_probe_200_matching_email_with_minted_at_is_fresh():
     assert status.detail == "bearer 58m · refresh 89d"
 
 
-def test_classify_probe_200_email_match_is_case_insensitive():
+def test_classify_probe_200_case_only_email_mismatch_is_its_own_verdict():
+    # The harnesses compare whoami's email to <L>_EXPECTED_EMAIL exactly (it
+    # is a D1 subject key; _smoke_lib.check_whoami_body), so a case-only
+    # difference fails every run's preflight: never FRESH/VALID here, and a
+    # detail distinct from a genuinely different account.
     tokens = make_tokens(minted_at=NOW - timedelta(seconds=10), email="A@Example.com")
     probe = ident.ProbeResult(status=200, body={"email": "a@example.com"})
     status = ident.classify(tokens, probe, NOW)
-    assert status.state == ident.IdentityState.FRESH
+    assert status.state == ident.IdentityState.WRONG_ACCOUNT
+    assert status.detail.startswith("CASE_MISMATCH")
+    assert "'a@example.com'" in status.detail and "'A@Example.com'" in status.detail
+
+
+def test_classify_probe_200_case_only_mismatch_without_minted_at_is_not_valid():
+    tokens = make_tokens(minted_at=None, email="a@example.com")
+    probe = ident.ProbeResult(status=200, body={"email": "A@example.com"})
+    status = ident.classify(tokens, probe, NOW)
+    assert status.state != ident.IdentityState.VALID
+    assert status.detail.startswith("CASE_MISMATCH")
+
+
+def test_classify_probe_200_genuine_mismatch_is_not_labelled_case_mismatch():
+    tokens = make_tokens(email="a@example.com")
+    probe = ident.ProbeResult(status=200, body={"email": "b@example.com"})
+    status = ident.classify(tokens, probe, NOW)
+    assert status.state == ident.IdentityState.WRONG_ACCOUNT
+    assert "CASE_MISMATCH" not in status.detail
+
+
+def test_classify_probe_200_exact_email_with_padding_in_config_still_matches():
+    tokens = make_tokens(minted_at=NOW - timedelta(seconds=10), email=" a@example.com ")
+    probe = ident.ProbeResult(status=200, body={"email": "a@example.com"})
+    assert ident.classify(tokens, probe, NOW).state == ident.IdentityState.FRESH
 
 
 def test_classify_probe_200_no_minted_at_is_valid():
@@ -1077,6 +1105,36 @@ def test_scrub_secrets_no_token_present_is_unchanged():
     assert ident.scrub_secrets(text) == text
 
 
+def test_scrub_secrets_masks_a_google_access_token():
+    # Raw provider tokens (GET /v1/calendar-access-token) are not the 43-char
+    # Optical shape: a Google access token is "ya29." plus a long run.
+    tok = "ya29.a0AfB_byC-" + "x" * 150 + ".0173"
+    out = ident.scrub_secrets(f"Authorization: Bearer {tok} trailing")
+    assert tok not in out and "ya29." not in out
+    assert out == "Authorization: Bearer [REDACTED-TOKEN] trailing"
+
+
+def test_scrub_secrets_masks_a_jwt():
+    # Microsoft access tokens and id_tokens are JWTs (header.payload.sig).
+    # Joined at runtime so the source holds no contiguous JWT for the
+    # public-release secret scan to flag.
+    jwt = ".".join(["eyJ0eXAiOiJKV1QiLCJhbGciOiJSUzI1NiJ9", "eyJzdWIiOiIxMjM0NTY3ODkwIn0",
+                    "c2lnbmF0dXJlLXBhcnQ_-x"])
+    out = ident.scrub_secrets(f'{{"access_token": "{jwt}"}}')
+    assert "eyJ" not in out
+    assert out == '{"access_token": "[REDACTED-TOKEN]"}'
+
+
+def test_scrub_secrets_masks_an_unsigned_two_part_jwt():
+    jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJ4In0."
+    assert ident.scrub_secrets(f"t={jwt}") == "t=[REDACTED-TOKEN]"
+
+
+def test_scrub_secrets_leaves_a_bare_eyj_word_alone():
+    text = "eyJ is how base64 JSON starts; no dot-separated token here"
+    assert ident.scrub_secrets(text) == text
+
+
 # =============================================================================
 # probe_whoami — stdlib urllib, monkeypatched at the module seam
 # =============================================================================
@@ -1241,10 +1299,6 @@ def test_load_config_rejects_unknown_provider(tmp_path):
         ident.load_config(path)
 
 
-if __name__ == "__main__":
-    sys.exit(__import__("pytest").main([__file__, "-v"]))
-
-
 # =============================================================================
 # 2026-09-02: a Cloudflare-fronted smoke host answers Python-urllib's default
 # User-Agent with a Cloudflare 1010 block — HTTP 403, text/plain "error code:
@@ -1281,3 +1335,551 @@ def test_classify_probe_401_without_the_worker_error_body_is_probe_error_not_sta
     probe = ident.ProbeResult(status=401, body={})
     status = ident.classify(tokens, probe, NOW)
     assert status.state == ident.IdentityState.PROBE_ERROR
+
+
+# =============================================================================
+# The MSA slot (2026-11-03): an optional [microsoft].msa personal Microsoft
+# account, seeded from the MS_MSA_* env family into slot "microsoft:msa"
+# (delegation-smoke's M.MSA step). Never a letter: A/B/C stay the tenant cast.
+# =============================================================================
+
+
+def test_load_config_reads_the_microsoft_msa_entry(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[microsoft]\na = "ms.a@x.example"\nmsa = "me@outlook.example"\n')
+    cfg = ident.load_config(path)
+    assert cfg.microsoft_msa == "me@outlook.example"
+    assert cfg.microsoft == {"a": "ms.a@x.example"}   # msa is not a letter
+
+
+def test_load_config_without_msa_leaves_it_empty(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[microsoft]\na = "ms.a@x.example"\n')
+    assert ident.load_config(path).microsoft_msa == ""
+
+
+def test_load_config_non_string_msa_raises_value_error(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[microsoft]\nmsa = 5\n")
+    with pytest.raises(ValueError, match="microsoft.msa"):
+        ident.load_config(path)
+
+
+def test_save_config_round_trips_msa_and_omits_it_when_unset(tmp_path):
+    path = tmp_path / "config.toml"
+    cfg = ident.RunnerConfig(microsoft={"a": "ms.a@x.example"}, microsoft_msa="me@outlook.example")
+    ident.save_config(cfg, path)
+    assert 'msa = "me@outlook.example"' in path.read_text()
+    assert ident.load_config(path) == cfg
+    ident.save_config(ident.RunnerConfig(microsoft={"a": "ms.a@x.example"}), path)
+    assert "msa" not in path.read_text()
+
+
+def test_seed_identities_ms_msa_family_seeds_the_msa_slot():
+    environ = {
+        "MS_MSA_BEARER": TOKEN_A, "MS_MSA_REFRESH": TOKEN_A_R,
+        "MS_MSA_CLIENT_ID": "other-client", "MS_MSA_MINTED_AT": "2026-09-01T10:00:00Z",
+    }
+    cfg = ident.RunnerConfig(microsoft_msa="me@outlook.example")
+    report = ident.seed_identities(environ, cfg)
+    assert set(report.identities) == {"microsoft:msa"}
+    tok = report.identities["microsoft:msa"]
+    assert (tok.slot, tok.bearer, tok.refresh, tok.email) == (
+        "microsoft:msa", TOKEN_A, TOKEN_A_R, "me@outlook.example")
+    assert tok.client_id == "other-client"
+    assert tok.minted_at == datetime(2026, 9, 1, 10, 0, 0, tzinfo=timezone.utc)
+
+
+def test_seed_identities_msa_config_email_wins_over_env_expected_email():
+    environ = {"MS_MSA_BEARER": TOKEN_A, "MS_MSA_REFRESH": TOKEN_A_R,
+               "MS_MSA_EXPECTED_EMAIL": "stale@outlook.example"}
+    cfg = ident.RunnerConfig(microsoft_msa="me@outlook.example")
+    assert ident.seed_identities(environ, cfg).identities["microsoft:msa"].email == "me@outlook.example"
+
+
+def test_seed_identities_msa_partial_export_is_reported():
+    report = ident.seed_identities({"MS_MSA_BEARER": TOKEN_A}, ident.default_config())
+    assert report.identities == {}
+    assert "MS_MSA_REFRESH" in report.partial["microsoft:msa"]
+    assert "config microsoft.msa (or MS_MSA_EXPECTED_EMAIL)" in report.partial["microsoft:msa"]
+
+
+def test_seed_identities_msa_and_microsoft_c_never_collide():
+    environ = {
+        "MS_C_BEARER": TOKEN_B, "MS_C_REFRESH": TOKEN_B_R, "MS_C_EXPECTED_EMAIL": "ms.c@x.example",
+        "MS_MSA_BEARER": TOKEN_A, "MS_MSA_REFRESH": TOKEN_A_R, "MS_MSA_EXPECTED_EMAIL": "me@outlook.example",
+    }
+    report = ident.seed_identities(environ, ident.default_config())
+    assert report.identities["microsoft:c"].bearer == TOKEN_B
+    assert report.identities["microsoft:msa"].bearer == TOKEN_A
+
+
+def test_login_command_msa_slot_mints_the_msa_pseudo_letter():
+    cfg = ident.RunnerConfig(microsoft={"a": "ms.a@x.example"}, microsoft_msa="me@outlook.example")
+    cmd = ident.login_command("microsoft:msa", cfg, "https://ms.example")
+    assert cmd == (
+        'eval "$(bin/mu-smoke-login.py MSA --provider microsoft --url https://ms.example '
+        '--email-msa me@outlook.example)"'
+    )
+
+
+def test_login_command_msa_slot_without_config_omits_the_email_flag():
+    cmd = ident.login_command("microsoft:msa", ident.default_config(), "https://ms.example")
+    assert cmd == 'eval "$(bin/mu-smoke-login.py MSA --provider microsoft --url https://ms.example)"'
+
+
+# =============================================================================
+# In-runner re-mint helpers (internal design notes
+# D6-D8): slot_env_stem, login_argv (login_command is built on it),
+# parse_login_exports.
+# =============================================================================
+
+_FULL_CFG = ident.RunnerConfig(
+    google={"a": "a@x.example", "b": "b@x.example", "c": "c@x.example"},
+    microsoft={"a": "ms.a@x.example", "b": "ms.b@x.example"},
+    microsoft_msa="me@outlook.example",
+)
+_ALL_LOGIN_SLOTS = ("google:a", "google:b", "google:c",
+                    "microsoft:a", "microsoft:b", "microsoft:c", "microsoft:msa")
+
+
+@pytest.mark.parametrize("slot,stem", [
+    ("google:a", "A"), ("google:b", "B"), ("google:c", "C"),
+    ("microsoft:a", "MS_A"), ("microsoft:b", "MS_B"), ("microsoft:c", "MS_C"),
+    ("microsoft:msa", "MS_MSA"),
+])
+def test_slot_env_stem_maps_every_login_slot(slot, stem):
+    assert ident.slot_env_stem(slot) == stem
+
+
+@pytest.mark.parametrize("slot", ["microsoft.attendee", "google:primary", "microsoft:primary",
+                                  "google:z", "other:a", ""])
+def test_slot_env_stem_rejects_non_login_slots(slot):
+    with pytest.raises(ValueError):
+        ident.slot_env_stem(slot)
+
+
+@pytest.mark.parametrize("slot", _ALL_LOGIN_SLOTS)
+@pytest.mark.parametrize("cfg", [_FULL_CFG, ident.default_config()])
+def test_login_command_is_eval_of_login_argv(slot, cfg):
+    url = "https://scheduler-dev.example"
+    argv = ident.login_argv(slot, cfg, url)
+    assert ident.login_command(slot, cfg, url) == 'eval "$(' + " ".join(argv) + ')"'
+
+
+@pytest.mark.parametrize("slot", _ALL_LOGIN_SLOTS)
+def test_login_argv_default_client_id_adds_no_flag(slot):
+    argv = ident.login_argv(slot, _FULL_CFG, "https://x.example")
+    assert "--client-id" not in argv
+    assert ident.login_argv(slot, _FULL_CFG, "https://x.example", "smoke-cli") == argv
+
+
+@pytest.mark.parametrize("slot", _ALL_LOGIN_SLOTS)
+def test_login_argv_custom_client_id_is_passed(slot):
+    argv = ident.login_argv(slot, _FULL_CFG, "https://x.example", "deleg-cli")
+    i = argv.index("--client-id")
+    assert argv[i + 1] == "deleg-cli"
+    cmd = ident.login_command(slot, _FULL_CFG, "https://x.example", "deleg-cli")
+    assert cmd == 'eval "$(' + " ".join(argv) + ')"'
+
+
+def test_login_argv_shapes():
+    g = ident.login_argv("google:b", _FULL_CFG, "https://x.example")
+    assert g[:4] == ["bin/mu-smoke-login.py", "B", "--url", "https://x.example"]
+    assert "--provider" not in g
+    m = ident.login_argv("microsoft:b", _FULL_CFG, "https://ms.example")
+    assert m[:6] == ["bin/mu-smoke-login.py", "B", "--provider", "microsoft", "--url", "https://ms.example"]
+    msa = ident.login_argv("microsoft:msa", _FULL_CFG, "https://ms.example")
+    assert msa == ["bin/mu-smoke-login.py", "MSA", "--provider", "microsoft", "--url",
+                   "https://ms.example", "--email-msa", "me@outlook.example"]
+
+
+@pytest.mark.parametrize("slot", ["microsoft.attendee", "google:primary", "google:z"])
+def test_login_argv_rejects_non_login_slots(slot):
+    with pytest.raises(ValueError):
+        ident.login_argv(slot, _FULL_CFG, "https://x.example")
+
+
+def test_parse_login_exports_reads_exports_and_unsets():
+    out = ident.parse_login_exports(
+        "\n"
+        f"export B_BEARER={TOKEN_B}\n"
+        "unset D1_DATABASE_ID\n"
+        "\n"
+        "export B_EXPECTED_EMAIL=b@x.example\n"
+        "export B_MINTED_AT=2026-09-01T00:00:00+00:00\n"
+    )
+    assert out == {
+        "B_BEARER": TOKEN_B,
+        "D1_DATABASE_ID": None,
+        "B_EXPECTED_EMAIL": "b@x.example",
+        "B_MINTED_AT": "2026-09-01T00:00:00+00:00",
+    }
+
+
+def test_parse_login_exports_value_splits_at_first_equals():
+    assert ident.parse_login_exports("export SCHEDULER_URL=https://x.example/?a=b\n") == {
+        "SCHEDULER_URL": "https://x.example/?a=b"}
+
+
+def test_parse_login_exports_accepts_a_shlex_quoted_value():
+    assert ident.parse_login_exports("export B_EXPECTED_EMAIL='b@x.example'\n") == {
+        "B_EXPECTED_EMAIL": "b@x.example"}
+
+
+def _assert_value_error_hides_content(text: str, secret: str, line_no: int):
+    with pytest.raises(ValueError) as exc:
+        ident.parse_login_exports(text)
+    msg = str(exc.value)
+    assert secret not in msg
+    assert str(line_no) in msg
+
+
+def test_parse_login_exports_garbage_line_names_line_number_only():
+    text = f"export B_BEARER={TOKEN_B}\nnot an export {TOKEN_B_R}\n"
+    _assert_value_error_hides_content(text, TOKEN_B_R, 2)
+    _assert_value_error_hides_content(text, "not an export", 2)
+
+
+def test_parse_login_exports_two_token_value_is_rejected():
+    text = f"export B_BEARER={TOKEN_B} {TOKEN_B_R}\n"
+    _assert_value_error_hides_content(text, TOKEN_B_R, 1)
+
+
+def test_parse_login_exports_bad_key_is_rejected():
+    _assert_value_error_hides_content(f"export b-bearer={TOKEN_B}\n", TOKEN_B, 1)
+    _assert_value_error_hides_content("unset lower\n", "lower", 1)
+
+
+def test_parse_login_exports_unbalanced_quote_is_rejected():
+    _assert_value_error_hides_content(f"export B_BEARER='{TOKEN_B}\n", TOKEN_B, 1)
+
+
+def test_main_guard_is_the_last_statement():
+    # `uv run` runs the guard; tests defined after it read as an afterthought
+    # and a stray return above them would hide them.
+    src = Path(__file__).read_text(encoding="utf-8").rstrip().splitlines()
+    guard = [i for i, line in enumerate(src) if line.startswith('if __name__ == "__main__":')]
+    assert len(guard) == 1 and guard[0] == len(src) - 2, guard
+
+
+
+
+# [microsoft].b_upn (2026-11-10): B's UPN for delegation-smoke's M.UPN, where
+# it differs from B's mailbox. Blank = the runner skips M.UPN itself.
+def test_load_config_reads_microsoft_b_upn_and_it_is_not_a_letter(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[microsoft]\nb = "bob@x.example"\nb_upn = "bob.upn@x.example"\n')
+    cfg = ident.load_config(path)
+    assert cfg.microsoft_b_upn == "bob.upn@x.example"
+    assert cfg.microsoft == {"b": "bob@x.example"}
+
+
+def test_save_config_round_trips_b_upn_and_omits_it_when_unset(tmp_path):
+    path = tmp_path / "config.toml"
+    cfg = ident.RunnerConfig(microsoft={"b": "bob@x.example"}, microsoft_b_upn="bob.upn@x.example")
+    ident.save_config(cfg, path)
+    assert 'b_upn = "bob.upn@x.example"' in path.read_text()
+    assert ident.load_config(path) == cfg
+    ident.save_config(ident.RunnerConfig(microsoft={"b": "bob@x.example"}), path)
+    assert "b_upn" not in path.read_text()
+
+
+# =============================================================================
+# The delegation slot (internal design notes D1):
+# <provider>:a-dlg is account A minted under the delegation client, seeded
+# from A_DLG_* / MS_A_DLG_*. Every other slot always uses smoke-cli.
+# =============================================================================
+
+_DLG_CFG = ident.RunnerConfig(
+    google={"a": "a@x.example", "b": "b@x.example"},
+    microsoft={"a": "ms.a@x.example"},
+)
+
+
+def test_default_config_delegation_clients():
+    cfg = ident.default_config()
+    assert cfg.google_delegation_client == "smoke-cli-delegation"
+    assert cfg.microsoft_delegation_client == "smoke-cli-delegation"
+
+
+def test_load_config_reads_delegation_clients(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[google]\na = "a@x.example"\ndelegation_client = "g-dlg"\n'
+                    '[microsoft]\ndelegation_client = "m-dlg"\n')
+    cfg = ident.load_config(path)
+    assert cfg.google_delegation_client == "g-dlg"
+    assert cfg.microsoft_delegation_client == "m-dlg"
+    assert cfg.google == {"a": "a@x.example"}   # not a letter
+
+
+def test_load_config_blank_delegation_client_is_the_default(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[google]\ndelegation_client = ""\n')
+    assert ident.load_config(path).google_delegation_client == "smoke-cli-delegation"
+
+
+def test_load_config_non_string_delegation_client_raises(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text("[microsoft]\ndelegation_client = 5\n")
+    with pytest.raises(ValueError, match="microsoft.delegation_client"):
+        ident.load_config(path)
+
+
+def test_save_config_round_trips_delegation_clients_and_omits_the_default(tmp_path):
+    path = tmp_path / "config.toml"
+    cfg = ident.RunnerConfig(google_delegation_client="g-dlg", microsoft_delegation_client="m-dlg")
+    ident.save_config(cfg, path)
+    text = path.read_text()
+    assert 'delegation_client = "g-dlg"' in text and 'delegation_client = "m-dlg"' in text
+    assert ident.load_config(path) == cfg
+    ident.save_config(ident.default_config(), path)
+    assert "delegation_client" not in path.read_text()
+
+
+@pytest.mark.parametrize("slot,stem", [("google:a-dlg", "A_DLG"), ("microsoft:a-dlg", "MS_A_DLG")])
+def test_slot_env_stem_maps_the_delegation_slots(slot, stem):
+    assert ident.slot_env_stem(slot) == stem
+
+
+@pytest.mark.parametrize("slot", ["google:b-dlg", "google:msa", "microsoft:msa-dlg"])
+def test_slot_env_stem_rejects_other_dlg_shapes(slot):
+    with pytest.raises(ValueError):
+        ident.slot_env_stem(slot)
+
+
+def test_seed_identities_reads_the_google_delegation_family():
+    environ = {"A_DLG_BEARER": TOKEN_A, "A_DLG_REFRESH": TOKEN_A_R,
+               "A_DLG_CLIENT_ID": "smoke-cli-delegation", "A_DLG_MINTED_AT": "2026-09-01T10:00:00Z"}
+    report = ident.seed_identities(environ, _DLG_CFG)
+    tok = report.identities["google:a-dlg"]
+    assert tok.slot == "google:a-dlg" and tok.bearer == TOKEN_A
+    assert tok.email == "a@x.example"   # account A's config email
+    assert tok.client_id == "smoke-cli-delegation"
+    assert tok.minted_at == datetime(2026, 9, 1, 10, 0, 0, tzinfo=timezone.utc)
+    assert "google:a" not in report.identities
+    assert report.warnings == ()
+
+
+def test_seed_identities_reads_the_microsoft_delegation_family():
+    environ = {"MS_A_DLG_BEARER": TOKEN_B, "MS_A_DLG_REFRESH": TOKEN_B_R,
+               "MS_A_DLG_CLIENT_ID": "smoke-cli-delegation"}
+    report = ident.seed_identities(environ, _DLG_CFG)
+    assert report.identities["microsoft:a-dlg"].email == "ms.a@x.example"
+    assert set(report.identities) == {"microsoft:a-dlg"}
+
+
+def test_seed_identities_both_a_slots_coexist():
+    environ = {"A_BEARER": TOKEN_A, "A_REFRESH": TOKEN_A_R,
+               "A_DLG_BEARER": TOKEN_B, "A_DLG_REFRESH": TOKEN_B_R,
+               "A_DLG_CLIENT_ID": "smoke-cli-delegation"}
+    report = ident.seed_identities(environ, _DLG_CFG)
+    assert report.identities["google:a"].bearer == TOKEN_A
+    assert report.identities["google:a"].client_id == "smoke-cli"
+    assert report.identities["google:a-dlg"].bearer == TOKEN_B
+
+
+def test_seed_identities_half_exported_delegation_family_is_partial():
+    report = ident.seed_identities({"A_DLG_BEARER": TOKEN_A}, _DLG_CFG)
+    assert "google:a-dlg" not in report.identities
+    assert "A_DLG_REFRESH" in report.partial["google:a-dlg"]
+
+
+@pytest.mark.parametrize("stem,slot,dlg_slot", [("A", "google:a", "google:a-dlg"),
+                                                ("MS_A", "microsoft:a", "microsoft:a-dlg")])
+def test_seed_identities_migrates_a_non_default_client_a_export_to_the_delegation_slot(stem, slot, dlg_slot):
+    # The 2026-11-12 campaign: A minted for delegation-smoke under its gated
+    # client, then inherited by every ladder that projects A.
+    environ = {f"{stem}_BEARER": TOKEN_A, f"{stem}_REFRESH": TOKEN_A_R,
+               f"{stem}_CLIENT_ID": "smoke-cli-delegation"}
+    report = ident.seed_identities(environ, _DLG_CFG)
+    assert slot not in report.identities
+    tok = report.identities[dlg_slot]
+    assert tok.bearer == TOKEN_A and tok.client_id == "smoke-cli-delegation"
+    assert len(report.warnings) == 1
+    w = report.warnings[0]
+    assert dlg_slot in w and slot in w and "smoke-cli-delegation" in w
+    assert TOKEN_A not in w and TOKEN_A_R not in w
+
+
+@pytest.mark.parametrize("stem,slot,dlg_slot,email", [
+    ("A", "google:a", "google:a-dlg", "a@x.example"),
+    ("MS_A", "microsoft:a", "microsoft:a-dlg", "ms.a@x.example")])
+def test_seed_identities_drops_a_scheduler_triple_carrying_the_migrated_gated_bearer(stem, slot, dlg_slot, email):
+    # Review fix 1: the migration removes A_*, so a SCHEDULER_* triple
+    # holding the SAME gated bearer used to seed <p>:a as smoke-cli: FRESH
+    # on probe, skipped by M, and the gated client leaked back into every
+    # ladder that projects A.
+    environ = {f"{stem}_BEARER": TOKEN_A, f"{stem}_REFRESH": TOKEN_A_R,
+               f"{stem}_CLIENT_ID": "smoke-cli-delegation",
+               "SCHEDULER_BEARER": TOKEN_A, "SCHEDULER_REFRESH_TOKEN": TOKEN_A_R,
+               "EXPECTED_TEST_ACCOUNT": email}
+    report = ident.seed_identities(environ, _DLG_CFG)
+    assert slot not in report.identities
+    assert report.identities[dlg_slot].bearer == TOKEN_A
+    assert slot not in report.partial
+
+
+def test_migrate_delegation_env_drops_scheduler_keys_matching_a_gated_bearer():
+    environ = {"A_BEARER": TOKEN_A, "A_REFRESH": TOKEN_A_R, "A_CLIENT_ID": "smoke-cli-delegation",
+               "SCHEDULER_BEARER": TOKEN_A, "SCHEDULER_REFRESH_TOKEN": TOKEN_A_R,
+               "SCHEDULER_CLIENT_ID": "smoke-cli-delegation", "SCHEDULER_MINTED_AT": "2026-09-01T10:00:00Z",
+               "EXPECTED_TEST_ACCOUNT": "a@x.example"}
+    out, notes = ident.migrate_delegation_env(environ)
+    for k in ("SCHEDULER_BEARER", "SCHEDULER_REFRESH_TOKEN", "SCHEDULER_CLIENT_ID", "SCHEDULER_MINTED_AT"):
+        assert k not in out
+    assert all(TOKEN_A not in n and TOKEN_A_R not in n for n in notes)
+    assert any("SCHEDULER_*" in n for n in notes)
+
+
+def test_migrate_delegation_env_drops_scheduler_keys_matching_the_ignored_a_bearer():
+    # A_DLG_* already exported: the stray A_* is dropped, and so is a
+    # SCHEDULER_* copy of it.
+    environ = {"A_BEARER": TOKEN_A, "A_REFRESH": TOKEN_A_R, "A_CLIENT_ID": "smoke-cli-delegation",
+               "A_DLG_BEARER": TOKEN_B, "A_DLG_REFRESH": TOKEN_B_R,
+               "SCHEDULER_BEARER": TOKEN_A, "SCHEDULER_REFRESH_TOKEN": TOKEN_A_R}
+    out, _ = ident.migrate_delegation_env(environ)
+    assert "SCHEDULER_BEARER" not in out and "SCHEDULER_REFRESH_TOKEN" not in out
+
+
+def test_migrate_delegation_env_keeps_a_scheduler_triple_with_another_bearer():
+    environ = {"A_BEARER": TOKEN_A, "A_REFRESH": TOKEN_A_R, "A_CLIENT_ID": "smoke-cli-delegation",
+               "SCHEDULER_BEARER": TOKEN_B, "SCHEDULER_REFRESH_TOKEN": TOKEN_B_R,
+               "EXPECTED_TEST_ACCOUNT": "a@x.example"}
+    out, _ = ident.migrate_delegation_env(environ)
+    assert out["SCHEDULER_BEARER"] == TOKEN_B and out["SCHEDULER_REFRESH_TOKEN"] == TOKEN_B_R
+    assert out["EXPECTED_TEST_ACCOUNT"] == "a@x.example"
+
+
+def test_migrate_delegation_env_moves_the_family_and_is_idempotent():
+    environ = {"A_BEARER": TOKEN_A, "A_REFRESH": TOKEN_A_R, "A_EXPECTED_EMAIL": "a@x.example",
+               "A_CLIENT_ID": "smoke-cli-delegation", "A_MINTED_AT": "2026-09-01T10:00:00Z",
+               "B_BEARER": TOKEN_B}
+    out, notes = ident.migrate_delegation_env(environ)
+    assert out["A_DLG_BEARER"] == TOKEN_A and out["A_DLG_REFRESH"] == TOKEN_A_R
+    assert out["A_DLG_CLIENT_ID"] == "smoke-cli-delegation"
+    assert out["A_DLG_MINTED_AT"] == "2026-09-01T10:00:00Z"
+    for k in ("A_BEARER", "A_REFRESH", "A_CLIENT_ID", "A_MINTED_AT"):
+        assert k not in out
+    assert out["A_EXPECTED_EMAIL"] == "a@x.example"   # still account A's address
+    assert out["B_BEARER"] == TOKEN_B
+    assert len(notes) == 1
+    assert environ["A_BEARER"] == TOKEN_A               # the input is never mutated
+    again, notes2 = ident.migrate_delegation_env(out)
+    assert again == out and notes2 == ()
+
+
+def test_migrate_delegation_env_keeps_an_existing_delegation_export():
+    environ = {"A_BEARER": TOKEN_A, "A_REFRESH": TOKEN_A_R, "A_CLIENT_ID": "smoke-cli-delegation",
+               "A_DLG_BEARER": TOKEN_B, "A_DLG_REFRESH": TOKEN_B_R}
+    out, notes = ident.migrate_delegation_env(environ)
+    assert out["A_DLG_BEARER"] == TOKEN_B
+    assert "A_BEARER" not in out and "A_CLIENT_ID" not in out
+    assert len(notes) == 1 and "ignored" in notes[0]
+
+
+@pytest.mark.parametrize("client", ["", "smoke-cli"])
+def test_migrate_delegation_env_leaves_a_default_client_a_alone(client):
+    environ = {"A_BEARER": TOKEN_A, "A_REFRESH": TOKEN_A_R}
+    if client:
+        environ["A_CLIENT_ID"] = client
+    out, notes = ident.migrate_delegation_env(environ)
+    assert out == environ and notes == ()
+
+
+def test_migrate_never_touches_other_letters_custom_clients():
+    environ = {"B_BEARER": TOKEN_B, "B_REFRESH": TOKEN_B_R, "B_CLIENT_ID": "other"}
+    out, notes = ident.migrate_delegation_env(environ)
+    assert out == environ and notes == ()
+
+
+@pytest.mark.parametrize("slot", ["google:a", "google:b", "google:c", "microsoft:a", "microsoft:b",
+                                  "microsoft:c", "microsoft:msa"])
+def test_slot_client_id_is_smoke_cli_for_every_slot_but_a_dlg(slot):
+    cfg = ident.RunnerConfig(google_delegation_client="g-dlg", microsoft_delegation_client="m-dlg")
+    assert ident.slot_client_id(slot, cfg) == "smoke-cli"
+
+
+def test_slot_client_id_of_a_dlg_is_the_configured_delegation_client():
+    cfg = ident.RunnerConfig(google_delegation_client="g-dlg", microsoft_delegation_client="m-dlg")
+    assert ident.slot_client_id("google:a-dlg", cfg) == "g-dlg"
+    assert ident.slot_client_id("microsoft:a-dlg", cfg) == "m-dlg"
+    assert ident.slot_client_id("google:a-dlg", ident.default_config()) == "smoke-cli-delegation"
+
+
+@pytest.mark.parametrize("slot,email", [
+    ("google:a", "a@x.example"), ("google:a-dlg", "a@x.example"), ("google:c", ""),
+    ("microsoft:a-dlg", "ms.a@x.example"), ("microsoft:msa", ""), ("microsoft.attendee", ""),
+])
+def test_slot_email_reads_the_config_cast(slot, email):
+    assert ident.slot_email(slot, _DLG_CFG) == email
+
+
+def test_login_argv_for_the_delegation_slots_always_names_the_client():
+    g = ident.login_argv("google:a-dlg", _DLG_CFG, "https://x.example")
+    assert g[:4] == ["bin/mu-smoke-login.py", "A_DLG", "--url", "https://x.example"]
+    assert g[g.index("--client-id") + 1] == "smoke-cli-delegation"
+    assert "--email-a" in g
+    m = ident.login_argv("microsoft:a-dlg", _DLG_CFG, "https://ms.example", "m-dlg")
+    assert m[:6] == ["bin/mu-smoke-login.py", "A_DLG", "--provider", "microsoft", "--url", "https://ms.example"]
+    assert m[m.index("--client-id") + 1] == "m-dlg"
+    # Even a delegation client equal to smoke-cli is named: A_DLG's own
+    # default is the delegation client.
+    s = ident.login_argv("google:a-dlg", _DLG_CFG, "https://x.example", "smoke-cli")
+    assert s[s.index("--client-id") + 1] == "smoke-cli"
+
+
+def test_login_argv_default_client_follows_the_slot():
+    cfg = ident.RunnerConfig(google={"a": "a@x.example"}, google_delegation_client="g-dlg")
+    assert "--client-id" not in ident.login_argv("google:a", cfg, "https://x.example")
+    a_dlg = ident.login_argv("google:a-dlg", cfg, "https://x.example")
+    assert a_dlg[a_dlg.index("--client-id") + 1] == "g-dlg"
+
+
+# =============================================================================
+# [defaults].local_parallel — how many local stacks one batch runs at once
+# =============================================================================
+
+
+def test_local_parallel_defaults_to_six(tmp_path):
+    assert ident.default_config().local_parallel == 6
+    assert ident.load_config(tmp_path / "missing.toml").local_parallel == 6
+    path = tmp_path / "config.toml"
+    path.write_text('[defaults]\ntarget = "dev"\n', encoding="utf-8")
+    assert ident.load_config(path).local_parallel == 6
+
+
+def test_local_parallel_loads_and_round_trips(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[defaults]\nlocal_parallel = 3\n', encoding="utf-8")
+    cfg = ident.load_config(path)
+    assert cfg.local_parallel == 3
+    ident.save_config(cfg, path)
+    assert "local_parallel = 3" in path.read_text()
+    assert ident.load_config(path) == cfg
+
+
+def test_save_config_omits_the_default_local_parallel(tmp_path):
+    # The documented schema (pinned whole above) is unchanged for a config
+    # that never set it.
+    path = tmp_path / "config.toml"
+    ident.save_config(ident.default_config(), path)
+    assert "local_parallel" not in path.read_text()
+
+
+@pytest.mark.parametrize("raw", ["0", "-1", '"6"', "true", "2.5"])
+def test_local_parallel_must_be_a_whole_number_of_at_least_one(tmp_path, raw):
+    path = tmp_path / "config.toml"
+    path.write_text(f"[defaults]\nlocal_parallel = {raw}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"defaults\.local_parallel") as e:
+        ident.load_config(path)
+    assert str(path) in str(e.value)
+
+
+def test_save_config_refuses_a_local_parallel_below_one(tmp_path):
+    with pytest.raises(ValueError, match="local_parallel"):
+        ident.save_config(ident.RunnerConfig(local_parallel=0), tmp_path / "config.toml")
+
+
+if __name__ == "__main__":
+    sys.exit(__import__("pytest").main([__file__, "-v"]))

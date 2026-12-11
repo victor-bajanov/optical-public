@@ -233,22 +233,21 @@ describe("detectBookingDeclines", () => {
     }
   });
 
-  // Test 7
-  it("ignores a status:'cancelled' event entirely: no stamp on a fresh decline", async () => {
+  // Test 7 (SR-31): a cancelled event is the owner's deletion, not a decline.
+  // It starts the same grace clock, keyed by the event id (a cancelled item
+  // may carry no tag or attendees), and the sweep closes the row quietly.
+  it("SR-31: a status:'cancelled' booking event stamps the matching confirmed row", async () => {
     const id = await confirmedBooking("gcal-detect-9", {
       startUtc: "2026-08-13T00:00:00Z", endUtc: "2026-08-13T00:30:00Z",
       guardStartUtc: "2026-08-13T00:00:00Z", guardEndUtc: "2026-08-13T00:40:00Z",
     });
-    const event = bookingEvent({
-      id: "gcal-detect-9", start: "2026-08-13T00:00:00Z", end: "2026-08-13T00:30:00Z",
-      status: "cancelled",
-      extendedProperties: { private: { optical_booking: id } },
-    });
+    // Google's cancelled shape: empty start/end, no attendees, no properties.
+    const event: CalendarEvent = { id: "gcal-detect-9", summary: "", start: "", end: "", status: "cancelled", extendedProperties: {} };
     await detectBookingDeclines(env.DB, OWNER, [event], NOW);
-    expect(await stampOf(id)).toBeNull();
+    expect(await stampOf(id)).toBe(NOW_ISO);
   });
 
-  it("ignores a status:'cancelled' event entirely: does not clear a pre-existing stamp either", async () => {
+  it("SR-31: a status:'cancelled' event does not clear (or reset) a pre-existing stamp", async () => {
     const id = await confirmedBooking("gcal-detect-9b", {
       startUtc: "2026-08-14T00:00:00Z", endUtc: "2026-08-14T00:30:00Z",
       guardStartUtc: "2026-08-14T00:00:00Z", guardEndUtc: "2026-08-14T00:40:00Z",
@@ -262,6 +261,32 @@ describe("detectBookingDeclines", () => {
     });
     await detectBookingDeclines(env.DB, OWNER, [event], new Date("2026-08-02T00:10:00Z"));
     expect(await stampOf(id)).toBe(NOW_ISO);
+  });
+
+  it("SR-31: ids passed as gone (webhook deletes) stamp their rows, and nothing else changes", async () => {
+    const gone = await confirmedBooking("gcal-detect-gone", {
+      startUtc: "2026-08-15T00:00:00Z", endUtc: "2026-08-15T00:30:00Z",
+      guardStartUtc: "2026-08-15T00:00:00Z", guardEndUtc: "2026-08-15T00:40:00Z",
+    });
+    const kept = await confirmedBooking("gcal-detect-kept", {
+      startUtc: "2026-08-16T00:00:00Z", endUtc: "2026-08-16T00:30:00Z",
+      guardStartUtc: "2026-08-16T00:00:00Z", guardEndUtc: "2026-08-16T00:40:00Z",
+    });
+    await detectBookingDeclines(env.DB, OWNER, [], NOW, ["gcal-detect-gone"]);
+    expect(await stampOf(gone)).toBe(NOW_ISO);
+    expect(await stampOf(kept)).toBeNull();
+  });
+
+  it("SR-31: a gone poll booking is never stamped", async () => {
+    const id = await confirmedBooking("gcal-detect-poll", {
+      startUtc: "2026-08-17T00:00:00Z", endUtc: "2026-08-17T00:30:00Z",
+      guardStartUtc: "2026-08-17T00:00:00Z", guardEndUtc: "2026-08-17T00:40:00Z",
+      pollId: "poll-detect-1",
+    });
+    await detectBookingDeclines(
+      env.DB, OWNER, [{ id: "gcal-detect-poll", summary: "", start: "", end: "", status: "cancelled", extendedProperties: {} }], NOW, ["gcal-detect-poll"],
+    );
+    expect(await stampOf(id)).toBeNull();
   });
 });
 

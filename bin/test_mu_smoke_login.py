@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pytest"]
+# dependencies = ["pytest", "httpx>=0.27"]
 # ///
 """Guard for bin/mu-smoke-login.py's pure logic: which of the three account
 emails a given identity letter expects, whether a minted bearer's /v1/whoami
@@ -17,6 +17,8 @@ import importlib.util
 import io
 import sys
 import types
+
+import pytest
 from pathlib import Path
 
 _spec = importlib.util.spec_from_file_location(
@@ -36,13 +38,21 @@ MINTED_AT = "2026-09-01T00:00:00+00:00"
 
 
 def exports(lines: list[str]) -> dict[str, str]:
-    """`export K=V` lines -> {K: V} (every line must be an export)."""
+    """`export K=V` lines -> {K: V}; an `unset K` line drops K (see unsets)."""
     out: dict[str, str] = {}
     for line in lines:
+        if line.startswith("unset "):
+            out.pop(line[len("unset "):], None)
+            continue
         assert line.startswith("export "), line
         k, v = line[len("export "):].split("=", 1)
         out[k] = v
     return out
+
+
+def unsets(lines: list[str]) -> set[str]:
+    """The keys an export block `unset`s."""
+    return {line[len("unset "):] for line in lines if line.startswith("unset ")}
 
 
 # =============================================================================
@@ -60,29 +70,6 @@ def test_email_for_letter_returns_none_when_that_letter_was_not_supplied():
 
 def test_email_for_letter_ignores_blank_values():
     assert login.email_for_letter("A", {"A": "   "}) is None
-
-
-# =============================================================================
-# whoami_matches — did the operator log in as the account they claimed?
-# =============================================================================
-
-
-def test_whoami_matches_exact():
-    assert login.whoami_matches("a@example.com", "a@example.com") is True
-
-
-def test_whoami_matches_is_case_insensitive():
-    # Google echoes back whatever casing the account carries; a case-only
-    # difference is the same mailbox, not a wrong-account mint.
-    assert login.whoami_matches("A@Example.com", "a@example.com") is True
-
-
-def test_whoami_matches_false_on_a_different_account():
-    assert login.whoami_matches("b@example.com", "a@example.com") is False
-
-
-def test_whoami_matches_false_on_empty():
-    assert login.whoami_matches("", "a@example.com") is False
 
 
 # =============================================================================
@@ -149,6 +136,26 @@ def test_build_exports_omits_invitee_vars_when_b_or_c_unknown():
 def test_build_exports_omits_client_id_when_default():
     env = exports(login.build_exports("A", URL, "bear", "refr", MINTED_AT, EMAILS, "smoke-cli"))
     assert "A_CLIENT_ID" not in env
+
+
+@pytest.mark.parametrize("provider,key", [("google", "A_CLIENT_ID"), ("microsoft", "MS_A_CLIENT_ID")])
+def test_build_exports_unsets_a_stale_client_id_when_default(provider, key):
+    # Review fix 2: a shell still holding A_CLIENT_ID=smoke-cli-delegation
+    # must not keep it after a smoke-cli mint of A, or the runner migrates
+    # the fresh smoke-cli token onto a-dlg under the wrong client.
+    lines = login.build_exports("A", URL, "bear", "refr", MINTED_AT, EMAILS, "smoke-cli", provider=provider)
+    assert key in unsets(lines)
+    spec = importlib.util.spec_from_file_location("_smoke_identity", Path(__file__).parent / "_smoke_identity.py")
+    ident = sys.modules.get("_smoke_identity") or importlib.util.module_from_spec(spec)
+    if "_smoke_identity" not in sys.modules:
+        sys.modules["_smoke_identity"] = ident
+        spec.loader.exec_module(ident)
+    assert ident.parse_login_exports("\n".join(lines))[key] is None
+
+
+def test_build_exports_never_unsets_a_named_client():
+    lines = login.build_exports("B", URL, "bear", "refr", MINTED_AT, EMAILS, "other-cli")
+    assert "B_CLIENT_ID" not in unsets(lines)
 
 
 def test_build_exports_emits_client_id_when_overridden():
@@ -634,6 +641,25 @@ def test_run_mint_passes_provider_to_mint_token(monkeypatch):
     assert captured["cmd"][idx + 1] == "microsoft"
 
 
+def test_run_mint_unparseable_output_names_the_missing_key_never_the_token(monkeypatch, capsys):
+    # mint-token exited 0 but printed no SCHEDULER_REFRESH_TOKEN: the error
+    # must say which key is missing and never echo stdout (it holds the
+    # bearer, and stderr is the operator's terminal).
+    bearer = ("B" * 43)[:43]  # low-entropy fake (gitleaks scans bin/)
+
+    class FakeProc:
+        returncode = 0
+        stdout = f"export SCHEDULER_BEARER={bearer}\n"
+
+    monkeypatch.setattr(login.subprocess, "run", lambda cmd, **kwargs: FakeProc())
+    with pytest.raises(login.MintFailure):
+        login.run_mint(URL, "smoke-cli", 8976)
+    err = capsys.readouterr().err
+    assert bearer not in err
+    assert "SCHEDULER_REFRESH_TOKEN" in err
+    assert "SCHEDULER_BEARER" not in err.split("missing", 1)[-1]
+
+
 def test_run_mint_defaults_to_google_provider(monkeypatch):
     captured: dict[str, list[str]] = {}
 
@@ -656,8 +682,12 @@ def test_run_mint_defaults_to_google_provider(monkeypatch):
 # =============================================================================
 
 
+def _whoami(email: str, provider: str = "microsoft"):
+    return lambda url, bearer, timeout=15.0: {"email": email, "provider": provider}
+
+
 def test_verify_identity_microsoft_mismatch_names_microsoft(monkeypatch):
-    monkeypatch.setattr(login, "fetch_whoami_email", lambda url, bearer, timeout=15.0: "wrong@x.example")
+    monkeypatch.setattr(login, "fetch_whoami", _whoami("wrong@x.example"))
     try:
         login.verify_identity(URL, "bear", "A", "right@x.example", provider="microsoft")
     except login.MintFailure:
@@ -667,7 +697,7 @@ def test_verify_identity_microsoft_mismatch_names_microsoft(monkeypatch):
 
 
 def test_verify_identity_microsoft_mismatch_error_text(monkeypatch, capsys):
-    monkeypatch.setattr(login, "fetch_whoami_email", lambda url, bearer, timeout=15.0: "wrong@x.example")
+    monkeypatch.setattr(login, "fetch_whoami", _whoami("wrong@x.example"))
     try:
         login.verify_identity(URL, "bear", "A", "right@x.example", provider="microsoft")
     except login.MintFailure:
@@ -677,7 +707,7 @@ def test_verify_identity_microsoft_mismatch_error_text(monkeypatch, capsys):
 
 
 def test_verify_identity_google_mismatch_error_text_unchanged(monkeypatch, capsys):
-    monkeypatch.setattr(login, "fetch_whoami_email", lambda url, bearer, timeout=15.0: "wrong@x.example")
+    monkeypatch.setattr(login, "fetch_whoami", _whoami("wrong@x.example", "google"))
     try:
         login.verify_identity(URL, "bear", "A", "right@x.example")
     except login.MintFailure:
@@ -686,9 +716,102 @@ def test_verify_identity_google_mismatch_error_text_unchanged(monkeypatch, capsy
     assert "wrong Google account" in err
 
 
+def test_verify_identity_a_dlg_mismatch_names_the_email_a_flag(monkeypatch, capsys):
+    monkeypatch.setattr(login, "fetch_whoami", _whoami("wrong@x.example", "google"))
+    with pytest.raises(login.MintFailure):
+        login.verify_identity(URL, "bear", "A_DLG", "right@x.example")
+    err = capsys.readouterr().err
+    assert "--email-a says" in err and "--email-a_dlg" not in err
+
+
 def test_verify_identity_match_does_not_raise(monkeypatch):
-    monkeypatch.setattr(login, "fetch_whoami_email", lambda url, bearer, timeout=15.0: "right@x.example")
+    monkeypatch.setattr(login, "fetch_whoami", _whoami("right@x.example"))
     login.verify_identity(URL, "bear", "A", "right@x.example", provider="microsoft")  # no raise
+
+
+# ML1 (smoke-assertion audit 2026-11-07): a whoami that answered but failed
+# must never export the bearer as verified; only a transport error (no
+# response at all) downgrades to the NOTE. Provider and exact-case email go
+# through _smoke_lib.check_whoami_body, the same check every harness's
+# preflight runs, so a mint that passes here also passes there.
+
+
+def _urlopen_raising(exc):
+    def fake(req, timeout=None):
+        raise exc
+    return fake
+
+
+class _Body:
+    def __init__(self, raw: bytes):
+        self._raw = raw
+
+    def read(self):
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_verify_identity_whoami_401_is_a_mint_failure_naming_status_and_error(monkeypatch, capsys):
+    import urllib.error
+    exc = urllib.error.HTTPError(f"{URL}/v1/whoami", 401, "Unauthorized", {},
+                                 io.BytesIO(b'{"error":"invalid_token"}'))
+    monkeypatch.setattr(login.urllib.request, "urlopen", _urlopen_raising(exc))
+    with pytest.raises(login.MintFailure):
+        login.verify_identity(URL, "bear", "A", "a@x.example")
+    err = capsys.readouterr().err
+    assert "401" in err and "invalid_token" in err
+    assert "NOTE" not in err
+
+
+def test_verify_identity_whoami_body_without_email_is_a_mint_failure(monkeypatch, capsys):
+    monkeypatch.setattr(login.urllib.request, "urlopen",
+                        lambda req, timeout=None: _Body(b'{"provider":"google"}'))
+    with pytest.raises(login.MintFailure):
+        login.verify_identity(URL, "bear", "A", "a@x.example", provider="google")
+    assert "email" in capsys.readouterr().err
+
+
+def test_verify_identity_whoami_non_json_200_is_a_mint_failure(monkeypatch):
+    monkeypatch.setattr(login.urllib.request, "urlopen",
+                        lambda req, timeout=None: _Body(b"<html>oops</html>"))
+    with pytest.raises(login.MintFailure):
+        login.verify_identity(URL, "bear", "A", "a@x.example", provider="google")
+
+
+def test_verify_identity_transport_error_only_notes(monkeypatch, capsys):
+    import urllib.error
+    monkeypatch.setattr(login.urllib.request, "urlopen",
+                        _urlopen_raising(urllib.error.URLError("connection refused")))
+    login.verify_identity(URL, "bear", "A", "a@x.example")   # no raise
+    assert "NOTE" in capsys.readouterr().err
+
+
+def test_verify_identity_provider_mismatch_is_a_mint_failure(monkeypatch, capsys):
+    monkeypatch.setattr(login, "fetch_whoami", _whoami("a@x.example", "google"))
+    with pytest.raises(login.MintFailure):
+        login.verify_identity(URL, "bear", "A", "a@x.example", provider="microsoft")
+    err = capsys.readouterr().err
+    assert "google" in err and "microsoft" in err
+
+
+def test_verify_identity_case_only_difference_is_a_mint_failure(monkeypatch, capsys):
+    # The harnesses use the expected email verbatim as a D1 subject key and
+    # their preflight demands the exact casing; fail at mint time, not later.
+    monkeypatch.setattr(login, "fetch_whoami", _whoami("A@X.example", "google"))
+    with pytest.raises(login.MintFailure):
+        login.verify_identity(URL, "bear", "A", "a@x.example", provider="google")
+    assert "A_EXPECTED_EMAIL" in capsys.readouterr().err
+
+
+def test_verify_identity_parses_a_real_200_body(monkeypatch):
+    monkeypatch.setattr(login.urllib.request, "urlopen",
+                        lambda req, timeout=None: _Body(b'{"email":"a@x.example","provider":"google"}'))
+    login.verify_identity(URL, "bear", "A", "a@x.example", provider="google")   # no raise
 
 
 # =============================================================================
@@ -1169,6 +1292,345 @@ def test_main_microsoft_success_hint_uses_smoke_runner_not_plain_dry_run():
     assert code == 0
     assert "bin/smoke-runner.py" in err
     assert "A_BEARER=$MS_A_BEARER" in err
+
+
+
+# =============================================================================
+# MSA — the personal Microsoft account pseudo-letter (2026-11-03). Microsoft
+# only; exports MS_MSA_*, which the smoke runner seeds as slot microsoft:msa
+# and delegation-smoke reads as-is (its M.MSA step).
+# =============================================================================
+
+
+def test_build_exports_msa_uses_the_ms_msa_family():
+    emails = {**EMAILS, "MSA": "me@outlook.example"}
+    env = exports(login.build_exports("MSA", MICROSOFT_URL, "bear", "refr", MINTED_AT, emails, "other-cli",
+                                      provider="microsoft"))
+    assert env["MS_MSA_BEARER"] == "bear"
+    assert env["MS_MSA_REFRESH"] == "refr"
+    assert env["MS_MSA_EXPECTED_EMAIL"] == "me@outlook.example"
+    assert env["MS_MSA_MINTED_AT"] == MINTED_AT
+    assert env["MS_MSA_CLIENT_ID"] == "other-cli"
+    assert not any(k.startswith(("A_", "B_", "C_", "MSA_")) for k in env)
+
+
+def test_build_exports_msa_is_microsoft_only():
+    with pytest.raises(ValueError, match="microsoft"):
+        login.build_exports("MSA", URL, "bear", "refr", MINTED_AT, {"MSA": "me@outlook.example"}, "smoke-cli")
+
+
+def test_build_exports_msa_requires_its_email():
+    with pytest.raises(ValueError, match="--email-msa"):
+        login.build_exports("MSA", MICROSOFT_URL, "bear", "refr", MINTED_AT, EMAILS, "smoke-cli",
+                            provider="microsoft")
+
+
+def test_resolve_emails_msa_flag_then_env_then_config():
+    RunnerConfig = login._smoke_identity_module().RunnerConfig
+    cfg = RunnerConfig(microsoft_msa="cfg@outlook.example")
+    args = make_args(provider="microsoft", letters=["MSA"])
+    assert login.resolve_emails(args, {}, cfg)["MSA"] == "cfg@outlook.example"
+    env = {"MS_MSA_EXPECTED_EMAIL": "env@outlook.example"}
+    assert login.resolve_emails(args, env, cfg)["MSA"] == "env@outlook.example"
+    args.email_msa = "flag@outlook.example"
+    assert login.resolve_emails(args, env, cfg)["MSA"] == "flag@outlook.example"
+
+
+def test_main_mints_msa_from_the_config_msa_entry(tmp_path, monkeypatch):
+    monkeypatch.delenv("MS_MSA_EXPECTED_EMAIL", raising=False)
+    config_dir = tmp_path / "optical-smoke"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text('[microsoft]\na = "ms-a@x.example"\nmsa = "me@outlook.example"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    seen = {}
+
+    def fake_run_mint(url, client_id, port, provider="google"):
+        seen["provider"] = provider
+        return "bear", "refr"
+
+    def fake_verify_identity(url, bearer, letter, expected, provider="google"):
+        seen["expected"] = (letter, expected)
+
+    old = _patch_mint(fake_run_mint, fake_verify_identity)
+    try:
+        code, out, err = run_main(["MSA", "--provider", "microsoft", "--url", MICROSOFT_URL])
+    finally:
+        login.run_mint, login.verify_identity = old
+
+    assert code == 0, err
+    assert seen == {"provider": "microsoft", "expected": ("MSA", "me@outlook.example")}
+    env = exports(out.splitlines())
+    assert env["MS_MSA_BEARER"] == "bear"
+    assert env["MS_MSA_EXPECTED_EMAIL"] == "me@outlook.example"
+    # The MSA is read as MS_MSA_* by both the runner and delegation-smoke: no
+    # hand-mapping hint for it.
+    assert "MSA_BEARER=$MS_MSA_BEARER" not in err
+
+
+def test_main_refuses_msa_under_google():
+    code, out, err = run_main(["MSA", "--url", URL, "--email-msa", "me@outlook.example"])
+    assert code == 2
+    assert out == ""
+    assert "--provider microsoft" in err
+
+
+# =============================================================================
+# A_DLG — account A under the delegation client (2026-11-12 D1). Exports the
+# A_DLG_* / MS_A_DLG_* family, which the smoke runner seeds as slot
+# <provider>:a-dlg, so a delegation mint never overwrites the plain A_* slot
+# every other ladder projects.
+# =============================================================================
+
+
+def test_build_exports_a_dlg_uses_its_own_family_and_account_as_email():
+    env = exports(login.build_exports("A_DLG", URL, "bear", "refr", MINTED_AT, EMAILS,
+                                      "smoke-cli-delegation"))
+    assert env["A_DLG_BEARER"] == "bear"
+    assert env["A_DLG_REFRESH"] == "refr"
+    assert env["A_DLG_EXPECTED_EMAIL"] == EMAILS["A"]
+    assert env["A_DLG_MINTED_AT"] == MINTED_AT
+    assert env["A_DLG_CLIENT_ID"] == "smoke-cli-delegation"
+    assert "A_BEARER" not in env and "A_REFRESH" not in env and "A_CLIENT_ID" not in env
+
+
+def test_build_exports_a_dlg_microsoft_is_ms_prefixed():
+    env = exports(login.build_exports("A_DLG", MICROSOFT_URL, "bear", "refr", MINTED_AT, EMAILS,
+                                      "smoke-cli-delegation", provider="microsoft"))
+    assert env["MS_A_DLG_BEARER"] == "bear"
+    assert env["MS_A_DLG_CLIENT_ID"] == "smoke-cli-delegation"
+    assert "MS_A_BEARER" not in env
+
+
+def test_build_exports_a_dlg_always_names_its_client_even_smoke_cli():
+    env = exports(login.build_exports("A_DLG", URL, "bear", "refr", MINTED_AT, EMAILS, "smoke-cli"))
+    assert env["A_DLG_CLIENT_ID"] == "smoke-cli"
+
+
+def _capture_mint(seen):
+    def fake_run_mint(url, client_id, port, provider="google"):
+        seen.setdefault("clients", []).append(client_id)
+        return f"bear{len(seen['clients'])}", "refr"
+
+    def fake_verify_identity(url, bearer, letter, expected, provider="google"):
+        seen.setdefault("verified", []).append((letter, expected))
+    return fake_run_mint, fake_verify_identity
+
+
+def test_main_a_dlg_defaults_to_the_delegation_client_and_a_stays_on_smoke_cli(monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/nonexistent-optical-test")
+    seen: dict = {}
+    old = _patch_mint(*_capture_mint(seen))
+    try:
+        code, out, err = run_main(["A", "A_DLG", "--url", URL, "--email-a", EMAILS["A"],
+                                   "--email-b", EMAILS["B"], "--email-c", EMAILS["C"]])
+    finally:
+        login.run_mint, login.verify_identity = old
+    assert code == 0, err
+    assert seen["clients"] == ["smoke-cli", "smoke-cli-delegation"]
+    assert seen["verified"] == [("A", EMAILS["A"]), ("A_DLG", EMAILS["A"])]
+    env = exports(out.splitlines())
+    assert env["A_BEARER"] == "bear1" and "A_CLIENT_ID" not in env
+    assert env["A_DLG_BEARER"] == "bear2" and env["A_DLG_CLIENT_ID"] == "smoke-cli-delegation"
+
+
+def test_main_a_dlg_honours_the_configs_delegation_client(tmp_path, monkeypatch):
+    config_dir = tmp_path / "optical-smoke"
+    config_dir.mkdir()
+    (config_dir / "config.toml").write_text('[google]\na = "a@x.example"\ndelegation_client = "g-dlg"\n')
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("A_EXPECTED_EMAIL", raising=False)
+    seen: dict = {}
+    old = _patch_mint(*_capture_mint(seen))
+    try:
+        code, out, err = run_main(["A_DLG", "--url", URL])
+    finally:
+        login.run_mint, login.verify_identity = old
+    assert code == 0, err
+    assert seen["clients"] == ["g-dlg"]
+    assert exports(out.splitlines())["A_DLG_EXPECTED_EMAIL"] == "a@x.example"
+
+
+def test_main_explicit_client_id_applies_to_a_dlg_too(monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", "/nonexistent-optical-test")
+    seen: dict = {}
+    old = _patch_mint(*_capture_mint(seen))
+    try:
+        code, _out, err = run_main(["A_DLG", "--url", URL, "--email-a", EMAILS["A"], "--client-id", "x-cli"])
+    finally:
+        login.run_mint, login.verify_identity = old
+    assert code == 0, err
+    assert seen["clients"] == ["x-cli"]
+
+
+def test_fetch_whoami_sends_a_non_default_user_agent(monkeypatch):
+    # The ms host's Cloudflare blocks urllib's default UA (1010, a 403) —
+    # which fetch_whoami now treats as a MintFailure.
+    seen = {}
+
+    def fake(req, timeout=None):
+        seen["ua"] = req.get_header("User-agent")
+        return _Body(b'{"email":"a@x.example","provider":"google"}')
+
+    monkeypatch.setattr(login.urllib.request, "urlopen", fake)
+    login.fetch_whoami(URL, "bear")
+    assert seen["ua"] and not seen["ua"].startswith("Python-urllib")
+
+
+
+# =============================================================================
+# --local (card H3, internal design notes): headless mints
+# against the local e2e stack, through mint-token.py --local
+# =============================================================================
+
+LOCAL_URL = "http://127.0.0.1:8790"
+
+
+@pytest.fixture
+def local_shell(monkeypatch, tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    for var in ("SMOKE_WRANGLER_ENV", "SMOKE_LOCAL_WRANGLER_ENV", "D1_DATABASE_ID"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SMOKE_TARGET", "local")
+    monkeypatch.setenv("SMOKE_LOCAL_STATE", str(state))
+    monkeypatch.setenv("SMOKE_LOCAL_UPSTREAM", "http://127.0.0.1:8788")
+
+
+def _capture_run(monkeypatch) -> dict:
+    captured: dict = {}
+
+    class FakeProc:
+        returncode = 0
+        stdout = "export SCHEDULER_BEARER=bear\nexport SCHEDULER_REFRESH_TOKEN=ref\n"
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return FakeProc()
+
+    monkeypatch.setattr(login.subprocess, "run", fake_run)
+    return captured
+
+
+def test_run_mint_live_command_is_unchanged(monkeypatch):
+    captured = _capture_run(monkeypatch)
+    login.run_mint(URL, "smoke-cli", 8976, "google")
+    assert captured["cmd"] == [str(login.MINT), "--url", URL, "--client-id", "smoke-cli", "--port", "8976",
+                               "--provider", "google", "--no-config"]
+
+
+def test_run_mint_local_passes_local_and_the_login_hint(monkeypatch):
+    captured = _capture_run(monkeypatch)
+    login.run_mint(LOCAL_URL, "smoke-cli", 8976, "microsoft", login_hint="b@example.test", local=True)
+    assert captured["cmd"] == [str(login.MINT), "--url", LOCAL_URL, "--client-id", "smoke-cli", "--port", "8976",
+                               "--provider", "microsoft", "--no-config", "--local", "--login-hint", "b@example.test"]
+
+
+def test_build_exports_local_names_the_local_d1():
+    env = exports(login.build_exports("A", LOCAL_URL, "b", "r", MINTED_AT, EMAILS, "smoke-cli", local=True))
+    assert env["D1_DATABASE_ID"] == "local"
+    assert env["SCHEDULER_URL"] == LOCAL_URL
+
+
+def test_main_local_mints_each_letter_headlessly_as_its_own_email(local_shell, monkeypatch, tmp_path):
+    calls: list[dict] = []
+
+    def fake_run_mint(url, client_id, port, provider="google", **kw):
+        calls.append({"url": url, **kw})
+        return f"bear{len(calls)}", f"refr{len(calls)}"
+
+    old = _patch_mint(fake_run_mint, lambda *a, **k: None)
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text('[google]\na = "live-a@example.com"\n')
+    try:
+        code, out, err = run_main(["A", "B", "--local", "--url", LOCAL_URL, "--config", str(cfg),
+                                   "--email-b", "b@example.test", "--email-a", "a@example.test"])
+    finally:
+        login.run_mint, login.verify_identity = old
+    assert code == 0, err
+    assert calls == [{"url": LOCAL_URL, "login_hint": "a@example.test", "local": True},
+                     {"url": LOCAL_URL, "login_hint": "b@example.test", "local": True}]
+    env = exports(out.splitlines())
+    assert env["D1_DATABASE_ID"] == "local"
+    assert env["A_BEARER"] == "bear1" and env["B_BEARER"] == "bear2"
+
+
+def test_main_local_never_reads_the_smoke_config(local_shell, monkeypatch, tmp_path):
+    # The config's cast is the live accounts; the local cast comes from the fake.
+    cfg = tmp_path / "cfg.toml"
+    cfg.write_text('[google]\na = "live-a@example.com"\n')
+    monkeypatch.delenv("A_EXPECTED_EMAIL", raising=False)
+    monkeypatch.setattr(login, "prompt", lambda label: "prompted@example.test")
+    seen: list[str] = []
+
+    def fake_run_mint(url, client_id, port, provider="google", **kw):
+        seen.append(kw["login_hint"])
+        return "b", "r"
+
+    old = _patch_mint(fake_run_mint, lambda *a, **k: None)
+    try:
+        code, _out, err = run_main(["A", "--local", "--url", LOCAL_URL, "--config", str(cfg)])
+    finally:
+        login.run_mint, login.verify_identity = old
+    assert code == 0, err
+    assert seen == ["prompted@example.test"]
+
+
+def test_main_local_needs_smoke_target_local(monkeypatch):
+    monkeypatch.delenv("SMOKE_TARGET", raising=False)
+    old = _patch_mint(lambda *a, **k: pytest.fail("minted without SMOKE_TARGET=local"), lambda *a, **k: None)
+    try:
+        code, _out, err = run_main(["A", "--local", "--url", LOCAL_URL, "--email-a", "a@example.test"])
+    finally:
+        login.run_mint, login.verify_identity = old
+    assert code == 2
+    assert "SMOKE_TARGET=local" in err
+
+
+def test_main_local_refuses_a_live_url(local_shell):
+    old = _patch_mint(lambda *a, **k: pytest.fail("minted against a live host"), lambda *a, **k: None)
+    try:
+        with pytest.raises(SystemExit, match="loopback"):
+            run_main(["A", "--local", "--url", URL, "--email-a", "a@example.test"])
+    finally:
+        login.run_mint, login.verify_identity = old
+
+
+# 2026-11-18 incident: delegation-smoke's D5 re-mint ran
+# `mu-smoke-login.py B --url http://127.0.0.1:20300 ... --no-config` without
+# --local; mint-token opened the real browser on the local worker, whose 302
+# named the real accounts.google.com. Any sign of the local stack refuses the
+# browser path before minting anything, and never falls back to it.
+
+
+def _refused(argv: list[str]) -> tuple[int, str]:
+    old = _patch_mint(lambda *a, **k: pytest.fail("ran mint-token's browser path"), lambda *a, **k: None)
+    try:
+        code, _out, err = run_main(argv)
+    finally:
+        login.run_mint, login.verify_identity = old
+    return code, err
+
+
+def test_main_without_local_under_the_local_target_refuses(local_shell):
+    code, err = _refused(["B", "--url", LOCAL_URL, "--email-b", "b@example.test", "--no-config"])
+    assert code == 2
+    assert "--local" in err and "SMOKE_TARGET=local" in err
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:20300", "http://localhost:20300", "http://[::1]:20300"])
+def test_main_without_local_against_a_loopback_worker_refuses(monkeypatch, url):
+    monkeypatch.delenv("SMOKE_TARGET", raising=False)
+    code, err = _refused(["B", "--url", url, "--email-b", "b@example.test", "--no-config"])
+    assert code == 2
+    assert "--local" in err
+
+
+def test_main_without_local_with_the_local_fake_in_the_shell_refuses(monkeypatch):
+    monkeypatch.delenv("SMOKE_TARGET", raising=False)
+    monkeypatch.setenv("SMOKE_LOCAL_UPSTREAM", "http://127.0.0.1:8788")
+    code, err = _refused(["B", "--url", URL, "--email-b", "b@example.test", "--no-config"])
+    assert code == 2
+    assert "SMOKE_LOCAL_UPSTREAM" in err
 
 
 if __name__ == "__main__":

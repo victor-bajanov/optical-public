@@ -343,7 +343,8 @@ class _M8Resp:
         pass
 
     def json(self):
-        return {"ok": True, "renewed": 1}
+        # One fake answers both the subscribe (U8 reads `subscribed`) and the sweep.
+        return {"ok": True, "renewed": 1, "subscribed": True}
 
 
 class _M8Sched:
@@ -405,6 +406,12 @@ def test_m7_purge_tables_include_pending_actions():
     assert set(mu.M7_SEEDED_TABLES) <= set(mu.M7_PURGED_TABLES)
 
 
+def test_m7_purge_tables_include_delegations():
+    # Delegated access (migration 0048): offboard deletes the leaver's
+    # delegations rows, as principal (owner_subject) and as delegate.
+    assert "delegations" in mu.M7_PURGED_TABLES
+
+
 def test_seed_pending_action_inserts_an_unexpired_row_owned_by_the_subject():
     d1 = _RecordingD1()
     mu._seed_pending_action(d1, "b@x.example")
@@ -413,6 +420,515 @@ def test_seed_pending_action_inserts_an_unexpired_row_owned_by_the_subject():
     assert sql.startswith("INSERT INTO pending_actions")
     assert "'b@x.example'" in sql
     assert "'2099-" in sql   # never expired, so only offboard can remove it
+
+
+
+# =============================================================================
+# Assertion-tightness audit (2026-11-07, U1-U9): pure predicates the levels use
+# =============================================================================
+
+# -- U8: every subscribe call reads the body; `subscribed` must be True -------
+
+def test_check_subscribe_body_accepts_subscribed_true():
+    assert mu.check_subscribe_body({"ok": True, "subscribed": True}, "B") is None
+
+
+@pytest.mark.parametrize("body", [
+    {"ok": True, "subscribed": False},      # unusable grant: 200 but no channel
+    {"ok": True},                           # field missing
+    {"ok": True, "subscribed": "true"},     # wrong type
+])
+def test_check_subscribe_body_rejects_anything_but_subscribed_true(body):
+    msg = mu.check_subscribe_body(body, "B")
+    assert msg and "B" in msg and "subscribed" in msg
+
+
+class _Resp:
+    def __init__(self, status: int = 200, body=None, text: str = ""):
+        self.status_code = status
+        self._body = {} if body is None else body
+        self.text = text
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+    def json(self):
+        return self._body
+
+
+class _RouteSched:
+    """Records (method, path, json) and answers via `handler`."""
+
+    def __init__(self, handler):
+        self.handler = handler
+        self.calls: list[tuple[str, str, object]] = []
+
+    def request(self, method, path, **kw):
+        self.calls.append((method, path, kw.get("json")))
+        return self.handler(method, path, kw)
+
+
+def test_subscribe_fails_the_level_on_subscribed_false():
+    s = _RouteSched(lambda m, p, kw: _Resp(200, {"ok": True, "subscribed": False}))
+    with pytest.raises(AssertionError, match="subscribed"):
+        mu._subscribe(s, "B")
+    assert s.calls == [("POST", "/v1/webhook/subscribe", None)]
+
+
+def test_m8_fails_when_subscribe_reports_no_channel(monkeypatch):
+    menv = _menv_with_provider(monkeypatch, "google")
+    s = _RouteSched(lambda m, p, kw: _Resp(200, {"ok": True, "subscribed": False}))
+    with pytest.raises(AssertionError, match="subscribed"):
+        mu.run_m8(menv, _M8D1(channel_after="chan-new"), s, s, None, None)
+
+
+# -- U7: _count requires exactly one row carrying n --------------------------
+
+class _CountD1:
+    def __init__(self, rows):
+        self.rows = rows
+        self.sql: list[str] = []
+
+    def query(self, sql):
+        self.sql.append(sql)
+        return self.rows
+
+
+def test_count_reads_n():
+    assert mu._count(_CountD1([{"n": 3}]), "tasks", "b@x.example") == 3
+
+
+@pytest.mark.parametrize("rows", [[], [{"n": 1}, {"n": 2}], [{"count": 1}], [{"n": None}]])
+def test_count_raises_unless_exactly_one_row_with_n(rows):
+    with pytest.raises(AssertionError):
+        mu._count(_CountD1(rows), "tasks", "b@x.example")
+
+
+@pytest.mark.parametrize("table,column", [
+    ("tasks", "owner_subject"), ("projects", "owner_subject"),
+    ("proposed_plans", "subject"), ("solver_calls", "owner"),
+    ("oauth_tokens", "subject"), ("identity_tokens", "account_email"),
+])
+def test_count_uses_the_subject_column_per_table(table, column):
+    d1 = _CountD1([{"n": 0}])
+    mu._count(d1, table, "b@x.example")
+    assert f"FROM {table} WHERE {column} = 'b@x.example'" in d1.sql[0]
+
+
+# -- U2: M7 seeds every purged table; a 0 precondition fails -----------------
+
+def test_m7_purged_tables_cover_the_audit_additions():
+    for t in ("projects", "proposed_plans", "solver_calls", "oauth_tokens",
+              "identity_tokens", "task_templates", "calendar_sync"):
+        assert t in mu.M7_PURGED_TABLES, t
+    # Every purged table except delegations (no pair without real sharing)
+    # has a precondition, so no purge check compares 0 to 0.
+    assert set(mu.M7_PURGED_TABLES) - set(mu.M7_SEEDED_TABLES) == {"delegations"}
+
+
+def test_every_m7_table_has_a_subject_column():
+    for t in mu.M7_PURGED_TABLES:
+        assert t in mu.SUBJECT_COLUMN, t
+
+
+def test_m7_preconditions_fail_on_an_unseeded_table():
+    counts = {t: 2 for t in mu.M7_SEEDED_TABLES}
+    counts["solver_calls"] = 0
+    fails = mu.m7_precondition_failures(counts)
+    assert len(fails) == 1 and "solver_calls" in fails[0]
+    assert mu.m7_precondition_failures({t: 2 for t in mu.M7_SEEDED_TABLES}) == []
+
+
+def test_m7_preconditions_need_two_tasks():
+    counts = {t: 1 for t in mu.M7_SEEDED_TABLES}
+    assert any("tasks" in f for f in mu.m7_precondition_failures(counts))
+
+
+_NOW = datetime(2026, 11, 7, 1, 0, tzinfo=_tz.utc)
+
+
+def test_m7_channel_live_needs_a_channel_with_a_future_expiry():
+    live = [{"channel_id": "c1", "channel_expires_at": "2026-11-10T00:00:00.000Z"}]
+    assert mu.m7_channel_verdict(live, _NOW) is None
+    assert "no calendar_sync" in mu.m7_channel_verdict([], _NOW)
+    assert "channel_id" in mu.m7_channel_verdict(
+        [{"channel_id": None, "channel_expires_at": "2026-11-10T00:00:00.000Z"}], _NOW)
+    assert "expired" in mu.m7_channel_verdict(
+        [{"channel_id": "c1", "channel_expires_at": "2026-11-06T00:00:00.000Z"}], _NOW)
+    assert "expired" in mu.m7_channel_verdict([{"channel_id": "c1", "channel_expires_at": None}], _NOW)
+
+
+# -- U6: bounded re-read until zero ------------------------------------------
+
+def _reader(values):
+    it = iter(values)
+    return lambda: next(it)
+
+
+def test_wait_until_zero_stops_at_the_first_zero():
+    slept: list[float] = []
+    assert mu.wait_until_zero(_reader([1, 1, 0]), attempts=5, sleep=2.0, sleeper=slept.append) == 0
+    assert slept == [2.0, 2.0]
+
+
+def test_wait_until_zero_returns_the_last_count_when_it_never_drains():
+    slept: list[float] = []
+    assert mu.wait_until_zero(_reader([1, 1, 1, 1, 1]), attempts=5, sleep=2.0, sleeper=slept.append) == 1
+    assert len(slept) == 4   # no sleep after the last read
+
+
+# -- U3/U9: exact rejection status and error ---------------------------------
+
+def test_expect_dead_bearer():
+    assert mu.expect_dead_bearer(401, {"error": "invalid_token"}) is None
+    assert mu.expect_dead_bearer(200, {"email": "b@x"})
+    assert mu.expect_dead_bearer(401, {"error": "revoked_token"})
+    assert mu.expect_dead_bearer(403, {"error": "invalid_token"})
+
+
+def test_expect_rejection_names_status_and_error():
+    assert mu.expect_rejection(400, {"error": "invalid_grant"}, 400, "invalid_grant") is None
+    msg = mu.expect_rejection(200, {"access_token": "x"}, 400, "invalid_grant")
+    assert "200" in msg and "invalid_grant" in msg
+    assert "x" not in msg.replace("expected", "").replace("invalid", "")  # never echoes a token
+
+
+def test_m5_rejections_are_exact_401s():
+    # M5 used to accept 403; the worker answers 401 with these two codes.
+    assert mu.expect_rejection(401, {"error": "missing_bearer"}, 401, "missing_bearer") is None
+    assert mu.expect_rejection(403, {"error": "missing_bearer"}, 401, "missing_bearer")
+    assert mu.expect_rejection(401, {"error": "invalid_token"}, 401, "missing_bearer")
+
+
+# -- U4: exactly one offboard audit row since t0 ------------------------------
+
+def test_offboard_audit_rows_filters_on_action_source_actor_and_t0():
+    t0 = "2026-11-07T01:00:00.000Z"
+    rows = [
+        {"subject": "b@x", "actor": "a@x", "action": "offboard", "source": "admin", "created_at": "2026-11-07T01:00:05.000Z"},
+        {"subject": "b@x", "actor": "a@x", "action": "offboard", "source": "admin", "created_at": "2026-11-06T01:00:05.000Z"},  # prior run
+        {"subject": "b@x", "actor": "z@x", "action": "offboard", "source": "admin", "created_at": "2026-11-07T01:00:06.000Z"},
+        {"subject": "b@x", "actor": "a@x", "action": "acted_for", "source": "admin", "created_at": "2026-11-07T01:00:06.000Z"},
+        {"subject": "b@x", "actor": "a@x", "action": "offboard", "source": "api", "created_at": "2026-11-07T01:00:06.000Z"},
+        {"subject": "c@x", "actor": "a@x", "action": "offboard", "source": "admin", "created_at": "2026-11-07T01:00:06.000Z"},
+    ]
+    got = mu.offboard_audit_rows(rows, "b@x", "a@x", t0)
+    assert got == [rows[0]]
+
+
+def test_m7_user_verdict():
+    assert mu.m7_user_verdict([{"is_active": 0, "deactivated_at": "2026-11-07T01:00:00Z", "home_tz": None}]) is None
+    assert "deactivated_at" in mu.m7_user_verdict([{"is_active": 0, "deactivated_at": None, "home_tz": None}])
+    assert "home_tz" in mu.m7_user_verdict([{"is_active": 0, "deactivated_at": "x", "home_tz": "Australia/Sydney"}])
+    assert "is_active" in mu.m7_user_verdict([{"is_active": 1, "deactivated_at": "x", "home_tz": None}])
+    assert mu.m7_user_verdict([])
+
+
+# -- U5: scheduler-owned events ----------------------------------------------
+
+def test_scheduler_owned():
+    assert mu.scheduler_owned({"extendedProperties": {"private": {"scheduler_chunk_id": "t#0"}}})
+    assert not mu.scheduler_owned({"extendedProperties": {"private": {}}})
+    assert not mu.scheduler_owned({})
+    assert not mu.scheduler_owned({"extendedProperties": {"private": {"scheduler_chunk_id": 5}}})
+
+
+# -- U1: M6 leak verdict -----------------------------------------------------
+
+def test_overlaps():
+    a, b = "2026-11-09T23:00:00Z", "2026-11-10T00:00:00Z"
+    assert mu.overlaps("2026-11-09T23:30:00Z", "2026-11-10T00:30:00Z", a, b)
+    assert mu.overlaps("2026-11-09T22:00:00+00:00", "2026-11-09T23:00:01+00:00", a, b)
+    assert not mu.overlaps("2026-11-09T22:00:00Z", "2026-11-09T23:00:00Z", a, b)   # touching
+    assert not mu.overlaps("2026-11-10T00:00:00Z", "2026-11-10T01:00:00Z", a, b)
+
+
+def test_m6_leak_verdict_passes_a_clean_run():
+    assert mu.m6_leak_verdict("t1", "t1", a_webhook_calls=0, b_webhook_calls=1, b_conflicts=[]) is None
+
+
+def test_m6_leak_verdict_catches_an_identical_replan_of_a():
+    # Same content hash, but the ON CONFLICT upsert bumped created_at.
+    msg = mu.m6_leak_verdict("t1", "t2", 0, 1, [])
+    assert msg and "created_at" in msg
+
+
+def test_m6_leak_verdict_catches_a_webhook_solve_for_a():
+    msg = mu.m6_leak_verdict("t1", "t1", 1, 1, [])
+    assert msg and "A" in msg and "webhook" in msg
+
+
+def test_m6_leak_verdict_needs_a_webhook_solve_for_b():
+    msg = mu.m6_leak_verdict("t1", "t1", 0, 0, [])
+    assert msg and "B" in msg
+
+
+def test_m6_leak_verdict_catches_b_chunks_on_the_conflict():
+    msg = mu.m6_leak_verdict("t1", "t1", 0, 1, [{"task_id": "x", "start": "s", "end": "e"}])
+    assert msg and "conflict" in msg
+
+
+def test_conflicting_chunks_only_counts_the_seeded_tasks():
+    sched = [
+        {"task_id": "b1", "start": "2026-11-09T23:00:00Z", "end": "2026-11-10T00:00:00Z"},
+        {"task_id": "other", "start": "2026-11-09T23:00:00Z", "end": "2026-11-10T00:00:00Z"},
+        {"task_id": "b2", "start": "2026-11-09T10:00:00Z", "end": "2026-11-09T11:00:00Z"},
+    ]
+    got = mu.conflicting_chunks(sched, {"b1", "b2"}, "2026-11-09T23:00:00Z", "2026-11-10T00:00:00Z")
+    assert [c["task_id"] for c in got] == ["b1"]
+
+
+def test_d1_now_reads_the_d1_clock_in_iso_millis():
+    d1 = _CountD1([{"now": "2026-11-07T01:02:03.456Z"}])
+    assert mu._d1_now(d1) == "2026-11-07T01:02:03.456Z"
+    assert "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')" in d1.sql[0]
+
+
+# -- U9: M3 needs all of A's tasks and drops exactly the plans it made --------
+
+def _m3_sched(prefix: str, schedule_ids_for, hash_):
+    n = {"i": 0}
+
+    def handler(method, path, kw):
+        if method == "POST" and path == "/v1/tasks":
+            n["i"] += 1
+            return _Resp(200, {"id": f"{prefix}{n['i']}"})
+        if method == "POST" and path == "/v1/resolve":
+            return _Resp(200, {"plan_hash": hash_,
+                               "schedule": [{"task_id": t} for t in schedule_ids_for()]})
+        if method == "GET" and path == "/v1/tasks":
+            return _Resp(200, {"tasks": []})
+        return _Resp(200, {})
+    return _RouteSched(handler)
+
+
+def test_m3_fails_when_only_one_of_as_tasks_is_scheduled():
+    sa = _m3_sched("a", lambda: ["a1"], "ha")
+    sb = _m3_sched("b", lambda: ["b1", "b2", "b3"], "hb")
+    with pytest.raises(AssertionError, match="not scheduled"):
+        mu.run_m3(None, None, sa, sb, None, None)
+
+
+def test_m3_finally_deletes_the_captured_plan_hashes_without_resolving_again():
+    sa = _m3_sched("a", lambda: ["a1", "a2", "a3"], "ha")
+    sb = _m3_sched("b", lambda: ["b1", "b2", "b3"], "hb")
+    mu.run_m3(None, None, sa, sb, None, None)
+    assert ("DELETE", "/v1/plans/ha", None) in sa.calls
+    assert ("DELETE", "/v1/plans/hb", None) in sb.calls
+    assert sum(1 for c in sa.calls if c[1] == "/v1/resolve") == 1
+    assert sum(1 for c in sb.calls if c[1] == "/v1/resolve") == 1
+
+
+# -- U9: M4's default-config check is scoped to its own task -----------------
+
+def test_m4_default_check_needs_the_default_task_itself(monkeypatch):
+    menv = _menv_with_provider(monkeypatch, "google")
+    ids = iter(["a-cfg", "b-cfg", "a-default"])
+    # Sydney 09:00 Mon = 22:00Z Sun; New York 14:00 = 19:00Z.
+    plans = iter([
+        {"plan_hash": "h1", "schedule": [{"task_id": "a-cfg", "start": "2026-11-08T22:00:00Z"}]},
+        {"plan_hash": "h2", "schedule": [{"task_id": "b-cfg", "start": "2026-11-09T19:00:00Z"}]},
+        # The default-config resolve schedules SOMETHING, but not a-default.
+        {"plan_hash": "h3", "schedule": [{"task_id": "backlog", "start": "2026-11-09T01:00:00Z"}]},
+    ])
+
+    def handler(method, path, kw):
+        if method == "POST" and path == "/v1/tasks":
+            return _Resp(200, {"id": next(ids)})
+        if method == "POST" and path == "/v1/resolve":
+            return _Resp(200, next(plans, {"plan_hash": None, "schedule": []}))
+        if method == "GET" and path == "/v1/tasks":
+            return _Resp(200, {"tasks": []})
+        return _Resp(200, {})
+
+    s = _RouteSched(handler)
+    with pytest.raises(AssertionError, match="a-default|default"):
+        mu.run_m4(menv, _RecordingD1(), s, s, None, None)
+
+
+class _BusyCal:
+    """Every week is busy; records the windows searched."""
+
+    def __init__(self):
+        self.mondays: list[str] = []
+
+    def list_events(self, time_min, time_max):
+        self.mondays.append(time_min)
+        return [{"id": "x"}]
+
+
+def test_find_blank_monday_honours_a_horizon():
+    from datetime import date as _date
+    cal = _BusyCal()
+    with pytest.raises(RuntimeError):
+        mu._find_blank_monday(cal, _date(2026, 11, 7), horizon_days=mu.M7_BLANK_WEEK_HORIZON_DAYS)
+    last = _date.fromisoformat(cal.mondays[-1][:10])
+    # The offboard sweep covers 366 days; the whole searched week must fit.
+    assert last + timedelta(days=7) <= _date(2026, 11, 7) + timedelta(days=366)
+
+# -- M7 seeds B's config rows through the real PATCH endpoints ----------------
+# A hand-written `{}` body is a row the API can never write (PATCH stores a
+# complete snapshot); the engine read its missing fields as NaN and B's
+# resolve 500'd.
+
+def _config_handler(m, p, kw):
+    if (m, p) == ("GET", "/v1/weights"):
+        return _Resp(200, {"weights": {"churn_per_15min_moved": 7, "priority_unit": 3}, "source": "default"})
+    if (m, p) == ("GET", "/v1/contexts"):
+        return _Resp(200, {"contexts": [
+            {"context": "admin", "body": {"over_daily_cap_penalty_per_15min": 1}, "source": "default"},
+            {"context": "deep", "body": {"over_daily_cap_penalty_per_15min": 5}, "source": "default"},
+        ]})
+    if (m, p) == ("PATCH", "/v1/weights"):
+        return _Resp(200, {"weights": {}, "source": "custom"})
+    if (m, p) == ("PATCH", "/v1/contexts/deep"):
+        return _Resp(200, {"context": "deep", "body": {}, "source": "custom"})
+    raise AssertionError(f"unexpected {m} {p}")
+
+
+def test_seed_config_rows_patches_current_values_back_through_the_api():
+    s = _RouteSched(_config_handler)
+    mu._seed_config_rows(s)
+    assert ("PATCH", "/v1/weights", {"churn_per_15min_moved": 7}) in s.calls
+    assert ("PATCH", "/v1/contexts/deep", {"over_daily_cap_penalty_per_15min": 5}) in s.calls
+
+
+def test_seed_config_rows_fails_when_a_patch_does_not_go_custom():
+    def handler(m, p, kw):
+        if (m, p) == ("PATCH", "/v1/contexts/deep"):
+            return _Resp(200, {"context": "deep", "body": {}, "source": "default"})
+        return _config_handler(m, p, kw)
+    with pytest.raises(AssertionError, match="custom"):
+        mu._seed_config_rows(_RouteSched(handler))
+
+
+def test_m7_writes_no_hand_made_config_rows():
+    src = (BIN / "multiuser-smoke.py").read_text()
+    assert "INSERT OR REPLACE INTO config_weights" not in src
+    assert "INSERT OR REPLACE INTO config_contexts" not in src
+
+
+class _NowD1:
+    def __init__(self):
+        self.sql = []
+
+    def query(self, sql):
+        self.sql.append(sql)
+        return [{"now": "2026-11-18T07:00:00.000Z"}]
+
+
+def test_d1_now_live_still_reads_the_d1_clock():
+    d1 = _NowD1()
+    assert mu._d1_now(d1, environ={}) == "2026-11-18T07:00:00.000Z"
+    assert d1.sql == ["SELECT strftime('%Y-%m-%dT%H:%M:%fZ', 'now') AS now"]
+
+
+def test_d1_now_local_is_the_virtual_clock_not_the_d1_cli():
+    # Locally the worker writes timestamps on the stack's virtual clock (K1),
+    # which this harness process shares; the local D1 CLI's SQLite 'now' is
+    # wall time, so a `>= t0` compare against it would see no rows (M6, M7).
+    from datetime import datetime, timezone
+    d1 = _NowD1()
+    pinned = datetime(2026, 11, 10, 9, 0, 5, 123456, tzinfo=timezone.utc)
+    got = mu._d1_now(d1, environ={"SMOKE_TARGET": "local"}, now=lambda: pinned)
+    assert got == "2026-11-10T09:00:05.123Z" and d1.sql == []
+
+
+
+# --- What a green run destroys (bin/local-smoke.py's cleanup diff, card N1) ---
+
+MODES = {
+    "full": lambda p: ["--provider", p],
+    "core": lambda p: ["--provider", p, "--levels", "1,2,3,4,5,6"],  # bin/local-suites.toml core
+}
+
+
+def _green_run_findings(c: dict, provider: str, mode: str) -> list[str]:
+    """What a green multiuser run leaves behind on the local stack, recorded
+    from live local runs: Core's levels 1-6 nothing; the full run's M7 admin
+    offboard of B removes B's credential, calendar_sync row and Optical
+    sessions, so B's bearer is dead (re-mint B), and on Microsoft B's users
+    row keeps the offboard's reset done colour."""
+    if mode == "core":
+        return []
+    b = c["b"]
+    out = [f"d1:calendar_sync:removed:{b}/primary", f"d1:identity_tokens:removed:{b}",
+           f"d1:oauth_tokens:removed:{b}/smoke-cli/access", f"d1:oauth_tokens:removed:{b}/smoke-cli/refresh",
+           f"bearer:whoami:removed:{b}/B_BEARER"]
+    if provider == "microsoft":
+        out.append(f"d1:users:changed:{b}")
+    return out
+
+
+def _strays(c: dict) -> list[str]:
+    return [f"d1:users:removed:{c['b']}", f"bearer:whoami:removed:{c['a']}/A_BEARER",
+            f"d1:identity_tokens:removed:{c['a']}", f"d1:tasks:removed:{c['b']}",
+            f"bearer:whoami:removed:{c['c']}/C_BEARER", f"d1:oauth_tokens:removed:{c['b']}/smoke-cli-x/access"]
+
+
+@pytest.mark.parametrize("provider", ["google", "microsoft"])
+def test_multiuser_core_excuses_nothing(provider):
+    assert ls.harness_destroys(BIN / "multiuser-smoke.py", provider, MODES["core"](provider)) == ()
+
+
+@pytest.mark.parametrize("argv", [["--levels", "7"], ["--levels=8,7"], ["--levels", "1, 7"]])
+def test_multiuser_m7_in_any_spelling_declares_the_offboard(argv):
+    assert "bearer:whoami:removed:{B}/B_BEARER" in ls.harness_destroys(BIN / "multiuser-smoke.py", "google", argv)
+
+
+def test_multiuser_destroys_default_levels_is_the_parsers_default():
+    """local_smoke_destroys must stay self-contained (local-smoke evaluates it
+    alone, builtins only), so it carries its own copy of --levels' default:
+    this pins the copy to parse_args's."""
+    import ast
+    fn = next(n for n in ast.parse((BIN / "multiuser-smoke.py").read_text()).body
+              if isinstance(n, ast.FunctionDef) and n.name == "local_smoke_destroys")
+    copies = [n.value.value for n in ast.walk(fn) if isinstance(n, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == "levels" for t in n.targets)
+              and isinstance(n.value, ast.Constant)]
+    assert copies == [mu.parse_args([]).levels]
+
+
+def test_multiuser_users_changed_is_microsoft_only():
+    assert "d1:users:changed:{B}" not in _declared("google", "full")
+    assert "d1:users:changed:{B}" in _declared("microsoft", "full")
+
+ls = _load("local_smoke_for_multiuser_test", "local-smoke.py")
+PROVIDERS = ("google", "microsoft")
+RUNS = [(p, m) for p in PROVIDERS for m in MODES]
+
+
+def _declared(provider: str, mode: str) -> tuple[str, ...]:
+    """What bin/local-smoke.py excuses for this run: the harness's scoped
+    declaration for the run's provider and argv."""
+    return ls.harness_destroys(BIN / "multiuser-smoke.py", provider, MODES[mode](provider))
+
+
+def _split(provider: str, mode: str, keys: list[str]):
+    return ls.split_expected([ls.Finding(k) for k in keys], _declared(provider, mode), ls.Cast.load(), provider)
+
+
+@pytest.mark.parametrize("provider,mode", RUNS)
+def test_multiuser_declares_exactly_what_a_green_run_destroys(provider, mode):
+    c = ls.Cast.load().of(provider)
+    keys = _green_run_findings(c, provider, mode)
+    leaks, expected = _split(provider, mode, keys)
+    assert leaks == [] and len(expected) == len(keys)
+    # Exact: no glob, so a stray finding is never excused.
+    assert not any(set("*?[]") & set(p) for p in _declared(provider, mode))
+    for stray in _strays(c):
+        assert _split(provider, mode, [stray])[0], stray
+
+
+@pytest.mark.parametrize("provider,mode", RUNS)
+def test_multiuser_every_declared_destroy_is_used_by_its_run(provider, mode):
+    """A declared pattern no green run of this provider and mode produces
+    would silently excuse a future leak there."""
+    keys = [ls.Finding(k) for k in _green_run_findings(ls.Cast.load().of(provider), provider, mode)]
+    unused = [p for p in _declared(provider, mode)
+              if not ls.split_expected(keys, (p,), ls.Cast.load(), provider)[1]]
+    assert unused == []
 
 
 if __name__ == "__main__":

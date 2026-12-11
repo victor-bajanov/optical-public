@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["pytest", "httpx>=0.27"]
+# dependencies = ["pytest", "httpx>=0.27", "python-dateutil>=2.9", "pydantic>=2.7", "rich>=13.7"]
 # ///
 """Guards for bin/_smoke_registry.py: the declarative TARGETS/HARNESSES data,
 compose_env's env-composition + Blocked algorithm, is_smoke_var's scrub
@@ -22,7 +22,9 @@ Run: uv run bin/test_smoke_runner_registry.py
 """
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -45,6 +47,8 @@ _spec.loader.exec_module(reg)
 MICROSOFT_TARGET = "dev"
 SHARED_TARGETS: tuple[str, ...] = ("dev",)
 EXPECTED_PROVIDERS = {"dev": ("google", "microsoft")}
+# The local e2e stack fakes both providers (card T11).
+EXPECTED_PROVIDERS["local"] = ("google", "microsoft")
 MICROSOFT_TURNSTILE_VAR = f"TURNSTILE_SECRET_{MICROSOFT_TARGET.upper()}"
 
 
@@ -76,6 +80,10 @@ class FakeConfig:
     })
     microsoft_primary: str = "a"
     microsoft_attendee: str = "attendee@other-tenant.example"
+    microsoft_msa: str = "me@outlook.example"
+    microsoft_b_upn: str = ""
+    google_delegation_client: str = "smoke-cli-delegation"
+    microsoft_delegation_client: str = "smoke-cli-delegation"
     poll_invitee_a: str = "b@example.com"
     poll_invitee_b: str = "c@example.com"
 
@@ -92,6 +100,13 @@ def full_identities(cfg: FakeConfig) -> dict:
         "microsoft:a": FakeTokens(slot="microsoft:a", bearer="bearMSA", refresh="refrMSA", email=cfg.microsoft["a"]),
         "microsoft:b": FakeTokens(slot="microsoft:b", bearer="bearMSB", refresh="refrMSB", email=cfg.microsoft["b"]),
         "microsoft:c": FakeTokens(slot="microsoft:c", bearer="bearMSC", refresh="refrMSC", email=cfg.microsoft["c"]),
+        "microsoft:msa": FakeTokens(slot="microsoft:msa", bearer="bearMSA_P", refresh="refrMSA_P",
+                                    email=cfg.microsoft_msa),
+        # Account A under the delegation client (D1): delegation-smoke's A.
+        "google:a-dlg": FakeTokens(slot="google:a-dlg", bearer="bearADLG", refresh="refrADLG",
+                                   email=cfg.google["a"], client_id="smoke-cli-delegation"),
+        "microsoft:a-dlg": FakeTokens(slot="microsoft:a-dlg", bearer="bearMSADLG", refresh="refrMSADLG",
+                                      email=cfg.microsoft["a"], client_id="smoke-cli-delegation"),
     }
 
 
@@ -101,6 +116,8 @@ def full_base_env(**overrides) -> dict:
         "HOME": "/root",
         "CLOUDFLARE_API_TOKEN": "cf-tok-abc",
         "TURNSTILE_SECRET_DEV": "ts-secret-abc",
+        # meeting-find-smoke's calendar-only attendee (an address, never a token)
+        "C_EMAIL": "cal-only@example.com",
     }
     env.update(overrides)
     return env
@@ -145,6 +162,13 @@ def test_target_names():
 
 def test_target_triples_satisfy_smoke_lib_guards():
     for target in reg.TARGETS.values():
+        if target.name == "local":
+            # The live guards refuse a loopback URL and the local sentinel;
+            # the local target is SMOKE_TARGET=local's, which _smoke_lib
+            # guards on its own.
+            assert target.db_id == reg._smoke_lib.LOCAL_DB_ID
+            assert reg._smoke_lib.is_loopback_host(target.scheduler_url.split("//")[1].split(":")[0])
+            continue
         reg._smoke_lib.assert_dev_url(target.scheduler_url)   # no raise
         reg._smoke_lib.assert_dev_db(target.db_id)             # no raise
         reg._smoke_lib.assert_env_consistent(target.scheduler_url, target.db_id)  # no raise
@@ -170,11 +194,19 @@ def test_all_twelve_harnesses_registered():
         "regression-smoke", "reset-smoke-env", "multiuser-smoke", "meeting-smoke",
         "booking-smoke", "config-smoke", "engine-smoke", "feed-smoke",
         "poll-smoke", "ms-smoke", "timezone-smoke", "identity-smoke",
-    }
+        "delegation-smoke", "meeting-find-smoke",
+        # Local-only scenarios (bin/local-scenarios/): every mode targets local alone.
+        "lifecycle", "time-driven", "credential-loss", "limits", "provider-weather", "many-accounts",
+    } | PRIVATE_HARNESSES
+
+
+# The hosted trial's posture scenario (card T12) ships only privately: [env.trial]
+# is stripped from the public tree, and so are the scenario and its entry.
+PRIVATE_HARNESSES: set[str] = set()
 
 
 @pytest.mark.parametrize("name,exit_convention,parser,interactive", [
-    ("regression-smoke", "pass01", "regression", False),
+    ("regression-smoke", "pass012", "regression", False),
     ("reset-smoke-env", "pass01", "none", False),
     ("multiuser-smoke", "pass01", "colon", False),
     ("meeting-smoke", "pass012", "colon", False),
@@ -186,6 +218,8 @@ def test_all_twelve_harnesses_registered():
     ("ms-smoke", "pass012", "colon", False),
     ("timezone-smoke", "pass01", "dash", False),
     ("identity-smoke", "pass01", "colon", True),
+    ("delegation-smoke", "pass01", "colon", True),
+    ("meeting-find-smoke", "pass012", "colon", False),
 ])
 def test_harness_exit_convention_parser_interactive(name, exit_convention, parser, interactive):
     h = reg.HARNESSES[name]
@@ -276,6 +310,10 @@ def test_is_smoke_var_true_for_known_smoke_vars(name):
 @pytest.mark.parametrize("name", [
     "MS_A_BEARER", "MS_B_REFRESH", "MS_C_EXPECTED_EMAIL",
     "MS_A_CLIENT_ID", "MS_B_MINTED_AT", "MS_C_HOME_TZ",
+    "MS_MSA_BEARER", "MS_MSA_REFRESH", "MS_MSA_EXPECTED_EMAIL", "MS_MSA_CLIENT_ID", "MS_MSA_MINTED_AT",
+    # the delegation slot's families (D1)
+    "A_DLG_BEARER", "A_DLG_REFRESH", "A_DLG_EXPECTED_EMAIL", "A_DLG_CLIENT_ID", "A_DLG_MINTED_AT",
+    "MS_A_DLG_BEARER", "MS_A_DLG_REFRESH", "MS_A_DLG_CLIENT_ID", "MS_A_DLG_MINTED_AT",
 ])
 def test_is_smoke_var_true_for_ms_letter_family(name):
     # Microsoft letters seed from the MS_<L>_* env family (Decision 3) —
@@ -289,7 +327,8 @@ def test_is_smoke_var_true_for_ms_letter_family(name):
     "CLOUDFLARE_API_TOKEN", "TURNSTILE_SECRET_DEV", "PATH", "HOME",
     "A_TEAM", "A_CUSTOM_THING", "B_PROJECT", "C_NOTES",
     "SCHEDULERISH", "SMOKEY", "MY_INVITEE_COUNT",
-    "MS_TEAM", "MSA_BEARER",
+    "MS_TEAM", "MSA_BEARER", "MS_MSAX_BEARER", "MS_MSA_TEAM",
+    "A_DLGX_BEARER", "A_DLG_TEAM", "B_DLG_BEARER", "MS_A_DLG_TEAM",
 ])
 def test_is_smoke_var_false_for_unrelated_vars(name):
     # Arbitrary A_*/B_*/C_* vars from the user's shell (not one of the known
@@ -543,6 +582,186 @@ def test_engine_smoke_fanout_mode_is_explicit():
     assert_target_triple(run, "dev")
 
 
+# --- meeting-find-smoke (internal meeting find, card M11) --------------------
+
+def test_meeting_find_smoke_default_env_projects_a_b_and_c_email():
+    cfg = full_config()
+    env = full_base_env(C_EMAIL="cal-only@example.com")
+    run = reg.compose_env(reg.HARNESSES["meeting-find-smoke"], "default", "dev",
+                          env, full_identities(cfg), cfg)
+    assert run.env["A_BEARER"] == "bearA"
+    assert run.env["B_BEARER"] == "bearB"
+    # D6: C is projected (S1 offboards it to make it calendar-only), so the
+    # runner knows the run destroys google:c; the harness reads only C_EMAIL.
+    assert run.env["C_BEARER"] == "bearC"
+    assert run.env["C_EMAIL"] == "cal-only@example.com"
+    assert run.argv[-2:] == ("--provider", "google")
+    assert "--fanout" not in run.argv
+    assert_target_triple(run, "dev")
+
+
+@pytest.mark.parametrize("mode, target", [("default", "dev"), ("fanout", "dev"), ("microsoft", MICROSOFT_TARGET)])
+def test_meeting_find_smoke_every_mode_needs_the_tail_token(mode, target):
+    # S1 tails the worker for the D12 wave count in every mode.
+    cfg = full_config()
+    env = full_base_env(C_EMAIL="cal-only@example.com")
+    del env["CLOUDFLARE_API_TOKEN"]
+    assert "CLOUDFLARE_API_TOKEN" in expect_blocked("meeting-find-smoke", mode, target, env,
+                                                    full_identities(cfg), cfg)
+
+
+def test_meeting_find_smoke_defaults_c_email_to_the_configs_google_c():
+    # Minimum from the developer: C is [google].c unless C_EMAIL overrides it.
+    cfg = full_config()
+    env = full_base_env()
+    del env["C_EMAIL"]
+    run = reg.compose_env(reg.HARNESSES["meeting-find-smoke"], "default", "dev",
+                          env, full_identities(cfg), cfg)
+    assert run.env["C_EMAIL"] == cfg.google["c"]
+
+
+def test_meeting_find_smoke_blocks_without_c_email_or_google_c():
+    cfg = full_config(google={**full_config().google, "c": ""})
+    env = full_base_env()
+    del env["C_EMAIL"]
+    reason = expect_blocked("meeting-find-smoke", "default", "dev", env, full_identities(cfg), cfg)
+    assert "C_EMAIL" in reason and "[google].c" in reason
+
+
+def test_meeting_find_smoke_passes_cs_direct_google_token_and_client_through():
+    cfg = full_config()
+    env = full_base_env(C_GOOGLE_REFRESH="c-refresh", GOOGLE_DIRECT_CLIENT_ID="cid",
+                        GOOGLE_DIRECT_CLIENT_SECRET="csecret")
+    run = reg.compose_env(reg.HARNESSES["meeting-find-smoke"], "default", "dev",
+                          env, full_identities(cfg), cfg)
+    assert run.env["C_GOOGLE_REFRESH"] == "c-refresh"
+    assert run.env["GOOGLE_DIRECT_CLIENT_ID"] == "cid"
+    assert run.env["GOOGLE_DIRECT_CLIENT_SECRET"] == "csecret"
+
+
+def test_meeting_find_smoke_blocks_cs_token_without_the_direct_client():
+    cfg = full_config()
+    env = full_base_env(C_GOOGLE_REFRESH="c-refresh")
+    reason = expect_blocked("meeting-find-smoke", "default", "dev", env, full_identities(cfg), cfg)
+    assert "GOOGLE_DIRECT_CLIENT_ID" in reason and "op run" in reason
+
+
+def test_meeting_find_smoke_scrubs_a_stale_c_email_only_to_reset_it_from_base():
+    # C_EMAIL is a smoke var (scrubbed like INVITEE_*), then re-set from the
+    # operator's own shell value, never carried over from a stale source.
+    assert reg.is_smoke_var("C_EMAIL")
+    assert reg.is_smoke_var("UNREADABLE_EMAIL")
+    assert reg.is_smoke_var("CROSS_PROVIDER_EMAIL")
+
+
+def test_meeting_find_smoke_passes_unreadable_email_through_when_set():
+    cfg = full_config()
+    env = full_base_env(C_EMAIL="c@example.com", UNREADABLE_EMAIL="nobody@example.com")
+    run = reg.compose_env(reg.HARNESSES["meeting-find-smoke"], "default", "dev",
+                          env, full_identities(cfg), cfg)
+    assert run.env["UNREADABLE_EMAIL"] == "nobody@example.com"
+
+
+def test_meeting_find_smoke_fanout_mode_is_dev_only_and_explicit():
+    cfg = full_config()
+    h = reg.HARNESSES["meeting-find-smoke"]
+    fan = next(m for m in h.modes if m.name == "fanout")
+    assert fan.targets == ("dev",)
+    run = reg.compose_env(h, "fanout", "dev", full_base_env(C_EMAIL="c@example.com"),
+                          full_identities(cfg), cfg)
+    assert "--fanout" in run.argv
+    # the tail needs wrangler credentials
+    reason = expect_blocked("meeting-find-smoke", "fanout", "dev",
+                            {"PATH": "/bin", "C_EMAIL": "c@example.com"}, full_identities(cfg), cfg)
+    assert "CLOUDFLARE_API_TOKEN" in reason
+
+
+def test_meeting_find_smoke_microsoft_mode_defaults_the_cross_provider_attendee():
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["meeting-find-smoke"], "microsoft", MICROSOFT_TARGET,
+                          full_base_env(C_EMAIL="c@example.com"), full_identities(cfg), cfg)
+    assert run.env["A_BEARER"] == "bearMSA"
+    assert run.env["B_BEARER"] == "bearMSB"
+    assert run.argv[-2:] == ("--provider", "microsoft")
+    # a Google address (config [google].a) is the cross-provider attendee
+    assert run.env["CROSS_PROVIDER_EMAIL"] == cfg.google["a"]
+    run2 = reg.compose_env(reg.HARNESSES["meeting-find-smoke"], "microsoft", MICROSOFT_TARGET,
+                           full_base_env(C_EMAIL="c@example.com", CROSS_PROVIDER_EMAIL="x@example.com"),
+                           full_identities(cfg), cfg)
+    assert run2.env["CROSS_PROVIDER_EMAIL"] == "x@example.com"
+
+
+def test_meeting_find_smoke_advises_the_group_steps_posture_and_mail_scope():
+    # G14: S9-S14 run only where group-cost moves are deployed on (read off
+    # the Workers settings API, skipped with a note otherwise); S14 reads A's
+    # sent mail for the unresolved-clash notice.
+    text = " ".join(reg.HARNESSES["meeting-find-smoke"].advisories)
+    assert "S9" in text and "S14" in text
+    assert "GROUP_COST_MOVES_ENABLED" in text and "OWNED_MEETINGS_ENABLED" in text
+    assert "gmail.readonly" in text and "Mail.Read" in text
+
+
+def test_meeting_find_smoke_microsoft_mode_takes_c_from_the_microsoft_config():
+    # A Microsoft A reads C through Graph getSchedule, which can't read a Gmail
+    # calendar: C must be the tenant's [microsoft].c. A shell C_EMAIL is the
+    # Google-mode override and must not leak into the Microsoft cast.
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["meeting-find-smoke"], "microsoft", MICROSOFT_TARGET,
+                          full_base_env(C_EMAIL="google-c@example.com"), full_identities(cfg), cfg)
+    assert run.env["C_EMAIL"] == cfg.microsoft["c"]
+    env = full_base_env()
+    del env["C_EMAIL"]
+    run2 = reg.compose_env(reg.HARNESSES["meeting-find-smoke"], "microsoft", MICROSOFT_TARGET,
+                           env, full_identities(cfg), cfg)
+    assert run2.env["C_EMAIL"] == cfg.microsoft["c"]
+
+
+def test_meeting_find_smoke_microsoft_mode_blocks_without_microsoft_c():
+    cfg = full_config(microsoft={**full_config().microsoft, "c": ""})
+    reason = expect_blocked("meeting-find-smoke", "microsoft", MICROSOFT_TARGET,
+                            full_base_env(), full_identities(cfg), cfg)
+    assert "[microsoft].c" in reason
+
+
+def test_meeting_find_smoke_microsoft_mode_ignores_cs_google_token():
+    # C_GOOGLE_REFRESH is a Google-only lever; without the direct client it
+    # must not block the Microsoft mode.
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["meeting-find-smoke"], "microsoft", MICROSOFT_TARGET,
+                          full_base_env(C_GOOGLE_REFRESH="c-refresh"), full_identities(cfg), cfg)
+    assert run.env["C_EMAIL"] == cfg.microsoft["c"]
+
+
+def test_meeting_find_smoke_microsoft_mode_destroys_microsoft_c_only():
+    # The Microsoft mode's C ([microsoft].c, jim) is also meeting-smoke's and
+    # booking-smoke's signed-in C, so the run offboards it first (a find needs
+    # a calendar-only C) and the runner offers the microsoft:c re-mint after.
+    # The Google modes carry no C identity, so nothing is offered there.
+    cfg = full_config()
+    h = reg.HARNESSES["meeting-find-smoke"]
+    assert h.token_destructive_levels == ("ladder",) and h.labels_are_steps
+    assert h.token_destructive_prefixes == ("C",)
+    assert reg.token_destructive_slots(h, "microsoft", cfg) == ("microsoft:c",)
+    # D6: the Google modes offboard [google].c at S1 too.
+    assert reg.token_destructive_slots(h, "default", cfg) == ("google:c",)
+    assert reg.token_destructive_slots(h, "fanout", cfg) == ("google:c",)
+
+
+def test_meeting_find_smoke_microsoft_mode_needs_a_live_microsoft_c_to_offboard():
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["meeting-find-smoke"], "microsoft", MICROSOFT_TARGET,
+                          full_base_env(), full_identities(cfg), cfg)
+    assert run.env["C_EMAIL"] == cfg.microsoft["c"]
+    assert "--levels" not in run.argv
+
+
+def test_meeting_find_smoke_result_parse_reads_its_colon_summary():
+    text = ("  S1: PASS  (3.0s)\n  S7: PASS  (0.0s)  SKIP: --fanout not given\n"
+            "  S3: FAIL  (1.0s)  boom\nTOTAL pass=1 skipped=1 of 8\n")
+    levels = reg.parse_results("meeting-find-smoke", text)
+    assert [(lv.label, lv.status) for lv in levels] == [("S1", "PASS"), ("S7", "SKIP"), ("S3", "FAIL")]
+
+
 def test_feed_smoke_env():
     cfg = full_config()
     run = reg.compose_env(reg.HARNESSES["feed-smoke"], "default", "dev",
@@ -689,12 +908,31 @@ def test_blocked_ms_smoke_level5_without_cloudflare_api_token():
     assert "CLOUDFLARE_API_TOKEN" in reason
 
 
-def test_ms_smoke_without_level5_or_6_does_not_require_cloudflare_api_token():
+@pytest.mark.parametrize("level", ["1", "4", "5", "6"])
+def test_blocked_ms_smoke_deployed_var_or_d1_level_without_cloudflare_api_token(level):
+    # 1, 4 and 6 read the deployed Worker's vars; 4 and 5 read D1 through
+    # wrangler. Each needs CLOUDFLARE_API_TOKEN.
+    cfg = full_config()
+    env = full_base_env()
+    del env["CLOUDFLARE_API_TOKEN"]
+    reason = expect_blocked("ms-smoke", "default", MICROSOFT_TARGET, env, full_identities(cfg), cfg, levels=[level])
+    assert "CLOUDFLARE_API_TOKEN" in reason
+
+
+def test_blocked_ms_smoke_default_levels_without_cloudflare_api_token():
+    cfg = full_config()
+    env = full_base_env()
+    del env["CLOUDFLARE_API_TOKEN"]
+    reason = expect_blocked("ms-smoke", "default", MICROSOFT_TARGET, env, full_identities(cfg), cfg)
+    assert "CLOUDFLARE_API_TOKEN" in reason
+
+
+def test_ms_smoke_levels_2_and_3_do_not_require_cloudflare_api_token():
     cfg = full_config()
     env = full_base_env()
     del env["CLOUDFLARE_API_TOKEN"]
     run = reg.compose_env(reg.HARNESSES["ms-smoke"], "default", MICROSOFT_TARGET, env, full_identities(cfg), cfg,
-                          levels=["1", "2", "3", "4"])
+                          levels=["2", "3"])
     assert run.env["SCHEDULER_BEARER"] == "bearMSA"
 
 
@@ -1331,6 +1569,13 @@ _REQUIRED_ENV_TABLE = [
     ("identity-smoke", "microsoft", MICROSOFT_TARGET,
      {"SCHEDULER_URL", "D1_DATABASE_ID", "A_BEARER", "A_REFRESH", "A_EXPECTED_EMAIL",
       "B_BEARER", "B_REFRESH", "B_EXPECTED_EMAIL"}),
+    ("delegation-smoke", "default", "dev",
+     {"SCHEDULER_URL", "D1_DATABASE_ID", "A_BEARER", "A_REFRESH", "A_EXPECTED_EMAIL",
+      "B_BEARER", "B_REFRESH", "B_EXPECTED_EMAIL"}),
+    ("delegation-smoke", "microsoft", MICROSOFT_TARGET,
+     {"SCHEDULER_URL", "D1_DATABASE_ID", "A_BEARER", "A_REFRESH", "A_EXPECTED_EMAIL",
+      "B_BEARER", "B_REFRESH", "B_EXPECTED_EMAIL",
+      "MS_MSA_BEARER", "MS_MSA_REFRESH", "MS_MSA_EXPECTED_EMAIL"}),
     ("meeting-smoke", "2-account", "dev",
      {"SCHEDULER_URL", "D1_DATABASE_ID", "B_BEARER", "B_REFRESH", "B_EXPECTED_EMAIL",
       "C_BEARER", "C_REFRESH", "C_EXPECTED_EMAIL"}),
@@ -1381,6 +1626,20 @@ _REQUIRED_ENV_TABLE = [
      # MS2_ATTENDEE_EMAIL are both effectively required for the default run.
      {"SCHEDULER_URL", "SCHEDULER_BEARER", "SCHEDULER_REFRESH_TOKEN", "EXPECTED_TEST_ACCOUNT",
       "D1_DATABASE_ID", "MS2_ATTENDEE_EMAIL"}),
+    # C is projected too (D6): S1 offboards it, so the runner must know.
+    ("meeting-find-smoke", "default", "dev",
+     {"SCHEDULER_URL", "D1_DATABASE_ID", "A_BEARER", "A_REFRESH", "A_EXPECTED_EMAIL",
+      "B_BEARER", "B_REFRESH", "B_EXPECTED_EMAIL", "C_EMAIL", "C_BEARER", "C_EXPECTED_EMAIL"}),
+    ("meeting-find-smoke", "fanout", "dev",
+     {"SCHEDULER_URL", "D1_DATABASE_ID", "SMOKE_WRANGLER_ENV", "A_BEARER", "A_REFRESH",
+      "A_EXPECTED_EMAIL", "B_BEARER", "B_REFRESH", "B_EXPECTED_EMAIL", "C_EMAIL", "C_BEARER",
+      "C_EXPECTED_EMAIL"}),
+    ("meeting-find-smoke", "microsoft", MICROSOFT_TARGET,
+     {"SCHEDULER_URL", "D1_DATABASE_ID", "A_BEARER", "A_REFRESH", "A_EXPECTED_EMAIL",
+      "B_BEARER", "B_REFRESH", "B_EXPECTED_EMAIL", "C_EMAIL", "CROSS_PROVIDER_EMAIL"}),
+    ("meeting-find-smoke", "microsoft-fanout", MICROSOFT_TARGET,
+     {"SCHEDULER_URL", "D1_DATABASE_ID", "A_BEARER", "A_REFRESH", "A_EXPECTED_EMAIL",
+      "B_BEARER", "B_REFRESH", "B_EXPECTED_EMAIL", "C_EMAIL", "CROSS_PROVIDER_EMAIL"}),
 ]
 
 
@@ -1393,10 +1652,12 @@ def test_required_env_table_covers_every_harness_mode_combo():
     # "microsoft-2-account"/"microsoft-3-account" and poll's "microsoft";
     # 2026-09-17 added config's, engine's and feed's "microsoft" and
     # booking's "microsoft-base"/"microsoft-decline".
-    all_combos = {(h.name, m.name) for h in reg.HARNESSES.values() for m in h.modes}
+    # Live combos only: a local-only mode composes through compose_env's
+    # local branch, which projects no identity (test_local_only_modes_compose_only_on_local).
+    all_combos = {(h.name, m.name) for h in reg.HARNESSES.values() for m in h.modes if _runs_live(m)}
     table_combos = {(name, mode) for name, mode, _target, _req in _REQUIRED_ENV_TABLE}
     assert table_combos == all_combos
-    assert len(_REQUIRED_ENV_TABLE) == 30
+    assert len(_REQUIRED_ENV_TABLE) == 36
 
 
 @pytest.mark.parametrize("harness_name,mode_name,target,required", _REQUIRED_ENV_TABLE)
@@ -1424,7 +1685,8 @@ identity_mod = importlib.util.module_from_spec(_identity_spec)
 sys.modules[_identity_spec.name] = identity_mod
 _identity_spec.loader.exec_module(identity_mod)
 
-_ALL_SLOTS = ("google:a", "google:b", "google:c", "microsoft:a", "microsoft:b", "microsoft:c")
+_ALL_SLOTS = ("google:a", "google:b", "google:c", "microsoft:a", "microsoft:b", "microsoft:c",
+              "google:a-dlg", "microsoft:a-dlg")
 _ALL_TARGET_NAMES = SHARED_TARGETS
 
 
@@ -1470,6 +1732,31 @@ def test_login_command_matches_smoke_identity_for_resolved_microsoft_primary_sen
     target_url = reg.TARGETS[MICROSOFT_TARGET].scheduler_url
     assert (reg._login_command_for_slot(resolved, identity_cfg, target_url)
             == identity_mod.login_command(resolved, identity_cfg, target_url))
+
+
+@pytest.mark.parametrize("slot", (*_ALL_SLOTS, "microsoft:msa"))
+@pytest.mark.parametrize("url", ("http://127.0.0.1:21200", "http://localhost:21200", "http://[::1]:21200"))
+def test_a_loopback_target_login_command_is_headless_and_matches_smoke_identity(slot, url):
+    # A login command against a local worker (loopback) always carries
+    # --local: without it mu-smoke-login opened a real browser on the local
+    # worker's /oauth/authorize, which 302s to the real IdP (2026-11-18).
+    cfg = identity_mod.RunnerConfig(
+        google={"a": "a@example.test", "b": "b@example.test"}, google_primary="a",
+        microsoft={"a": "ma@example.test"}, microsoft_primary="a", microsoft_msa="msa@example.test",
+    )
+    cmd = reg._login_command_for_slot(slot, cfg, url)
+    assert cmd == identity_mod.login_command(slot, cfg, url)
+    assert " --local" in cmd
+    assert identity_mod.login_argv(slot, cfg, url).count("--local") == 1
+
+
+@pytest.mark.parametrize("slot", _ALL_SLOTS)
+def test_a_live_target_login_command_never_says_local(slot):
+    cfg = identity_mod.RunnerConfig(google={"a": "a@example.com"}, google_primary="a",
+                                    microsoft={"a": "ma@example.com"}, microsoft_primary="a")
+    url = reg.TARGETS["dev"].scheduler_url
+    assert "--local" not in reg._login_command_for_slot(slot, cfg, url)
+    assert "--local" not in identity_mod.login_argv(slot, cfg, url)
 
 
 # =============================================================================
@@ -1554,7 +1841,7 @@ def test_no_other_harness_flags_token_destructive_levels():
     # new offboarding level appears, it must be flagged — this test is the
     # reminder to make that a decision.
     for name, harness in reg.HARNESSES.items():
-        if name not in ("multiuser-smoke", "identity-smoke"):
+        if name not in ("multiuser-smoke", "identity-smoke", "delegation-smoke", "meeting-find-smoke"):
             assert harness.token_destructive_levels == (), name
 
 
@@ -1608,6 +1895,27 @@ def test_multiuser_advisory_does_not_hardcode_google_wording():
     assert "token_destructive_slots" in m7_advisory
 
 
+@pytest.mark.parametrize("name", ["multiuser-smoke", "identity-smoke", "delegation-smoke",
+                                  "meeting-find-smoke"])
+def test_token_destructive_advisory_says_runner_offers_remint_when_the_queue_drains(name):
+    # 2026-11-12 D4: the runner marks the destroyed slots dead and offers
+    # their sign-in once the queue drains (never mid-queue).
+    h = reg.HARNESSES[name]
+    adv = next(a for a in h.advisories if "token_destructive_slots" in a)
+    assert "offers" in adv.lower()
+    assert "queue drains" in adv.lower()
+    assert "after it runs" not in adv.lower()
+
+
+@pytest.mark.parametrize("name", ["identity-smoke", "delegation-smoke"])
+def test_in_run_remint_advisory_explains_it_never_reaches_runner(name):
+    # Known limit: these harnesses re-mint B inside their own child run, and
+    # those tokens never come back to the runner, so it still offers.
+    h = reg.HARNESSES[name]
+    adv = next(a for a in h.advisories if "token_destructive_slots" in a)
+    assert "never reach" in adv.lower()
+
+
 # =============================================================================
 # Review fix #3: token_destructive_prefixes + token_destructive_slots — the
 # PUBLIC helper that maps a harness/mode's destructive identity PREFIXES
@@ -1624,7 +1932,7 @@ def test_multiuser_smoke_token_destructive_prefix_is_b():
 
 def test_no_other_harness_flags_token_destructive_prefixes():
     for name, harness in reg.HARNESSES.items():
-        if name not in ("multiuser-smoke", "identity-smoke"):
+        if name not in ("multiuser-smoke", "identity-smoke", "delegation-smoke", "meeting-find-smoke"):
             assert harness.token_destructive_prefixes == (), name
 
 
@@ -1673,6 +1981,100 @@ def test_identity_smoke_compose_projects_a_and_b_and_the_provider():
     assert run.env["B_EXPECTED_EMAIL"] == cfg.google["b"]
 
 
+def test_delegation_smoke_is_interactive_and_destroys_a_and_b():
+    # The pre-step offboards B (B becomes a never-signed-in principal), D5
+    # re-mints B in a browser mid-run and D8 offboards A, so both letters'
+    # shell tokens are dead afterwards: queued after everything else that
+    # projects A or B. Google runs on dev only (it needs
+    # GOOGLE_ACL_SCOPE_ENABLED for the harness's ACL grant); never trial.
+    h = reg.HARNESSES["delegation-smoke"]
+    assert h.interactive is True
+    assert h.levels == ("ladder",)
+    assert h.token_destructive_levels == ("ladder",)
+    assert h.token_destructive_prefixes == ("A", "B")
+    assert h.needs == ("d1",)
+    assert h.provider_flag == "--provider"
+    modes = {m.name: m for m in h.modes}
+    # A is the delegation slot (D1): account A minted under its own client.
+    assert modes["default"].identities == {"A": "google:a-dlg", "B": "google:b"}
+    assert modes["default"].provider == "google"
+    assert modes["default"].targets == ("dev",)
+    assert modes["microsoft"].identities == {"A": "microsoft:a-dlg", "B": "microsoft:b",
+                                             "MS_MSA": "microsoft:msa"}
+    assert modes["microsoft"].provider == "microsoft"
+    assert modes["microsoft"].targets == (MICROSOFT_TARGET,)
+    assert all("trial" not in m.targets for m in h.modes)
+    cfg = full_config()
+    # D8 offboards account A, which kills both of its chains (D1).
+    assert reg.token_destructive_slots(h, "default", cfg) == ("google:a-dlg", "google:a", "google:b")
+    assert reg.token_destructive_slots(h, "microsoft", cfg) == ("microsoft:a-dlg", "microsoft:a",
+                                                               "microsoft:b")
+
+
+@pytest.mark.parametrize("mode,dlg", [("default", "google:a-dlg"), ("microsoft", "microsoft:a-dlg")])
+def test_delegation_smoke_projects_a_from_the_delegation_slot_with_its_client(mode, dlg):
+    cfg = full_config()
+    ids = full_identities(cfg)
+    target = "dev" if mode == "default" else MICROSOFT_TARGET
+    run = reg.compose_env(reg.HARNESSES["delegation-smoke"], mode, target, full_base_env(), ids, cfg)
+    assert run.env["A_BEARER"] == ids[dlg].bearer
+    assert run.env["A_CLIENT_ID"] == "smoke-cli-delegation"
+    del ids[dlg]   # the plain A slot alone never stands in for it
+    with pytest.raises(reg.Blocked) as e:
+        reg.compose_env(reg.HARNESSES["delegation-smoke"], mode, target, full_base_env(), ids, cfg)
+    assert e.value.missing_slots[0] == dlg
+
+
+def test_only_delegation_smoke_projects_a_delegation_slot():
+    for h in reg.HARNESSES.values():
+        for m in h.modes:
+            dlg = [s for s in m.identities.values() if s.endswith(":a-dlg")]
+            if h.name == "delegation-smoke":
+                assert dlg and m.identities["A"] == dlg[0], m.name
+            else:
+                assert not dlg, (h.name, m.name)
+
+
+def test_a_destroyed_a_slot_takes_its_delegation_sibling_with_it(monkeypatch):
+    # Offboarding account A kills every client's chain, so a harness that
+    # destroys plain A destroys a-dlg too.
+    h = reg.HARNESSES["multiuser-smoke"]
+    monkeypatch.setitem(reg.HARNESSES, "multiuser-smoke",
+                        dataclasses.replace(h, token_destructive_prefixes=("A",)))
+    assert reg.token_destructive_slots(reg.HARNESSES["multiuser-smoke"], "default", full_config()) == \
+        ("google:a", "google:a-dlg")
+
+
+def test_login_command_for_the_delegation_slot_names_its_client():
+    cfg = full_config(google_delegation_client="g-dlg")
+    cmd = reg._login_command_for_slot("google:a-dlg", cfg, "https://x.example")
+    assert cmd.startswith('eval "$(bin/mu-smoke-login.py A_DLG --url https://x.example --email-a a@example.com')
+    assert cmd.endswith('--client-id g-dlg)"')
+    ms = reg._login_command_for_slot("microsoft:a-dlg", cfg, "https://ms.example")
+    assert "mu-smoke-login.py A_DLG --provider microsoft" in ms
+    assert ms.endswith('--client-id smoke-cli-delegation)"')
+
+
+@pytest.mark.parametrize("harness,mode,cfg_kw,expected", [
+    ("regression-smoke", "google", {}, ("google:a",)),
+    ("regression-smoke", "google", {"google_primary": "b"}, ("google:b",)),
+    ("multiuser-smoke", "default", {}, ("google:a", "google:b")),
+    ("delegation-smoke", "microsoft", {}, ("microsoft:a-dlg", "microsoft:b", "microsoft:msa")),
+    ("meeting-find-smoke", "default", {}, ("google:a", "google:b", "google:c")),
+])
+def test_mode_slots_resolves_every_projected_slot_in_mode_order(harness, mode, cfg_kw, expected):
+    assert reg.mode_slots(reg.HARNESSES[harness], mode, full_config(**cfg_kw)) == expected
+
+
+def test_delegation_smoke_compose_projects_a_and_b_and_the_provider():
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["delegation-smoke"], "microsoft", MICROSOFT_TARGET,
+                          full_base_env(), full_identities(cfg), cfg)
+    assert run.argv == ("uv", "run", "bin/delegation-smoke.py", "--provider", "microsoft")
+    assert run.env["A_EXPECTED_EMAIL"] == cfg.microsoft["a"]
+    assert run.env["B_EXPECTED_EMAIL"] == cfg.microsoft["b"]
+
+
 def test_token_destructive_slots_empty_for_a_harness_with_no_destructive_prefixes():
     cfg = full_config()
     h = reg.HARNESSES["config-smoke"]
@@ -1687,13 +2089,14 @@ def test_token_destructive_slots_empty_for_a_harness_with_no_destructive_prefixe
 # =============================================================================
 
 
-def test_mode_advisories_prefix_a_missing_identity_blocked_reason():
+def test_mode_advisories_never_prefix_a_missing_identity_blocked_reason():
     cfg = full_config()
     identities = full_identities(cfg)
     del identities["microsoft:c"]
     reason = expect_blocked("meeting-smoke", "microsoft-3-account", MICROSOFT_TARGET, full_base_env(), identities, cfg)
-    assert "needs a work tenant" in reason
-    assert "microsoft:c identity required" in reason
+    # the advisory lives in the drawer; prefixed, it read as the reason
+    assert "needs a work tenant" not in reason
+    assert "microsoft:c not signed in" in reason
 
 
 def test_mode_without_advisories_blocked_reason_is_unprefixed():
@@ -1704,11 +2107,84 @@ def test_mode_without_advisories_blocked_reason_is_unprefixed():
     del identities["google:c"]
     reason = expect_blocked("meeting-smoke", "2-account", "dev", full_base_env(), identities, cfg)
     assert not reason.startswith("needs")
-    assert reason.startswith("google:c identity required")
+    assert reason.startswith("google:c not signed in")
 
 
-if __name__ == "__main__":
-    sys.exit(pytest.main([__file__, "-v"]))
+# =============================================================================
+# The registry's level tuples are the harnesses' own tables (R3): the runner
+# compares a run's parsed labels against them, so a drift would turn every
+# green run SUSPECT (or hide a missing level).
+# =============================================================================
+
+
+def _load_harness(filename: str):
+    name = "reg_table_" + filename.replace("-", "_").removesuffix(".py")
+    spec = importlib.util.spec_from_file_location(name, BIN / filename)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_registry_regression_levels_equal_the_harness_level_table():
+    mod = _load_harness("regression-smoke.py")
+    assert tuple(lv.label for lv in mod.LEVELS) == reg.HARNESSES["regression-smoke"].levels
+
+
+def test_registry_multiuser_levels_equal_the_harness_level_table_and_default_order():
+    mod = _load_harness("multiuser-smoke.py")
+    h = reg.HARNESSES["multiuser-smoke"]
+    assert set(mod.LEVELS) == set(h.levels)
+    assert tuple(mod.parse_args([]).levels.split(",")) == h.levels
+
+
+def test_registry_meeting_mode_levels_equal_the_harness_scenarios():
+    mod = _load_harness("meeting-smoke.py")
+    for m in reg.HARNESSES["meeting-smoke"].modes:
+        accounts = int(m.args[m.args.index("--accounts") + 1])
+        assert m.levels == tuple(mod.SCENARIOS[accounts]), m.name
+
+
+def test_registry_ms_levels_equal_the_harness_level_table():
+    mod = _load_harness("ms-smoke.py")
+    assert tuple(mod._ALL_LEVELS) == reg.HARNESSES["ms-smoke"].levels
+
+
+def test_registry_single_level_harnesses_match_their_level_constant():
+    assert _load_harness("identity-smoke.py").LEVELS == reg.HARNESSES["identity-smoke"].levels
+    assert _load_harness("delegation-smoke.py").LEVELS == reg.HARNESSES["delegation-smoke"].levels
+
+
+def test_regression_check_modes_have_their_own_parser_and_no_levels():
+    h = reg.HARNESSES["regression-smoke"]
+    webhook = reg._find_mode(h, "webhook-check")
+    feed = reg._find_mode(h, "feed-check")
+    assert webhook.parser == "webhook-check" and webhook.levels == ()
+    assert feed.parser == "feed-check" and feed.levels == ()
+    assert webhook.exit_convention == "pass01"
+    assert reg._find_mode(h, "google").parser is None
+
+
+def test_regression_check_modes_never_pass_levels():
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["regression-smoke"], "feed-check", "dev",
+                          full_base_env(), full_identities(cfg), cfg, levels=["1"])
+    assert "--levels" not in run.argv
+
+
+@pytest.mark.parametrize("name", ["NUDGE_OLD_TOKEN", "EDIT_D2_TOKEN"])
+def test_poll_token_vars_are_scrubbed(name):
+    assert reg.is_smoke_var(name)
+
+
+def test_effective_levels_falls_back_to_the_default_for_none_or_empty():
+    h = reg.HARNESSES["ms-smoke"]
+    assert reg.effective_levels(h, "default", None) == h.levels
+    assert reg.effective_levels(h, "default", []) == h.levels
+    assert reg.effective_levels(h, "default", ["2"]) == ("2",)
+    cfg_h = reg.HARNESSES["config-smoke"]
+    assert reg.effective_levels(cfg_h, "default", ["C1"]) == ()
 
 
 # =============================================================================
@@ -1742,5 +2218,507 @@ def test_every_harness_runs_on_the_microsoft_target_and_carries_a_microsoft_mode
     microsoft — the list of dev-only harnesses this test used to pin is
     empty."""
     for name, h in reg.HARNESSES.items():
-        assert any(MICROSOFT_TARGET in m.targets for m in h.modes), name
         assert any(m.provider == "microsoft" for m in h.modes), name
+        if not any(_runs_live(m) for m in h.modes):
+            continue  # a local-only scenario: the local stack hosts both providers
+        assert any(MICROSOFT_TARGET in m.targets for m in h.modes), name
+
+
+def _runs_live(mode) -> bool:
+    """Whether a mode runs on any deployed (non-local) target."""
+    return any(not reg.is_local(t) for t in mode.targets)
+
+
+def test_local_only_modes_compose_only_on_local():
+    cfg = full_config()
+    local_only = [(h, m) for h in reg.HARNESSES.values() for m in h.modes if m.targets and not _runs_live(m)]
+    assert local_only, "no local-only mode registered"
+    for h, m in local_only:
+        run = reg.compose_env(h, m.name, reg.LOCAL_TARGET, full_base_env(), full_identities(cfg), cfg)
+        assert reg.LOCAL_SMOKE_SCRIPT in " ".join(run.argv), (h.name, m.name, run.argv)
+        for live in (t for t in reg.TARGETS if not reg.is_local(t)):
+            with pytest.raises(reg.Blocked):
+                reg.compose_env(h, m.name, live, full_base_env(), full_identities(cfg), cfg)
+
+
+# =============================================================================
+# The MSA slot (2026-11-03): delegation-smoke's Microsoft mode takes its
+# personal Microsoft account from microsoft:msa ([microsoft].msa in
+# config.toml), projected as MS_MSA_* — the family mu-smoke-login prints, so
+# a direct run reads the same names. C_* is no longer part of the mode.
+# =============================================================================
+
+
+def test_project_identity_ms_msa_prefix():
+    dt = datetime(2026, 8, 1, 10, 0, 0, tzinfo=timezone.utc)
+    tokens = FakeTokens(slot="microsoft:msa", bearer="bM", refresh="rM", email="me@outlook.example",
+                        client_id="other-cli", minted_at=dt)
+    assert reg.project_identity("MS_MSA", tokens) == {
+        "MS_MSA_BEARER": "bM", "MS_MSA_REFRESH": "rM", "MS_MSA_EXPECTED_EMAIL": "me@outlook.example",
+        "MS_MSA_CLIENT_ID": "other-cli", "MS_MSA_MINTED_AT": dt.isoformat(),
+    }
+
+
+def test_delegation_microsoft_mode_projects_the_msa_and_no_c():
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["delegation-smoke"], "microsoft", MICROSOFT_TARGET,
+                          full_base_env(C_BEARER="stale-c", MS_MSA_BEARER="stale-msa"),
+                          full_identities(cfg), cfg)
+    assert run.env["MS_MSA_BEARER"] == "bearMSA_P"
+    assert run.env["MS_MSA_EXPECTED_EMAIL"] == "me@outlook.example"
+    assert "C_BEARER" not in run.env
+
+
+def test_delegation_microsoft_mode_advisories_drop_the_run_it_directly_claim():
+    mode = next(m for m in reg.HARNESSES["delegation-smoke"].modes if m.name == "microsoft")
+    text = " ".join(mode.advisories)
+    assert "directly" not in text and "no MSA slot" not in text and "C_*" not in text
+    assert "one business tenant" in text and "DELEGATION_ENABLED" in text
+    # The harness makes A B's delegate through Graph itself: nobody sets up
+    # or accepts an Outlook delegate beforehand.
+    assert "Graph" in text and "accepted" not in text and "B having added" not in text
+
+
+def test_delegation_microsoft_mode_without_msa_in_config_blocks_plainly():
+    cfg = full_config(microsoft_msa="")
+    identities = full_identities(cfg)
+    del identities["microsoft:msa"]
+    reason = expect_blocked("delegation-smoke", "microsoft", MICROSOFT_TARGET, full_base_env(), identities, cfg)
+    assert "config.toml" in reason and "[microsoft]" in reason and 'msa = "' in reason
+    assert "personal Microsoft account" in reason
+
+
+def test_delegation_microsoft_mode_without_msa_in_config_blocks_even_with_msa_tokens():
+    # An env-only MSA (MS_MSA_EXPECTED_EMAIL, nothing in config) is not
+    # enough: config is the WRONG_ACCOUNT anchor, so the runner says so.
+    cfg = full_config(microsoft_msa="")
+    reason = expect_blocked("delegation-smoke", "microsoft", MICROSOFT_TARGET, full_base_env(),
+                            full_identities(full_config()), cfg)
+    assert "[microsoft]" in reason and "msa" in reason
+
+
+def test_delegation_microsoft_mode_with_msa_configured_but_not_minted_names_the_login():
+    cfg = full_config()
+    identities = full_identities(cfg)
+    del identities["microsoft:msa"]
+    reason = expect_blocked("delegation-smoke", "microsoft", MICROSOFT_TARGET, full_base_env(), identities, cfg)
+    assert "microsoft:msa not signed in" in reason
+    assert "bin/mu-smoke-login.py MSA --provider microsoft" in reason
+    assert "--email-msa me@outlook.example" in reason
+
+
+def test_delegation_microsoft_mode_msa_is_not_token_destroyed():
+    h = reg.HARNESSES["delegation-smoke"]
+    assert reg.token_destructive_slots(h, "microsoft", full_config()) == (
+        "microsoft:a-dlg", "microsoft:a", "microsoft:b")
+
+
+def _poll_step_labels(path: Path) -> set[str]:
+    """Every step label bin/poll-smoke.py can print: the string literal a
+    `state.ok/fail/skip("LABEL", ...)` call names, or the one a helper takes
+    right after `state` (`_check_mail(state, "P3-mail", ...)`). soft_note
+    lines (P1 NOTE) are not steps."""
+    import ast
+    labels: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if not isinstance(node, ast.Call):
+            continue
+        fn, args = node.func, node.args
+        if (isinstance(fn, ast.Attribute) and fn.attr in ("ok", "fail", "skip")
+                and isinstance(fn.value, ast.Name) and fn.value.id == "state"):
+            if args and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+                labels.add(args[0].value)
+        elif (len(args) >= 2 and isinstance(args[0], ast.Name) and args[0].id == "state"
+              and isinstance(args[1], ast.Constant) and isinstance(args[1].value, str)):
+            labels.add(args[1].value)
+    return labels
+
+
+def test_registry_poll_labels_equal_the_harness_step_labels():
+    # _POLL_LABELS is the runner's known-label table for poll-smoke (an
+    # unknown label turns a run SUSPECT): a renamed, added or removed step
+    # must fail here, offline, not on the next live run.
+    assert set(reg._POLL_LABELS) == _poll_step_labels(BIN / "poll-smoke.py")
+    assert len(reg._POLL_LABELS) == len(set(reg._POLL_LABELS))
+
+
+def test_split_token_destructive_empty_selection_is_the_default_set():
+    # compose_env drops an empty --levels and the harness runs its default
+    # (the rebind / ladder), so an empty selection is token-destructive too.
+    assert reg.split_token_destructive(reg.HARNESSES["identity-smoke"], "default", ()) == ((), ("rebind",))
+    assert reg.split_token_destructive(reg.HARNESSES["delegation-smoke"], "default", []) == ((), ("ladder",))
+    safe, destructive = reg.split_token_destructive(reg.HARNESSES["multiuser-smoke"], "default", ())
+    assert destructive == ("7",) and "1" in safe
+
+
+def test_compose_env_passes_the_forced_cron_port_through_but_scrubs_other_smoke_vars():
+    # SMOKE_WRANGLER_DEV_PORT is machine config (8787 permanently taken by a
+    # local proxy), not leftover campaign state: booking decline's D7 forced
+    # cron needs it. Every other SMOKE_* var is still scrubbed.
+    cfg = full_config()
+    base = full_base_env(SMOKE_WRANGLER_DEV_PORT="8899", SMOKE_PROVIDER="microsoft")
+    run = reg.compose_env(reg.HARNESSES["booking-smoke"], "decline", "dev", base, full_identities(cfg), cfg)
+    assert run.env["SMOKE_WRANGLER_DEV_PORT"] == "8899"
+    assert "SMOKE_PROVIDER" not in run.env
+
+
+def test_compose_env_passes_the_record_dir_through_to_a_live_target_only():
+    # SMOKE_RECORD_DIR (the provider-traffic recorder) is machine config the
+    # runner must not scrub on a live target; locally a recording of the fake
+    # is refused, so the local target drops it.
+    cfg = full_config()
+    base = full_base_env(SMOKE_RECORD_DIR="/var/tmp/captures")
+    live = reg.compose_env(reg.HARNESSES["booking-smoke"], "decline", "dev", base, full_identities(cfg), cfg)
+    assert live.env["SMOKE_RECORD_DIR"] == "/var/tmp/captures"
+    local_h, local_m = next((h, m) for h in reg.HARNESSES.values() for m in h.modes
+                            if reg.LOCAL_TARGET in m.targets)
+    local = reg.compose_env(local_h, local_m.name, reg.LOCAL_TARGET, base, full_identities(cfg), cfg)
+    assert "SMOKE_RECORD_DIR" not in local.env
+
+
+def test_compose_env_does_not_invent_the_forced_cron_port():
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["booking-smoke"], "decline", "dev", full_base_env(),
+                          full_identities(cfg), cfg)
+    assert "SMOKE_WRANGLER_DEV_PORT" not in run.env
+
+
+
+
+def test_meeting_find_smoke_microsoft_fanout_mode_is_ms_only_and_runs_s7():
+    cfg = full_config()
+    h = reg.HARNESSES["meeting-find-smoke"]
+    fan = next(m for m in h.modes if m.name == "microsoft-fanout")
+    assert fan.targets == (MICROSOFT_TARGET,)
+    assert fan.provider == "microsoft"
+    assert fan.identities == {"A": "microsoft:a", "B": "microsoft:b", "C": "microsoft:c"}
+    assert any('MEETING_FIND_FANOUT="true"' in a for a in fan.advisories)
+    run = reg.compose_env(h, "microsoft-fanout", MICROSOFT_TARGET,
+                          full_base_env(C_EMAIL="c@example.com"), full_identities(cfg), cfg)
+    assert "--fanout" in run.argv
+    assert run.env["C_EMAIL"] == cfg.microsoft["c"]
+    # C is offboarded at S1 here too, so the runner offers its re-mint
+    assert reg.token_destructive_slots(h, "microsoft-fanout", cfg) != ()
+
+
+# -- delegation-smoke's M.UPN from config (2026-11-10) -------------------------
+
+def _dlg_ms(env_extra=None, **cfg_overrides):
+    cfg = full_config(**cfg_overrides)
+    env = full_base_env(**(env_extra or {}))
+    return reg.compose_env(reg.HARNESSES["delegation-smoke"], "microsoft", MICROSOFT_TARGET,
+                           env, full_identities(cfg), cfg)
+
+
+def test_delegation_microsoft_projects_b_upn_from_config():
+    run = _dlg_ms(microsoft_b_upn="bob.upn@x.example")
+    assert run.env["DELEGATION_SMOKE_B_UPN"] == "bob.upn@x.example"
+    assert "DELEGATION_SMOKE_SKIP_UPN" not in run.env
+
+
+def test_delegation_microsoft_without_a_b_upn_skips_m_upn_itself():
+    run = _dlg_ms()
+    assert run.env["DELEGATION_SMOKE_SKIP_UPN"] == "1"
+    assert "DELEGATION_SMOKE_B_UPN" not in run.env
+
+
+def test_delegation_microsoft_shell_b_upn_still_wins():
+    run = _dlg_ms({"DELEGATION_SMOKE_B_UPN": "shell.upn@x.example"}, microsoft_b_upn="cfg.upn@x.example")
+    assert run.env["DELEGATION_SMOKE_B_UPN"] == "shell.upn@x.example"
+    assert "DELEGATION_SMOKE_SKIP_UPN" not in run.env
+
+
+def test_delegation_google_gets_no_upn_vars():
+    cfg = full_config(microsoft_b_upn="bob.upn@x.example")
+    run = reg.compose_env(reg.HARNESSES["delegation-smoke"], "default", "dev",
+                          full_base_env(), full_identities(cfg), cfg)
+    assert "DELEGATION_SMOKE_B_UPN" not in run.env
+    assert "DELEGATION_SMOKE_SKIP_UPN" not in run.env
+
+
+# -- Blocked names every missing identity, so the runner can offer them ---------
+
+def test_blocked_on_missing_identities_lists_every_missing_slot_in_mode_order():
+    cfg = full_config()
+    ids = full_identities(cfg)
+    del ids["microsoft:b"], ids["microsoft:msa"]
+    with pytest.raises(reg.Blocked) as e:
+        reg.compose_env(reg.HARNESSES["delegation-smoke"], "microsoft", MICROSOFT_TARGET,
+                        full_base_env(), ids, cfg)
+    assert e.value.missing_slots == ("microsoft:b", "microsoft:msa")
+    assert "microsoft:b" in e.value.reason and "microsoft:msa" in e.value.reason
+
+
+def test_other_blocked_reasons_have_no_missing_slots():
+    cfg = full_config()
+    env = full_base_env()
+    del env["CLOUDFLARE_API_TOKEN"]
+    with pytest.raises(reg.Blocked) as e:
+        reg.compose_env(reg.HARNESSES["delegation-smoke"], "microsoft", MICROSOFT_TARGET,
+                        env, full_identities(cfg), cfg)
+    assert e.value.missing_slots == ()
+
+
+
+# =============================================================================
+# "Run with args…" (custom run): harness_args, the retarget guard, levels
+# derived from the args actually passed, and the per-harness debug presets.
+# =============================================================================
+
+
+@pytest.mark.parametrize("harness_name,mode,levels,extra", [
+    ("regression-smoke", "microsoft", ("3", "4"), ()),
+    ("regression-smoke", "google", None, ()),
+    ("multiuser-smoke", "default", ("1", "7"), ()),
+    ("meeting-smoke", "3-account", ("M1",), ()),
+    ("booking-smoke", "base", None, ()),
+    ("reset-smoke-env", "google", None, ("--dry-run",)),
+    ("config-smoke", "default", None, ()),
+])
+def test_harness_args_is_compose_env_argv_after_the_script(harness_name, mode, levels, extra):
+    """The prefill is exactly what a normal run would pass: compose_env's
+    argv minus the fixed `uv run <script>` prefix."""
+    cfg = full_config()
+    harness = reg.HARNESSES[harness_name]
+    target = harness.modes[[m.name for m in harness.modes].index(mode)].targets[0]
+    composed = reg.compose_env(harness, mode, target, full_base_env(), full_identities(cfg), cfg,
+                               levels=levels, extra_args=extra)
+    assert composed.argv[:3] == ("uv", "run", harness.script)
+    assert reg.harness_args(harness, mode, levels, extra) == composed.argv[3:]
+
+
+def test_harness_args_example_from_the_brief():
+    harness = reg.HARNESSES["regression-smoke"]
+    assert reg.harness_args(harness, "microsoft", ("3", "4")) == ("--provider", "microsoft", "--levels", "3,4")
+
+
+def test_custom_argv_keeps_the_rows_executable():
+    harness = reg.HARNESSES["regression-smoke"]
+    assert reg.custom_argv(harness, ["--levels", "8", "--keep-artifacts"]) == (
+        "uv", "run", "bin/regression-smoke.py", "--levels", "8", "--keep-artifacts")
+
+
+@pytest.mark.parametrize("args,expected", [
+    (["--provider", "google", "--levels", "3,4"], ("3", "4")),
+    (["--levels=5.1,5.2"], ("5.1", "5.2")),
+    (["--levels", "1", "--levels", "8"], ("8",)),       # argparse: the last one wins
+    (["--lev", "2"], ("2",)),                           # argparse prefix abbreviation
+    (["--provider", "google"], None),                   # absent: the harness default
+    (["--levels", " 1 , ,2 "], ("1", "2")),
+])
+def test_levels_from_args(args, expected):
+    assert reg.levels_from_args(reg.HARNESSES["regression-smoke"], "google", args) == expected
+
+
+def test_levels_from_args_none_for_a_harness_without_levels():
+    assert reg.levels_from_args(reg.HARNESSES["config-smoke"], "default", ["--levels", "1"]) is None
+
+
+def test_levels_from_args_reads_mode_level_harnesses():
+    """meeting-smoke keeps its levels on the modes, not the harness."""
+    harness = reg.HARNESSES["meeting-smoke"]
+    assert reg.levels_from_args(harness, "2-account", ["--accounts", "2", "--levels", "2A"]) == ("2A",)
+
+
+@pytest.mark.parametrize("harness_name,mode,args", [
+    ("booking-smoke", "base", ["--mode", "decline", "--provider", "google"]),
+    ("booking-smoke", "base", ["--mode=decline", "--provider", "google"]),
+    ("booking-smoke", "base", ["--mo", "decline", "--provider", "google"]),
+    ("booking-smoke", "base", ["--provider", "google"]),                  # --mode dropped
+    ("meeting-smoke", "2-account", ["--accounts", "3", "--provider", "google"]),
+    ("meeting-smoke", "2-account", ["--provider", "google"]),              # --accounts dropped
+    ("meeting-find-smoke", "default", ["--provider", "google", "--fanout"]),
+    ("meeting-find-smoke", "fanout", ["--provider", "google"]),            # --fanout dropped
+    ("engine-smoke", "auto", ["--phase", "fanout"]),
+    ("regression-smoke", "google", ["--provider", "google", "--webhook-check"]),
+    ("regression-smoke", "webhook-check", ["--provider", "google", "--feed-check"]),
+])
+def test_custom_args_problem_refuses_a_mode_switch(harness_name, mode, args):
+    reason = _problem(harness_name, mode, "dev", args)
+    assert reason is not None and "mode" in reason
+
+
+@pytest.mark.parametrize("harness_name,mode", [
+    ("booking-smoke", "base"), ("booking-smoke", "decline"), ("meeting-smoke", "2-account"),
+    ("meeting-smoke", "3-account"), ("meeting-find-smoke", "fanout"), ("engine-smoke", "fanout"),
+    ("engine-smoke", "auto"), ("regression-smoke", "webhook-check"), ("regression-smoke", "feed-check"),
+])
+def test_custom_args_problem_accepts_each_modes_own_prefill(harness_name, mode):
+    harness = reg.HARNESSES[harness_name]
+    args = list(reg.harness_args(harness, mode)) + ["--dry-run"]
+    assert _problem(harness_name, mode, "dev", args) is None
+
+
+def _problem(harness_name, mode, target, args):
+    return reg.custom_args_problem(reg.HARNESSES[harness_name], mode, target, args)
+
+
+def test_custom_args_problem_accepts_the_prefill():
+    harness = reg.HARNESSES["regression-smoke"]
+    args = list(reg.harness_args(harness, "microsoft", ("3", "4")))
+    assert _problem("regression-smoke", "microsoft", MICROSOFT_TARGET, args) is None
+
+
+@pytest.mark.parametrize("args", [
+    ["--provider", "microsoft"],
+    ["--provider=microsoft"],
+    ["--prov", "microsoft"],
+    ["--p", "microsoft"],                       # argparse accepts any unique prefix
+    ["--provider", "google", "--provider", "microsoft"],
+])
+def test_custom_args_problem_refuses_the_other_provider(args):
+    reason = _problem("regression-smoke", "google", "dev", args)
+    assert reason is not None and "--provider" in reason and "google" in reason
+
+
+def test_custom_args_problem_refuses_dropping_provider_off_a_microsoft_mode():
+    """--provider absent means the harness's own default (google): dropping it
+    from a Microsoft mode retargets the provider by omission."""
+    reason = _problem("multiuser-smoke", "microsoft", MICROSOFT_TARGET, ["--levels", "1"])
+    assert reason is not None and "microsoft" in reason
+
+
+def test_custom_args_problem_allows_no_provider_for_harnesses_without_the_flag():
+    assert _problem("config-smoke", "microsoft", MICROSOFT_TARGET, []) is None
+    assert _problem("engine-smoke", "auto", "dev", ["--no-tail"]) is None
+
+
+def test_custom_args_problem_refuses_a_missing_value():
+    reason = _problem("regression-smoke", "google", "dev", ["--provider"])
+    assert reason is not None and "value" in reason
+
+
+@pytest.mark.parametrize("harness_name,mode", [
+    ("booking-smoke", "base"), ("engine-smoke", "auto"), ("meeting-find-smoke", "default"),
+])
+def test_custom_args_problem_refuses_another_wrangler_env(harness_name, mode):
+    own = list(reg.harness_args(reg.HARNESSES[harness_name], mode))   # e.g. booking's --mode base
+    assert _problem(harness_name, mode, "dev", own + ["--wrangler-env", "dev"]) is None
+    args = own + ["--wrangler-env=prod"]
+    reason = _problem(harness_name, mode, "dev", args)
+    assert reason is not None and "--wrangler-env" in reason and "dev" in reason
+
+
+def test_custom_args_problem_refuses_another_url():
+    url = reg.TARGETS[MICROSOFT_TARGET].scheduler_url
+    assert _problem("ms-smoke", "default", MICROSOFT_TARGET, ["--url", url]) is None
+    assert _problem("ms-smoke", "default", MICROSOFT_TARGET, ["--url", url + "/"]) is None
+    reason = _problem("ms-smoke", "default", MICROSOFT_TARGET, ["--url", "https://elsewhere.example"])
+    assert reason is not None and "--url" in reason
+
+
+def test_every_preset_names_a_flag_its_harness_parses():
+    """Presets never invent flags: each one is a real argparse option of the
+    harness script (checked against the script source)."""
+    root = BIN.parent
+    for harness in reg.HARNESSES.values():
+        src = (root / harness.script).read_text(encoding="utf-8")
+        for preset in harness.presets:
+            pattern = r"add_argument\(\s*" + re.escape(f'"{preset.flag}"')
+            assert re.search(pattern, src), f"{harness.name}: {preset.flag} is not an option of {harness.script}"
+
+
+def test_delegation_offers_no_dry_run_preset():
+    """delegation-smoke is interactive: its --dry-run ladder prints to the
+    terminal and vanishes when the TUI resumes, with no summary file."""
+    assert "--dry-run" not in {p.flag for p in reg.HARNESSES["delegation-smoke"].presets}
+
+
+def test_regression_smoke_presets_cover_the_debug_flags():
+    flags = {p.flag for p in reg.HARNESSES["regression-smoke"].presets}
+    assert {"--keep-artifacts", "--levels", "--starting-monday"} <= flags
+
+
+def test_apply_preset_appends_a_boolean_flag_once():
+    keep = next(p for p in reg.HARNESSES["regression-smoke"].presets if p.flag == "--keep-artifacts")
+    once = reg.apply_preset(["--provider", "google"], keep, today=date(2026, 11, 17))
+    assert once == ["--provider", "google", "--keep-artifacts"]
+    assert reg.apply_preset(once, keep, today=date(2026, 11, 17)) == once
+
+
+def test_apply_preset_replaces_a_valued_flag():
+    lv = next(p for p in reg.HARNESSES["regression-smoke"].presets if p.flag == "--levels")
+    out = reg.apply_preset(["--provider", "google", "--levels", "3,4", "--levels=5.1"], lv, today=date(2026, 11, 17))
+    assert out == ["--provider", "google", "--levels", lv.value]
+
+
+def test_apply_preset_fills_next_monday():
+    sm = next(p for p in reg.HARNESSES["regression-smoke"].presets if p.flag == "--starting-monday")
+    # 2026-11-17 is a Tuesday: the next Monday is 2026-11-23; a Monday gives the one after.
+    assert reg.apply_preset([], sm, today=date(2026, 11, 17)) == ["--starting-monday", "2026-11-23"]
+    assert reg.apply_preset([], sm, today=date(2026, 11, 23)) == ["--starting-monday", "2026-11-30"]
+
+
+def test_reports_partial_reads_the_dash_partial_terminals_only():
+    """bin/local-smoke.py records an exit-0 run that printed a partial
+    terminal as `partial`, through this, not a copy of the grammar."""
+    assert reg.reports_partial("A2 PASS — x\nA3 SKIP — y\nno failures; 2 step(s) SKIPPED\n")
+    assert reg.reports_partial("PARTIAL PASS (log checks skipped)\n")
+    assert not reg.reports_partial("B1 PASS — x\nALL PASS\n")
+    assert not reg.reports_partial("")
+
+
+def test_skipped_steps_names_the_steps_a_partial_run_skipped():
+    """bin/local-smoke.py matches these against a suite's `expect_partial`.
+    SETUP's local Turnstile SKIP is the harness's setup report, not a step
+    (booking-smoke's own `N step(s) SKIPPED` doesn't count it); an indented
+    cleanup line is no step either."""
+    text = ("SETUP SKIP — TURNSTILE_SECRET swap (local target)\n"
+            "A2 PASS — x\nA3 SKIP — y\nA4 SKIP — y\nno failures; 2 step(s) SKIPPED\n"
+            "CLEANUP:\n  - TURNSTILE_SECRET SKIP — not restored\n")
+    assert reg.skipped_steps(text) == ("A3", "A4")
+    assert reg.skipped_steps("B1 PASS — x\nALL PASS\n") == ()
+
+
+def test_partial_skip_count_reads_the_terminals_number():
+    assert reg.partial_skip_count("A3 SKIP — y\nno failures; 2 step(s) SKIPPED\n") == 2
+    assert reg.partial_skip_count("PARTIAL PASS (log checks skipped)\n") is None
+    assert reg.partial_skip_count("ALL PASS\n") is None
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))
+
+
+# meeting-smoke 2B on Microsoft uses an address outside the tenant as its
+# unreadable attendee (no sharing toggle): the runner passes [microsoft].attendee.
+
+def test_meeting_smoke_microsoft_2b_gets_the_outside_attendee():
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["meeting-smoke"], "microsoft-2-account", MICROSOFT_TARGET,
+                          full_base_env(), full_identities(cfg), cfg)
+    assert run.env["MS2_ATTENDEE_EMAIL"] == cfg.microsoft_attendee
+
+
+def test_meeting_smoke_microsoft_without_2b_needs_no_outside_attendee():
+    cfg = full_config(microsoft_attendee="")
+    run = reg.compose_env(reg.HARNESSES["meeting-smoke"], "microsoft-2-account", MICROSOFT_TARGET,
+                          full_base_env(), full_identities(cfg), cfg, levels=["2C"])
+    assert "MS2_ATTENDEE_EMAIL" not in run.env
+
+
+def test_meeting_smoke_google_never_gets_the_outside_attendee():
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["meeting-smoke"], "2-account", "dev",
+                          full_base_env(), full_identities(cfg), cfg)
+    assert "MS2_ATTENDEE_EMAIL" not in run.env
+
+
+def test_blocked_meeting_smoke_microsoft_2b_without_outside_attendee():
+    cfg = full_config(microsoft_attendee="")
+    reason = expect_blocked("meeting-smoke", "microsoft-2-account", MICROSOFT_TARGET,
+                            full_base_env(), full_identities(cfg), cfg)
+    assert "MS2_ATTENDEE_EMAIL" in reason and "2B" in reason
+
+
+def test_meeting_smoke_microsoft_3_account_gets_the_outside_attendee():
+    cfg = full_config()
+    run = reg.compose_env(reg.HARNESSES["meeting-smoke"], "microsoft-3-account", MICROSOFT_TARGET,
+                          full_base_env(), full_identities(cfg), cfg)
+    assert run.env["MS2_ATTENDEE_EMAIL"] == cfg.microsoft_attendee
+
+
+def test_meeting_smoke_microsoft_m1_alone_needs_no_outside_attendee():
+    cfg = full_config(microsoft_attendee="")
+    run = reg.compose_env(reg.HARNESSES["meeting-smoke"], "microsoft-3-account", MICROSOFT_TARGET,
+                          full_base_env(), full_identities(cfg), cfg, levels=["M1"])
+    assert "MS2_ATTENDEE_EMAIL" not in run.env

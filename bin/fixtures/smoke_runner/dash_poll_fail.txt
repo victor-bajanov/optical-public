@@ -1,16 +1,19 @@
-P1 PASS — poll poll_abc123 created
-P2 PASS — both invitees registered, unresponded (email CONTENT not verified — see KNOWN GAP)
-P3 FAIL — aggregate missing freeWho/ifNeededWho (decision D3/M3 contract): None
-P4 PASS — invitee B painted the same cells ['2026-09-03T09:00'] (overlapping)
+P1 PASS — ok
+P2 PASS — ok
+P3 PASS — ok
+P3-mail PASS — mail checked: 1 message, subject and body as expected
+P4 FAIL — aggregate missing freeWho/ifNeededWho: None
 
 CLEANUP — cleaned:
-  - 1 poll row(s) + cascaded poll_invitees/poll_responses/bookings wiped from D1
+  - calendar event evt_555 deleted
+  - 7 poll row(s) + cascaded poll_invitees/poll_responses/bookings wiped from D1 (re-read: 0 left)
 CLEANUP — NOT cleaned:
 
 === SUMMARY ===
-PASS  P1  poll poll_abc123 created
-PASS  P2  both invitees registered, unresponded (email CONTENT not verified — see KNOWN GAP)
-FAIL  P3  aggregate missing freeWho/ifNeededWho (decision D3/M3 contract): None
-PASS  P4  invitee B painted the same cells ['2026-09-03T09:00'] (overlapping)
+PASS  P1  ok
+PASS  P2  ok
+PASS  P3  ok
+PASS  P3-mail  mail checked: 1 message, subject and body as expected
+FAIL  P4  aggregate missing freeWho/ifNeededWho: None
 
 1 step(s) FAILED

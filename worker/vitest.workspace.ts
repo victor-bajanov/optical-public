@@ -12,6 +12,7 @@ export default [
         "test/planning/solver-contract.test.ts",
         "test/planning/resolve-window-shed-log.test.ts",
         "test/engine/**",
+        "test/local-fake/**",
       ],
       poolOptions: {
         workers: {
@@ -76,15 +77,23 @@ export default [
           },
         },
       },
-      setupFiles: ["./test/setup.ts"],
+      // fetch-guard-setup first: every project fails closed on an unstubbed
+      // outbound fetch (test/fetch-guard.ts).
+      setupFiles: ["./test/fetch-guard-setup.ts", "./test/setup.ts"],
     },
   }),
   // Node-environment project for solver contract tests and log contracts
   defineProject({
     test: {
       name: "contract",
-      include: ["test/planning/solver-contract.test.ts", "test/planning/resolve-window-shed-log.test.ts"],
+      // test/fetch-guard/ runs in every project: it proves each one is guarded.
+      include: [
+        "test/planning/solver-contract.test.ts",
+        "test/planning/resolve-window-shed-log.test.ts",
+        "test/fetch-guard/**/*.test.ts",
+      ],
       environment: "node",
+      setupFiles: ["./test/fetch-guard-setup.ts"],
     },
   }),
   // Node-environment project for the engine unit suite. The engine is pure
@@ -97,10 +106,28 @@ export default [
   defineProject({
     test: {
       name: "engine",
-      include: ["test/engine/**/*.test.ts"],
+      include: ["test/engine/**/*.test.ts", "test/fetch-guard/**/*.test.ts"],
       environment: "node",
+      setupFiles: ["./test/fetch-guard-setup.ts"],
       // Heavy solves legitimately run for tens of seconds on CI hardware.
       testTimeout: 120_000,
+    },
+  }),
+  // Node-environment project for the provider contract tests (cards PG and
+  // PM, internal design notes "Fidelity strategy" item 1):
+  // the real provider classes driven against the calendar-mocks fake
+  // in-process. The fake is a Node package that ships TypeScript source, so
+  // it runs here, never in the workers pool above, inlined explicitly
+  // through Vite's transform (Node itself won't strip types under
+  // node_modules).
+  // scripts/ci-test.sh runs it as its own batch (test/local-fake/).
+  defineProject({
+    test: {
+      name: "local-fake",
+      include: ["test/local-fake/**/*.test.ts", "test/fetch-guard/**/*.test.ts"],
+      environment: "node",
+      setupFiles: ["./test/fetch-guard-setup.ts"],
+      server: { deps: { inline: ["calendar-mocks"] } },
     },
   }),
 ];

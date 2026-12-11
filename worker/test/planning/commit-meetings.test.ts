@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { commitPlan } from "../../src/planning/commit";
 import { MockCalendarProvider } from "../../src/providers/mock-calendar-provider";
@@ -210,6 +210,96 @@ describe("commit meeting move", () => {
     // No updateEvent call since the time did not change.
     expect(cal.lastUpdate).toBeUndefined();
     expect(cal.getCreated()).toHaveLength(0);
+  });
+
+  it("does not patch when the meeting stays at its current time, even when the plan's end differs from the live end", async () => {
+    // SR-04: the plan's end is the length the resolve saw; the calendar's is the
+    // truth. An unmoved start means no update and no attendee notification,
+    // whichever way the lengths disagree.
+    for (const [eventId, proposedEnd] of [["evt-len-long", "2026-05-20T06:00:00.000Z"], ["evt-len-short", "2026-05-20T03:15:00.000Z"]] as const) {
+      const { planHash, meetingTaskId, ownerSubject } = await seedMeetingMovePlan(env.DB, {
+        eventId,
+        liveStart: "2026-05-20T03:00:00.000Z", liveEnd: "2026-05-20T03:30:00.000Z",
+        proposedStart: "2026-05-20T03:00:00.000Z", proposedEnd,
+      });
+      const cal = new MockCalendarProvider({
+        events: [{ id: eventId, summary: "1:1", start: "2026-05-20T03:00:00.000Z", end: "2026-05-20T03:30:00.000Z", extendedProperties: {} }],
+      });
+      const res = await commitPlan(env.DB, cal, planHash, ownerSubject);
+      expect(res.status, eventId).toBe(200);
+      expect(cal.lastUpdate, eventId).toBeUndefined();
+      expect((await cal.getEvent(eventId))!.end, eventId).toBe("2026-05-20T03:30:00.000Z");
+      const row = await env.DB.prepare("SELECT last_committed_move_at FROM tasks WHERE id = ?").bind(meetingTaskId).first<{ last_committed_move_at: string | null }>();
+      expect(row?.last_committed_move_at, eventId).toBeNull();
+    }
+  });
+
+  it("a moved meeting keeps its live length, whatever the plan's end says (SR-04)", async () => {
+    const { planHash, meetingTaskId, ownerSubject } = await seedMeetingMovePlan(env.DB, {
+      eventId: "evt-len-move",
+      liveStart: "2026-05-20T03:00:00.000Z", liveEnd: "2026-05-20T03:45:00.000Z",
+      proposedStart: "2026-05-20T05:00:00.000Z", proposedEnd: "2026-05-20T08:00:00.000Z",
+    });
+    const cal = new MockCalendarProvider({
+      events: [{ id: "evt-len-move", summary: "1:1", start: "2026-05-20T03:00:00.000Z", end: "2026-05-20T03:45:00.000Z", extendedProperties: {} }],
+    });
+    const info = vi.spyOn(console, "info");
+    try {
+      const res = await commitPlan(env.DB, cal, planHash, ownerSubject);
+      expect(res.status).toBe(200);
+      expect(cal.lastUpdate).toEqual({
+        eventId: "evt-len-move",
+        changes: { start: "2026-05-20T05:00:00.000Z", end: "2026-05-20T05:45:00.000Z" },
+        opts: { notifyAttendees: true },
+      });
+      const kept = info.mock.calls.filter((c) => c[0] === "commit_meeting_length_kept");
+      expect(kept).toEqual([["commit_meeting_length_kept", { taskId: meetingTaskId, planned_minutes: 180, live_minutes: 45 }]]);
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it("a moved meeting whose live length can't be read is not moved (fail closed), and the commit still succeeds", async () => {
+    const { planHash, ownerSubject } = await seedMeetingMovePlan(env.DB, {
+      eventId: "evt-len-unreadable",
+      liveStart: "2026-05-20T03:00:00.000Z", liveEnd: "",
+      proposedStart: "2026-05-20T05:00:00.000Z", proposedEnd: "2026-05-20T05:30:00.000Z",
+    });
+    const cal = new MockCalendarProvider({
+      events: [{ id: "evt-len-unreadable", summary: "1:1", start: "2026-05-20T03:00:00.000Z", end: "2026-05-20T03:30:00.000Z", extendedProperties: {} }],
+    });
+    // A provider read whose end doesn't parse (the mock's own window filter would drop it).
+    vi.spyOn(cal, "fetchEventsInWindow").mockResolvedValue({
+      events: [{ id: "evt-len-unreadable", summary: "1:1", start: "2026-05-20T03:00:00.000Z", end: "", extendedProperties: {} }],
+      nextSyncToken: "",
+    });
+    const warn = vi.spyOn(console, "warn");
+    try {
+      const res = await commitPlan(env.DB, cal, planHash, ownerSubject);
+      expect(res.status).toBe(200);
+      expect(cal.lastUpdate).toBeUndefined();
+      const skipped = warn.mock.calls.filter((c) => c[0] === "commit_meeting_length_unreadable");
+      expect(skipped).toHaveLength(1);
+      const row = await env.DB.prepare("SELECT last_committed_move_at FROM tasks WHERE id = 'task-evt-len-unreadable'").first<{ last_committed_move_at: string | null }>();
+      expect(row?.last_committed_move_at).toBeNull();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("a moved zero-length meeting keeps its zero length", async () => {
+    const { planHash, ownerSubject } = await seedMeetingMovePlan(env.DB, {
+      eventId: "evt-len-zero",
+      liveStart: "2026-05-20T03:00:00.000Z", liveEnd: "2026-05-20T03:00:00.000Z",
+      proposedStart: "2026-05-20T05:00:00.000Z", proposedEnd: "2026-05-20T05:15:00.000Z",
+    });
+    const cal = new MockCalendarProvider({
+      events: [{ id: "evt-len-zero", summary: "1:1", start: "2026-05-20T03:00:00.000Z", end: "2026-05-20T03:00:00.000Z", extendedProperties: {} }],
+    });
+    const res = await commitPlan(env.DB, cal, planHash, ownerSubject);
+    expect(res.status).toBe(200);
+    expect(cal.lastUpdate?.changes).toEqual({ start: "2026-05-20T05:00:00.000Z", end: "2026-05-20T05:00:00.000Z" });
+    expect(cal.lastUpdate?.opts).toEqual({ notifyAttendees: true });
   });
 
   it("stamps last_committed_move_at when a meeting actually moves, not on a no-op", async () => {

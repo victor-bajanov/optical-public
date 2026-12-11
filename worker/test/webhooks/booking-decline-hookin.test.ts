@@ -7,8 +7,8 @@ import { claimSlot, confirmBooking } from "../../src/db/bookings";
 import { seedMissingDefaultContexts } from "../fixtures/seed-contexts";
 
 // Card C — webhook-side detection hook-in. Exercises detectBookingDeclines
-// wired into runWebhookReplan (google-calendar.ts, right before the week
-// bucketing) rather than the pure detector directly (see
+// wired into runWebhookReplan (google-calendar.ts, right after the changed
+// list is computed, before the no-changes return: SR-31) rather than the pure detector directly (see
 // test/booking/decline-cancel.test.ts for that), so this is deliberately a
 // thin, single-purpose file: one happy-path proof the hook fires at all, and
 // one proof that a detection-side failure can never break the replan itself.
@@ -254,5 +254,51 @@ describe("runWebhookReplan: booking-decline detection hook-in", () => {
 
     expect(result.kind).toBe("replanned");
     expect(await stampOf(bookingId)).toBe("2026-05-18T00:00:00Z");
+  });
+
+  // SR-31: the owner deleting a booking's event arrives as a bare
+  // {kind:"delete"} change. Such a delivery has an empty changed-event list,
+  // so detection must run before the no-changes early return or it never
+  // sees the deletion.
+  it("a delete-only webhook delivery stamps the booking before the no-changes return", async () => {
+    const bookingId = await confirmedBooking("gcal-hookin-del");
+    const cal = new MockCalendarProvider();
+    cal.fetchIncrementalChanges = async () => ({
+      changes: [{ kind: "delete", eventId: "gcal-hookin-del" }],
+      nextSyncToken: "tok-delete-1",
+      syncTokenInvalidated: false,
+    });
+
+    const result = await runWebhookReplan({
+      env: makeEnv(),
+      calendar: cal,
+      notify: new MockNotificationProvider(),
+      accountEmail: OWNER,
+      oauthIssuer: "https://scheduler.example.com",
+      dryRun: true,
+    });
+
+    expect(result.kind).toBe("no_changes");
+    expect(await stampOf(bookingId)).toBe("2026-05-18T00:00:00Z");
+  });
+
+  it("a delete of an event that is no booking writes no bookings row", async () => {
+    const bookingId = await confirmedBooking("gcal-hookin-keep");
+    const cal = new MockCalendarProvider();
+    cal.fetchIncrementalChanges = async () => ({
+      changes: [{ kind: "delete", eventId: "some-other-event" }],
+      nextSyncToken: "tok-delete-2",
+      syncTokenInvalidated: false,
+    });
+    const result = await runWebhookReplan({
+      env: makeEnv(),
+      calendar: cal,
+      notify: new MockNotificationProvider(),
+      accountEmail: OWNER,
+      oauthIssuer: "https://scheduler.example.com",
+      dryRun: true,
+    });
+    expect(result.kind).toBe("no_changes");
+    expect(await stampOf(bookingId)).toBeNull();
   });
 });

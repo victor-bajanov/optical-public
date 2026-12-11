@@ -346,3 +346,50 @@ describe("replanNow: a failed owner-address read reserves no marker", () => {
     expect(notify.sent).toHaveLength(1);
   });
 });
+
+// Delegated access (card T7): replanNow called by a delegate acting for the
+// owner still mails the OWNER (product mail about their week), but the marker
+// records the actor, so it counts against the delegate's live cap.
+describe("replanNow under act-as: the marker is the actor's", () => {
+  const ACTOR = "asst@example.com";
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-05-18T00:00:00.000Z"));
+    await seedDb();
+    await env.DB.prepare("DELETE FROM pending_actions").run();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const runAs = (notify: NotificationProvider) => runWebhookReplan({
+    env: makeEnv() as typeof env, calendar: calendar(), notify, accountEmail: "primary",
+    oauthIssuer: "https://scheduler.example.com", dedupeMail: true, mailActor: ACTOR,
+  });
+
+  it("mails the owner and stores actor_subject", async () => {
+    const notify = new MockNotificationProvider();
+    const r = await runAs(notify);
+    if (r.kind !== "replanned") throw new Error(r.kind);
+    expect(r.sent).toBe(true);
+    expect(notify.sent[0]!.to).toBe("primary");
+    const m = await env.DB.prepare("SELECT owner_subject, actor_subject FROM pending_actions WHERE op = 'plan.commit-mail'").first();
+    expect(m).toEqual({ owner_subject: "primary", actor_subject: ACTOR });
+  });
+
+  it("the actor's own live rows cap it; the owner's do not", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    await seedLive(PENDING_ACTION_LIVE_CAP); // the owner's
+    expect((await runAs(new MockNotificationProvider())).kind).toBe("replanned");
+    await env.DB.prepare("DELETE FROM pending_actions").run();
+    for (let i = 0; i < PENDING_ACTION_LIVE_CAP; i++) {
+      await env.DB.prepare(
+        "INSERT INTO pending_actions (id, owner_subject, op, payload, summary, created_at, expires_at, consumed_at) VALUES (?,?,?,?,?,?,?,NULL)",
+      ).bind(`a-${i}`, ACTOR, "test.op", `{"i":${i}}`, "{}", new Date().toISOString(), "2099-01-01T00:00:00.000Z").run();
+    }
+    const r = await runAs(new MockNotificationProvider());
+    if (r.kind !== "replanned") throw new Error(r.kind);
+    expect(r.mailSkipped).toBe("too_many_pending_actions");
+  });
+});

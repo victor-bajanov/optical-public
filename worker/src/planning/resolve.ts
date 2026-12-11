@@ -1,3 +1,4 @@
+import { accessLostResponse } from "../middleware/calendar-access-denied";
 import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import type { Env } from "../env";
 import type { CalendarProvider } from "../providers/calendar-provider";
@@ -11,6 +12,9 @@ import type { SolverWeights } from "./build-problem";
 import { runResolve } from "./resolve-internal";
 import { confirmationRequired } from "../confirm/gate";
 import { attachAgentReviewSnapshot } from "./commit-confirm";
+import { hidePrivateTaskTitles, hidesPrivate } from "../delegations/private-access";
+import { loadPrivateTaskIds } from "../diff/load-titles";
+import { redactPrivateWarnings } from "../diff/redact-snapshot";
 import { IdentityCredentialMissingError, logCredentialMissingSkip } from "../auth/identity-store";
 
 // Maximum solvable window span. The solver builds its CP-SAT model with one pass
@@ -44,6 +48,9 @@ type AppVars = {
   notificationProvider: NotificationProvider;
   subject?: string;
   ownerSubject?: string;
+  actorSubject?: string;
+  /** The actor when acting for someone else (requireOwner), else null. */
+  delegateSubject?: string | null;
 };
 
 const UnsatResponse = z.record(z.unknown());
@@ -122,7 +129,7 @@ export function mountResolveRoute(
     const parsed = c.req.valid("json");
     // Scope the provider to the authenticated owner. The ?? yields to a provider
     // injected by tests; in production c.var is unset (no pre-auth middleware).
-    const cal = c.var.calendarProvider ?? await defaultCalendarProvider(c.env, owner);
+    const cal = c.var.calendarProvider ?? await defaultCalendarProvider(c.env, owner, undefined, { actor: c.var.actorSubject });
     try {
       const result = await runResolve({
         env: c.env,
@@ -135,6 +142,10 @@ export function mountResolveRoute(
         accountEmail: owner,
         trigger: "api",
         weightsOverride: parsed.weights_override as Partial<SolverWeights> | undefined,
+        // Delegated access: under act-as `cal` is the actor's own pair, and
+        // the resolve records the actor on what it does for the owner
+        // (group-cost moves' audit rows and limits). Never a credential.
+        ...(c.var.delegateSubject ? { actor: c.var.delegateSubject } : {}),
       });
       if (result.kind === "unsat") return c.json(result.unsatCore as Record<string, unknown>, 422) as any;
       if (result.kind === "solver_error") {
@@ -151,19 +162,34 @@ export function mountResolveRoute(
           console.error("resolve_review_snapshot_failed", { error: e instanceof Error ? e.name : "unknown" });
         }
       }
+      // Decision 37: under act-as, a delegate without the owner's
+      // private-event access reads a private task's dropped title and a
+      // warning naming a private meeting as "Busy".
+      let dropped = result.body.dropped;
+      let warnings = result.body.warnings;
+      if (hidesPrivate(c.var)) {
+        dropped = hidePrivateTaskTitles(dropped, await loadPrivateTaskIds(c.env.DB, owner));
+        if (warnings) warnings = redactPrivateWarnings(warnings, result.privateWarnings);
+      }
       return c.json(
         {
           plan_hash: result.planHash,
           schedule: result.body.schedule,
-          dropped: result.body.dropped,
+          dropped,
           window: result.body.window,
-          ...(result.body.warnings && result.body.warnings.length > 0
-            ? { warnings: result.body.warnings }
+          ...(warnings && warnings.length > 0
+            ? { warnings }
             : {}),
         } as z.infer<typeof ResolveResponse>,
         200,
       );
     } catch (e) {
+      // Delegated access: a denial under a delegated route whose live
+      // re-verify says the access is gone answers 409
+      // delegation_access_lost (the v1 middleware's mapping, shared);
+      // otherwise it is an ordinary failure below.
+      const lost = await accessLostResponse(c, e);
+      if (lost) return lost as any;
       if (e instanceof IdentityCredentialMissingError) {
         logCredentialMissingSkip("resolve");
         return c.json({ error: "identity_credential_missing" as const }, 409) as any;

@@ -28,12 +28,31 @@ const Dependency = z.discriminatedUnion("type", [
 const Source = z.object({
   kind: z.enum(["mcp", "rest", "shortcut", "cron", "webhook", "meeting"]).describe(D.task.source.kind),
   external_id: z.string().describe(D.task.source.external_id).nullable(),
+  private: z.boolean().describe(D.task.source.private).optional(),
 });
 
 const MovableVerdict = z.object({
   at: IsoDateTime.describe(D.task.movable_verdict.at),
   ok: z.boolean().describe(D.task.movable_verdict.ok),
   reason: z.string().describe(D.task.movable_verdict.reason).nullable(),
+});
+
+// G10: the group-placement memo (group-moves/memo.ts) as a response carries
+// it: server-written, without commit's internal `recheck` snapshot (the
+// handlers' response view strips it). Every field is optional: after commit
+// drops a decision only the facts (committed_at, warned_fingerprint) remain.
+// Counts, times and hashes only, so it is not x-optical-untrusted.
+const GroupPlacement = z.object({
+  at: IsoDateTime.describe(D.task.group_placement.at).optional(),
+  kind: z.enum(["fit", "displaced"]).describe(D.task.group_placement.kind).optional(),
+  from: IsoDateTime.describe(D.task.group_placement.from).optional(),
+  to: IsoDateTime.describe(D.task.group_placement.to).optional(),
+  fingerprint: z.string().describe(D.task.group_placement.fingerprint).optional(),
+  certified: z.boolean().describe(D.task.group_placement.certified).optional(),
+  attendees: z.number().int().nonnegative().describe(D.task.group_placement.attendees).optional(),
+  optical: z.number().int().nonnegative().describe(D.task.group_placement.optical).optional(),
+  committed_at: IsoDateTime.describe(D.task.group_placement.committed_at).optional(),
+  warned_fingerprint: z.string().describe(D.task.group_placement.warned_fingerprint).optional(),
 });
 
 export const TaskResponse = z.object({
@@ -63,4 +82,6 @@ export const TaskResponse = z.object({
     .nullable()
     .optional(),
   movable_verdict: MovableVerdict.describe(D.task.movable_verdict.$).nullable().optional(),
+  meeting_attendees: untrusted(z.array(z.string()).describe(D.task.meeting_attendees).optional()),
+  group_placement: GroupPlacement.describe(D.task.group_placement.$).optional(),
 });

@@ -22,7 +22,7 @@ export function graphPropId(name: string): string {
  *  everything unselected, silently. Not usable on calendarView/delta, which
  *  documents `$select` as unsupported. */
 export const GRAPH_EVENT_SELECT =
-  "id,subject,start,end,showAs,isCancelled,isAllDay,isOrganizer,organizer,attendees,categories";
+  "id,subject,start,end,showAs,isCancelled,isAllDay,isOrganizer,organizer,attendees,categories,sensitivity,iCalUId";
 
 /** The read-side shape: GRAPH_EVENT_SELECT plus the expanded properties and
  *  the delta tombstone. A delta read still receives body/location (it can't
@@ -43,8 +43,14 @@ export interface GraphEvent {
     emailAddress?: { address?: string };
   }>;
   categories?: string[];
+  sensitivity?: string;
+  iCalUId?: string;
   singleValueExtendedProperties?: Array<{ id: string; value: string }>;
   "@removed"?: { reason?: string };
+  /** Read only by the delegated modified-since incremental read
+   *  (microsoft-calendar-provider.ts), which selects it on top of
+   *  GRAPH_EVENT_SELECT; never mapped onto CalendarEvent. */
+  lastModifiedDateTime?: string;
 }
 
 /** Graph with Prefer: outlook.timezone="UTC" returns naive datetimes like
@@ -89,6 +95,7 @@ export function toCalendarEventFromGraph(g: GraphEvent): CalendarEvent {
     start: g.start?.dateTime ? isoZ(g.start.dateTime) : "",
     end: g.end?.dateTime ? isoZ(g.end.dateTime) : "",
     colorId: hasDoneCategory ? OPTICAL_DONE_CATEGORY : undefined,
+    ...(g.iCalUId !== undefined ? { iCalUID: g.iCalUId } : {}),
     status: g.isCancelled ? "cancelled" : g.showAs === "tentative" ? "tentative" : "confirmed",
     // showAs "oof" is deliberately NOT mapped to eventType:"outOfOffice":
     // Graph's oof is a per-appointment flag on any event (any duration),
@@ -100,6 +107,11 @@ export function toCalendarEventFromGraph(g: GraphEvent): CalendarEvent {
     organizer: organizerEmail
       ? { email: organizerEmail, self: g.isOrganizer === true }
       : undefined,
+    // Decision 37: private and confidential both read as private (fail
+    // closed: Outlook hides only "private" from a delegate without
+    // canViewPrivateItems, so confidential may over-redact; personal and
+    // normal do not).
+    ...(g.sensitivity === "private" || g.sensitivity === "confidential" ? { private: true } : {}),
     attendees: g.attendees
       ?.filter((a) => typeof a.emailAddress?.address === "string")
       .map((a) => ({

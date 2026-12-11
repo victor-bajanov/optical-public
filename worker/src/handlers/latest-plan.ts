@@ -10,6 +10,7 @@ import {
 import { getHomeTz } from "../db/users";
 import { redactRenderSnapshot } from "../diff/redact-snapshot";
 import { RenderSnapshotSchema, type RenderSnapshot } from "../schema/render-snapshot";
+import { hidesPrivate } from "../delegations/private-access";
 
 const PlanResponse = z.object({
   plan: z
@@ -21,7 +22,7 @@ const PlanResponse = z.object({
         start: z.string().describe("Inclusive start of the plan's scheduling window (ISO 8601)."),
         end: z.string().describe("Exclusive end of the plan's scheduling window (ISO 8601)."),
       }).nullable().describe("The week/window the plan covers, or null if the plan body carries no window."),
-      render_snapshot: RenderSnapshotSchema.nullable().describe("Cached render of the plan for display, or null if not snapshotted. Titles of calendar events the user does not organise are redacted to \"Busy\" (prompt-injection guard); the user's own email and accept page keep the real titles."),
+      render_snapshot: RenderSnapshotSchema.nullable().describe("Cached render of the plan for display, or null if not snapshotted. Titles of calendar events the user does not organise are redacted to \"Busy\" (prompt-injection guard), and under Optical-On-Behalf-Of so are the owner's private events unless their sharing lets you see private event details; the user's own email and accept page keep the real titles."),
     })
     .nullable()
     .describe("The latest uncommitted proposed plan, or null if the caller has none."),
@@ -82,9 +83,13 @@ export function mountLatestPlanRoute(
           created_at: plan.created_at,
           expires_at: plan.expires_at,
           window: window ?? null,
-          // Redact others' event titles for API callers (O9.6); the stored
-          // snapshot keeps them for the user's own accept page.
-          render_snapshot: (redactRenderSnapshot(plan.render_snapshot ?? null) as RenderSnapshot | null),
+          // Redact others' event titles for API callers (O9.6), and under
+          // act-as the owner's private ones for a delegate without
+          // private-event access (decision 37); the stored snapshot keeps
+          // them for the user's own accept page.
+          render_snapshot: (redactRenderSnapshot(plan.render_snapshot ?? null, {
+            hidePrivate: hidesPrivate(c.var),
+          }) as RenderSnapshot | null),
         },
       },
       200,

@@ -3,7 +3,9 @@ import type { Env } from "../env";
 import { TemplateCreate } from "../schema/template";
 import { TemplateResponse } from "../schema/template-response";
 import { D } from "../schema/descriptions";
-import { getJsonRow, listJsonRows } from "../db/d1";
+import { getJsonRow, listJsonRows, requireOwner } from "../db/d1";
+import { stripReservedTaskBodyKeys } from "../recurrence/materialise";
+import { TEMPLATES_ROW_QUOTA, quotaExceeded, quotaExceededResponse } from "../db/quotas";
 
 type Vars = { ownerSubject: string };
 
@@ -16,7 +18,7 @@ const postTemplateRoute = createRoute({
   path: "/",
   operationId: "createTemplate",
   summary: "Create a recurring task template.",
-  description: "Create a recurring task template. The rrule drives which dates generate tasks; task_body carries the partial task spec stamped onto each occurrence.",
+  description: "Create a recurring task template. The rrule drives which dates generate tasks; task_body carries the partial task spec stamped onto each occurrence. An owner may hold at most 500 templates; past that a create is 409 quota_exceeded {resource:'templates', limit} and writes nothing.",
   security: [{ BearerAuth: [] }],
   request: {
     body: { content: { "application/json": { schema: TemplateCreate } }, required: true },
@@ -34,6 +36,7 @@ const postTemplateRoute = createRoute({
       },
       description: "Validation error",
     },
+    ...quotaExceededResponse("templates", TEMPLATES_ROW_QUOTA, "templates held at once", "Delete templates you no longer use (deleteTemplate) to make room; waiting does not help."),
   },
 });
 
@@ -41,12 +44,21 @@ templatesApp.openapi(postTemplateRoute, async (c) => {
   const parsed = c.req.valid("json");
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  const body = { ...parsed, id, created_at: now };
-  await c.env.DB.prepare(
-    `INSERT INTO task_templates (id, owner_subject, body, active_from, active_until) VALUES (?,?,?,?,?)`,
+  // SR-02: the materialiser-owned keys are accepted (old clients send them) but
+  // never stored.
+  const { task_body, ...rest } = parsed;
+  const body = { ...rest, ...(task_body ? { task_body: stripReservedTaskBodyKeys(task_body) } : {}), id, created_at: now };
+  // SR-02: the quota is counted inside the INSERT, so a burst at the boundary
+  // admits exactly one row.
+  const owner = requireOwner(c.var.ownerSubject);
+  const r = await c.env.DB.prepare(
+    `INSERT INTO task_templates (id, owner_subject, body, active_from, active_until)
+     SELECT ?,?,?,?,?
+     WHERE (SELECT COUNT(*) FROM task_templates WHERE owner_subject = ?) < ?`,
   )
-    .bind(id, c.var.ownerSubject, JSON.stringify(body), parsed.active_from, parsed.active_until ?? null)
+    .bind(id, owner, JSON.stringify(body), parsed.active_from, parsed.active_until ?? null, owner, TEMPLATES_ROW_QUOTA)
     .run();
+  if (r.meta.changes !== 1) return c.json(quotaExceeded("templates", TEMPLATES_ROW_QUOTA), 409) as any;
   return c.json(body as z.infer<typeof TemplateResponse>, 201);
 });
 

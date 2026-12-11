@@ -29,6 +29,7 @@ import {
   type LocationKind,
 } from "./location";
 import { verifyTurnstile, MAX_CLAIMS_PER_IP_24H, MAX_CLAIMS_PER_PAGE_24H } from "./turnstile";
+import { parsePublicAddress } from "../util/public-address";
 import { renderBookingPage, BOOKING_PAGE_CSP } from "./page";
 import { BOOKING_CLIENT_JS, BOOKING_CLIENT_HASH } from "./booking-client-source.generated";
 import { ownerNotificationEmail } from "../db/owner-email";
@@ -40,22 +41,16 @@ import {
   rateLimitedResponse,
 } from "../public-read/rate-limit";
 
-/** Deliberately narrower than RFC 5321: `<>"',;` are the characters that make
- *  an address dangerous *downstream* rather than invalid. The address is
- *  embedded in the event description as `<${email}>`, which Google renders with
- *  a limited HTML subset, and `,`/`;` are address-list separators. A single `@`
- *  is still enforced by the character classes, so a second address cannot be
- *  smuggled into the attendee list either. */
-const EMAIL_RE = /^[^@\s<>"',;]+@[^@\s.<>"',;]+\.[^@\s<>"',;]+$/;
 const MAX_NAME_LENGTH = 120;
 const MAX_NOTE_LENGTH = 2000;
-/** RFC 5321's cap on a full address. The regex alone bounds neither side. */
-const MAX_EMAIL_LENGTH = 254;
 /** Ceiling on the claim request body, checked before anything reads it. A real
  *  claim is well under 3 KB even with a full-length name and note, so this
  *  leaves generous headroom while keeping an unauthenticated caller from
  *  spending worker CPU on a multi-megabyte parse ahead of the Turnstile gate. */
 export const MAX_CLAIM_BODY_BYTES = 16 * 1024;
+/** The window MAX_CLAIMS_PER_IP_24H and MAX_CLAIMS_PER_PAGE_24H count over;
+ *  countTodayByOwner hard-codes the same 24 h. */
+const CLAIM_CAP_WINDOW_HOURS = 24;
 
 /** Strip what makes booker-authored text dangerous once it reaches the owner's
  *  calendar: angle brackets (Google renders a limited HTML subset in event
@@ -355,13 +350,16 @@ export function mountBookingRoutes(app: Hono<{ Bindings: Env; Variables: AppVari
     const start = body.start;
     const duration = Number(body.duration_minutes);
     const name = body.name.trim();
-    const email = body.email.trim();
+    // The booker's address becomes the event's sole attendee and is embedded
+    // in its description as `<${email}>`: parsePublicAddress (SR-32) admits
+    // printable ASCII only, one '@', a dot-atom local part without `<>"',;`
+    // and a hostname domain, and returns it trimmed.
+    const email = parsePublicAddress(body.email);
     if (
       !page.config.durations_minutes.includes(duration) ||
       name.length === 0 ||
       name.length > MAX_NAME_LENGTH ||
-      email.length > MAX_EMAIL_LENGTH ||
-      !EMAIL_RE.test(email) ||
+      email === null ||
       (note ?? "").length > MAX_NOTE_LENGTH
     ) {
       return json({ error: "invalid_body" }, 400);
@@ -420,10 +418,14 @@ export function mountBookingRoutes(app: Hono<{ Bindings: Env; Variables: AppVari
 
     const now = new Date();
     const ipHash = await hashToken(ip, hashingKey(c.env));
-    if (
-      (await countRecentByIp(c.env.DB, ipHash, now, 24)) >= MAX_CLAIMS_PER_IP_24H ||
-      (await countTodayByOwner(c.env.DB, page.owner, now)) >= MAX_CLAIMS_PER_PAGE_24H
-    ) {
+    // The cheap early refusal, before the calendar read. It is NOT the
+    // enforcement (SR-30): claims in flight together all read these counts
+    // before any of them has inserted. The same caps are counted again inside
+    // claimSlot's INSERT below, which is what actually holds.
+    const atCap = async (): Promise<boolean> =>
+      (await countRecentByIp(c.env.DB, ipHash, now, CLAIM_CAP_WINDOW_HOURS)) >= MAX_CLAIMS_PER_IP_24H ||
+      (await countTodayByOwner(c.env.DB, page.owner, now)) >= MAX_CLAIMS_PER_PAGE_24H;
+    if (await atCap()) {
       return json({ error: "rate_limited" }, 429);
     }
 
@@ -478,8 +480,16 @@ export function mountBookingRoutes(app: Hono<{ Bindings: Env; Variables: AppVari
         startMs + duration * 60_000 + page.config.buffer_minutes.after * 60_000,
       ).toISOString(),
       now,
+      caps: { perIp: MAX_CLAIMS_PER_IP_24H, perOwner: MAX_CLAIMS_PER_PAGE_24H, windowHours: CLAIM_CAP_WINDOW_HOURS },
     });
     if (!claim) {
+      // A NULL claim is either the overlap guard or a cap (SR-30). Re-read the
+      // counts to tell them apart: at a cap, the answer is 429 and there is no
+      // courtesy recompute — no slot is claimable for this caller anyway, and
+      // a calendar read per refused claim is exactly what the cap bounds. A
+      // claim that both overlaps and is at the cap answers 429; both are
+      // refusals.
+      if (await atCap()) return json({ error: "rate_limited" }, 429);
       // The claim has already lost — the INSERT's guard is authoritative and
       // needs no calendar. The recompute is a courtesy, so that the client can
       // repaint with times that are still free; when the calendar cannot be

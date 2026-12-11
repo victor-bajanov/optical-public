@@ -13,6 +13,7 @@ import type {
   BusinessHours,
 } from "./solver-contract";
 import { toLocalNaive, floorToQuarter, ceilToQuarter } from "./datetime";
+import { candidateNotBefore } from "../group-moves/candidates";
 import { chunkIdsOfTask } from "./chunk-ids";
 import { deriveBusyBlocks } from "./busy-blocks";
 import { projectPreferredWindows, intersectMasks, maskFromWire, maskToWire } from "./window-projection";
@@ -40,6 +41,11 @@ export interface MeetingSolverInput {
   durationMinutes: number;
   availabilityWindowsISO: Array<{ start: string; end: string }>; // ISO-Z
   churnMultiplier: number;
+  /** This meeting's notice floor in minutes, overriding
+   *  BuildSolverProblemInput.meetingMinNoticeMinutes for it alone. Group-cost
+   *  moves (G-D12): a found meeting takes FOUND_MEETING_MIN_NOTICE_MINUTES,
+   *  an ordinary one MEETING_MIN_NOTICE_MINUTES. Omitted: the shared floor. */
+  minNoticeMinutes?: number;
 }
 
 export interface BuildSolverProblemInput {
@@ -53,6 +59,9 @@ export interface BuildSolverProblemInput {
   // Used as the solver window.start AND the per-task earliest_start default.
   // Omitted (legacy/unit callers) → falls back to window.start (no floor).
   placementFloor?: string;
+  /** The instant the problem is built for (ISO-Z): a promoted meeting's notice
+   *  runs from here. Omitted (legacy/unit callers) → the placement floor. */
+  now?: string;
   weights: Weights;
   contexts: ContextConfig[];
   tz: string;
@@ -73,10 +82,12 @@ export interface BuildSolverProblemInput {
    *  Its eventId is removed from external_pinned so the meeting doesn't block
    *  itself. Omitted/empty = no meetings (today's behaviour). */
   meetingInputs?: MeetingSolverInput[];
-  /** Owned-meeting minimum notice in minutes (MEETING_MIN_NOTICE_MINUTES). A
-   *  promoted meeting's wire earliest_start is floored at placementFloor + this,
-   *  so it may move as early as now + min-notice (the availability mask shares
-   *  the same floor) instead of being pinned to its current slot. Default 0. */
+  /** Owned-meeting minimum notice in minutes (MEETING_MIN_NOTICE_MINUTES),
+   *  unless the meeting's own input names one (MeetingSolverInput.minNoticeMinutes). A
+   *  promoted meeting's wire earliest_start is floored at
+   *  max(placementFloor, ceilToQuarter(now) + this), so it may move as early as
+   *  now + min-notice (the availability mask shares the same floor) instead of
+   *  being pinned to its current slot. Default 0. */
   meetingMinNoticeMinutes?: number;
 }
 
@@ -114,20 +125,43 @@ function projectTask(
   meetingByTaskId: Map<string, MeetingSolverInput>,
   meetingMinNoticeMinutes: number,
   horizonEndISO: string,
+  nowISO: string,
 ): WireTask {
   const ids = chunkIdsOfTask(t);
-  const allChunks: Chunk[] = t.chunks
-    ? t.chunks.map((c, i) => ({ chunk_id: ids[i]!, duration_minutes: roundUpTo15(c.duration_minutes) }))
-    : [{ chunk_id: ids[0]!, duration_minutes: roundUpTo15(t.duration_minutes!) }];
+  const meeting = meetingByTaskId.get(t.id);
+  // SR-04: a promoted meeting is one chunk of its LIVE event's length, never the
+  // row's: a stale or hand-edited row must not make the plan, and so commit,
+  // disagree with the calendar (realDurationsByChunkId applies the same rule).
+  const allChunks: Chunk[] = meeting
+    ? [{ chunk_id: `${t.id}#0`, duration_minutes: roundUpTo15(meeting.durationMinutes) }]
+    : t.chunks
+      ? t.chunks.map((c, i) => ({ chunk_id: ids[i]!, duration_minutes: roundUpTo15(c.duration_minutes) }))
+      : [{ chunk_id: ids[0]!, duration_minutes: roundUpTo15(t.duration_minutes!) }];
   // Completed chunks are done: drop them so the solver places only the
   // remaining work and their reserved slots return to the pool.
   const chunks: Chunk[] = allChunks.filter((c) => !completedChunkIds.has(c.chunk_id));
 
   const group_policy = t.group_policy ?? { same_day: false, ordered: false };
-  // A task with no explicit earliest_start floors at the placement floor (now,
-  // rounded up), not the week start — so an undone task is never re-placed onto
-  // an already-elapsed slot.
-  const earliestStartISO = t.earliest_start ?? placementFloorISO;
+  // A promoted meeting row's earliest_start is only a marker of its LIVE event
+  // time (sync.ts), which may sit off the quarter grid (10:05): it is never
+  // parsed. The meeting is floored at max(placementFloor, ceilToQuarter(now) +
+  // min-notice) instead, the same floor the availability mask uses (a week
+  // that hasn't started floors at its start, not start + notice) — so it may
+  // move as early as the min-notice horizon allows (e.g. a meeting tomorrow can
+  // move to now + 2h), not just later than its current slot. The notice is a
+  // lower bound, so an off-quarter notice rounds UP to the grid (G20).
+  // Any other task with no explicit earliest_start floors at the placement
+  // floor (now, rounded up), not the week start — so an undone task is never
+  // re-placed onto an already-elapsed slot.
+  const earliestStartISO = meeting
+    ? roundUpToQuarterHour(
+        candidateNotBefore(
+          Date.parse(placementFloorISO),
+          Date.parse(nowISO),
+          (meeting.minNoticeMinutes ?? meetingMinNoticeMinutes) * 60_000,
+        ),
+      )
+    : t.earliest_start ?? placementFloorISO;
   // Windows carrying their own tz (Card E) are re-expressed in the problem tz;
   // untimezoned ones pass through as the same array. A foreign hard window that
   // can't be one problem-tz window comes back as a hard availability mask.
@@ -164,20 +198,12 @@ function projectTask(
 
   if (projected.availability_windows) wire.availability_windows = projected.availability_windows;
 
-  const meeting = meetingByTaskId.get(t.id);
   if (meeting) {
-    // The meeting row's earliest_start carries the LIVE event time as a marker
-    // (sync.ts), but the availability mask below is the authoritative placement
-    // constraint. Leaving earliest_start at the meeting time emits a hard lower
-    // bound that forbids every earlier in-mask slot, so a meeting whose current
-    // slot is taken but whose only free slots are EARLIER drops as unplaceable.
-    // Floor it at placementFloor + min-notice (≈ now + min-notice), the same
-    // floor the availability mask uses — so a meeting may move as early as the
-    // min-notice horizon allows (e.g. a meeting tomorrow can move to now + 2h).
-    const meetingFloorISO = new Date(
-      Date.parse(placementFloorISO) + meetingMinNoticeMinutes * 60_000,
-    ).toISOString();
-    wire.earliest_start = toLocalNaive(meetingFloorISO, tz);
+    // earliest_start is the meeting floor above, not the row's marker: the
+    // availability mask below is the authoritative placement constraint, and
+    // the marker as a hard lower bound would forbid every earlier in-mask slot,
+    // so a meeting whose current slot is taken but whose only free slots are
+    // EARLIER would drop as unplaceable.
     // Hard availability mask (already unioned with the current slot upstream).
     wire.availability_windows = meeting.availabilityWindowsISO.map((w) => ({
       start: toLocalNaive(roundDownToQuarterHour(w.start), tz),
@@ -262,7 +288,7 @@ export function buildSolverProblem(input: BuildSolverProblemInput): Problem {
     weights: { ...input.weights, ...(input.weightsOverride ?? {}) },
     contexts: input.contexts,
     tasks: input.tasks.map((t) =>
-      projectTask(t, prevByTaskId, tz, placementFloorRoundedISO, completedChunkIds, meetingByTaskId, input.meetingMinNoticeMinutes ?? 0, windowEndRoundedISO),
+      projectTask(t, prevByTaskId, tz, placementFloorRoundedISO, completedChunkIds, meetingByTaskId, input.meetingMinNoticeMinutes ?? 0, windowEndRoundedISO, input.now ?? placementFloorRoundedISO),
     ),
     external_pinned,
     business_hours: input.businessHours ?? null,
@@ -274,11 +300,16 @@ export function buildSolverProblem(input: BuildSolverProblemInput): Problem {
  *  recovers the original requested duration so parse-solution can render the
  *  calendar/email event end from the real length, not the padded one. Uses the
  *  SAME `${t.id}#${i}` key convention as chunkIdsOfTask (chunk-ids.ts) so the
- *  two cannot drift. */
-export function realDurationsByChunkId(tasks: Task[]): Map<string, number> {
+ *  two cannot drift. A promoted meeting (one of `meetingInputs`) maps its one
+ *  chunk to the live event's length. */
+export function realDurationsByChunkId(tasks: Task[], meetingInputs: MeetingSolverInput[] = []): Map<string, number> {
+  const meetingByTaskId = new Map(meetingInputs.map((x) => [x.taskId, x]));
   const m = new Map<string, number>();
   for (const t of tasks) {
-    if (t.chunks) t.chunks.forEach((c, i) => m.set(`${t.id}#${i}`, c.duration_minutes));
+    const meeting = meetingByTaskId.get(t.id);
+    // A promoted meeting's length is its live event's (SR-04; see projectTask).
+    if (meeting) m.set(`${t.id}#0`, meeting.durationMinutes);
+    else if (t.chunks) t.chunks.forEach((c, i) => m.set(`${t.id}#${i}`, c.duration_minutes));
     else m.set(`${t.id}#0`, t.duration_minutes!);
   }
   return m;

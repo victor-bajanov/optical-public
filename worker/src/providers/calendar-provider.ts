@@ -7,8 +7,12 @@ export interface BusyInterval {
 
 /** Per-calendar free/busy result: busy intervals, or an error string when that
  *  calendar is unreadable (unshared / private / not found). Never throws per
- *  calendar — the absence of visibility is data, surfaced as a warning upstream. */
-export type FreeBusyResult = { busy: BusyInterval[] } | { error: string };
+ *  calendar — the absence of visibility is data, surfaced as a warning upstream.
+ *  `retryable`: the whole request failed transiently (throttled or a provider
+ *  5xx), which says nothing about whether the calendar is visible; a caller
+ *  that refuses on unreadable calendars (meeting find, D2) asks for a retry
+ *  instead. */
+export type FreeBusyResult = { busy: BusyInterval[] } | { error: string; retryable?: true };
 
 export interface UpdateEventOptions {
   /** Notify attendees of the change (Google sendUpdates=all). Provider may
@@ -107,5 +111,58 @@ export class SyncTokenInvalidatedError extends Error {
   constructor() {
     super("Google sync token is no longer valid; perform a full window fetch");
     this.name = "SyncTokenInvalidatedError";
+  }
+}
+
+/** The provider refused the event itself (400/422 on create: an attendee
+ *  address, or a meeting option it doesn't support such as Graph's addMeet
+ *  on a Teams-less mailbox or a Google conferenceData request): the same event
+ *  will be refused at every slot, so a caller walking candidate slots stops
+ *  at once (SR-32). Thrown by createEvent only; every other failure keeps its
+ *  own type (401/429/5xx plain Error, transient; a delegated 403/404
+ *  CalendarAccessDeniedError). `reason` is the provider's error code (Google
+ *  reason, Graph `error.code`) or `http_<status>`, never the response body:
+ *  the body can echo attendee addresses. */
+export class CalendarWriteRejectedError extends Error {
+  constructor(readonly status: number, readonly reason: string) {
+    super(`calendar write rejected: ${status} ${reason}`);
+    this.name = "CalendarWriteRejectedError";
+  }
+}
+
+/** The delegation a delegated-route provider was built for: the principal
+ *  whose calendar it addresses and the delegate whose credential it uses. */
+export interface DelegatedPair {
+  readonly principal: string;
+  readonly delegate: string;
+}
+
+/** The credential reached the provider but may no longer touch the
+ *  principal's calendar: the owner removed the share, or the calendar is gone
+ *  (delegated access, plan §4.3). Thrown only by a provider constructed with
+ *  `delegated`; under the caller's own credential the same responses stay
+ *  untyped Errors. Every caller hands it to delegations/access-denied.ts
+ *  handleDelegatedDenial (API → 409 delegation_access_lost, cron/webhook →
+ *  re-verify, mark the delegation access_lost and release its channel). The
+ *  message names the status and provider reason only, never the calendar
+ *  target.
+ *
+ *  `delegation`: the pair the route-aware factory (index-providers.ts) built
+ *  the provider for, so the handler re-verifies the credential the failed
+ *  call really used, never a route re-resolved afterwards. Absent on an error
+ *  raised by anything else. Non-enumerable: the subjects are addresses, and a
+ *  logged or serialised error must not carry them. */
+export class CalendarAccessDeniedError extends Error {
+  declare readonly delegation?: DelegatedPair;
+
+  constructor(readonly status: number, readonly reason: string, delegation?: DelegatedPair) {
+    super(`calendar access denied: ${status} ${reason}`);
+    this.name = "CalendarAccessDeniedError";
+    if (delegation) {
+      Object.defineProperty(this, "delegation", {
+        value: Object.freeze({ principal: delegation.principal, delegate: delegation.delegate }),
+        enumerable: false,
+      });
+    }
   }
 }

@@ -1,4 +1,6 @@
 import type { IdentityProvider, UpstreamTokens } from "./identity-provider";
+import { oauthErrorCode, RefreshGrantRejectedError } from "./identity-provider";
+import { DELEGATION_SCOPES } from "./delegation-scopes";
 
 const BASE_GOOGLE_SCOPES = [
   "https://www.googleapis.com/auth/calendar.events",
@@ -25,6 +27,9 @@ export interface GoogleConfig {
   aclScopeEnabled?: boolean;
   /** Dev only: when true, append gmail.readonly to the requested scope list. */
   gmailReadScopeEnabled?: boolean;
+  /** DELEGATION_ENABLED: when true, append the Google delegation scopes
+   *  (auth/delegation-scopes.ts: calendar.calendarlist, gmail.settings.basic). */
+  delegationScopesEnabled?: boolean;
 }
 
 /** The Google scope list Optical requests at /authorize, for these flags.
@@ -33,11 +38,12 @@ export interface GoogleConfig {
  *  (so a scope change here, e.g. calendar.events -> .owned, needs no second
  *  edit there). */
 export function googleRequestedScopes(
-  opts: Pick<GoogleConfig, "aclScopeEnabled" | "gmailReadScopeEnabled"> = {},
+  opts: Pick<GoogleConfig, "aclScopeEnabled" | "gmailReadScopeEnabled" | "delegationScopesEnabled"> = {},
 ): string[] {
   const scopes = [...BASE_GOOGLE_SCOPES];
   if (opts.aclScopeEnabled) scopes.push(GOOGLE_ACL_SCOPE);
   if (opts.gmailReadScopeEnabled) scopes.push(GOOGLE_GMAIL_READ_SCOPE);
+  if (opts.delegationScopesEnabled) scopes.push(...DELEGATION_SCOPES.google);
   return scopes;
 }
 
@@ -105,7 +111,14 @@ export class GoogleIdentityProvider implements IdentityProvider {
         refresh_token: refreshToken, grant_type: "refresh_token",
       }),
     });
-    if (!resp.ok) throw new Error(`google refresh failed: ${await resp.text()}`);
+    if (!resp.ok) {
+      const body = await resp.text();
+      const message = `google refresh failed: ${body}`;
+      // invalid_grant: the refresh token was revoked or has expired.
+      const code = oauthErrorCode(body);
+      if (code === "invalid_grant") throw new RefreshGrantRejectedError(code, message);
+      throw new Error(message);
+    }
     const t = (await resp.json()) as { access_token: string; expires_in: number };
     return { accessToken: t.access_token, expiresIn: t.expires_in };
   }

@@ -227,5 +227,153 @@ def test_main_builds_the_calendar_client_for_the_requested_provider(monkeypatch)
     assert seen == ["microsoft"]
 
 
+# =============================================================================
+# Smoke-assertion audit (2026-11-07, T-BOOK F1-F4, new step F5): the feed steps parse the
+# ICS and the API bodies instead of grepping for a substring.
+# =============================================================================
+
+TITLE = "FeedSmoke hold - 2026-11-08 12:00:00"
+PHONE_TITLE = "FeedSmoke hold - call 0412 345 678"
+UID = "0123456789abcdef0123456789abcdef@scheduler.example.com"
+
+
+def _vevent(start, summary, uid=UID, transp="OPAQUE"):
+    lines = ["BEGIN:VEVENT", f"UID:{uid}", "DTSTAMP:20261107T000000Z", f"DTSTART:{start}",
+             "DTEND:20261108T130000Z", f"SUMMARY:{summary}"]
+    if transp:
+        lines.append(f"TRANSP:{transp}")
+    return lines + ["END:VEVENT"]
+
+
+def _ics(*events):
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//optical//busy-feed//EN", "CALSCALE:GREGORIAN"]
+    for e in events:
+        lines += e
+    lines.append("END:VCALENDAR")
+    return "\r\n".join(lines) + "\r\n"
+
+
+def test_feed_dead_is_a_bare_404():
+    assert feed_smoke.feed_dead(404, "Not Found") is True
+    assert feed_smoke.feed_dead(200, _ics()) is False
+    assert feed_smoke.feed_dead(404, _ics()) is False
+    assert feed_smoke.feed_dead(500, "boom") is False
+
+
+def test_ics_escape_matches_rfc5545_text():
+    assert feed_smoke.ics_escape("a,b;c\\d\ne") == r"a\,b\;c\\d\ne"
+    assert feed_smoke.ics_escape(TITLE) == TITLE
+
+
+def test_parse_vevents_unfolds_and_keys_by_property_name():
+    long = "FeedSmoke hold - " + "x" * 80
+    folded = f"SUMMARY:{long}"
+    folded = folded[:75] + "\r\n " + folded[75:]
+    ics = _ics(_vevent("20261108T120000Z", "Busy"))
+    ics = ics.replace("SUMMARY:Busy", folded).replace("DTSTART:20261108T120000Z", "DTSTART;VALUE=DATE:20261108")
+    (ev,) = feed_smoke.parse_vevents(ics)
+    assert ev["SUMMARY"] == long and ev["DTSTART"] == "20261108" and ev["UID"] == UID
+
+
+def test_find_vevent_matches_dtstart():
+    evs = feed_smoke.parse_vevents(_ics(_vevent("20261108T120000Z", "Busy"), _vevent("20261108T140000Z", "Busy")))
+    assert len(feed_smoke.find_vevent(evs, "20261108T120000Z")) == 1
+    assert feed_smoke.find_vevent(evs, "20261108T150000Z") == []
+
+
+def test_ics_utc():
+    from datetime import datetime, timezone
+    assert feed_smoke.ics_utc(datetime(2026, 11, 8, 12, 0, tzinfo=timezone.utc)) == "20261108T120000Z"
+
+
+def _hold_feeds(regex_events, plain_events):
+    return feed_smoke.check_hold_feeds(
+        _ics(*regex_events), _ics(*plain_events),
+        title=TITLE, hold_start="20261108T120000Z", phone_start="20261108T140000Z",
+    )
+
+
+GOOD_REGEX = [_vevent("20261108T120000Z", TITLE), _vevent("20261108T140000Z", "Busy", uid="u2"),
+              _vevent("20261109T090000Z", "Busy", uid="u3")]
+GOOD_PLAIN = [_vevent("20261108T120000Z", "Busy"), _vevent("20261108T140000Z", "Busy", uid="u2"),
+              _vevent("20261109T090000Z", "Busy", uid="u3")]
+
+
+def test_check_hold_feeds_accepts_the_expected_pair():
+    assert _hold_feeds(GOOD_REGEX, GOOD_PLAIN) == []
+
+
+@pytest.mark.parametrize("regex_events,plain_events,needle", [
+    (GOOD_REGEX[1:], GOOD_PLAIN, "regex feed has 0 VEVENT"),
+    (GOOD_REGEX + [_vevent("20261108T120000Z", "Busy", uid="dup")], GOOD_PLAIN, "regex feed has 2 VEVENT"),
+    ([_vevent("20261108T120000Z", "Busy")] + GOOD_REGEX[1:], GOOD_PLAIN, "regex feed SUMMARY"),
+    (GOOD_REGEX, [_vevent("20261108T120000Z", TITLE)] + GOOD_PLAIN[1:], "plain feed SUMMARY"),
+    ([_vevent("20261108T120000Z", TITLE, transp="TRANSPARENT")] + GOOD_REGEX[1:], GOOD_PLAIN, "TRANSP"),
+    (GOOD_REGEX, [_vevent("20261108T120000Z", "Busy", transp=None)] + GOOD_PLAIN[1:], "TRANSP"),
+    (GOOD_REGEX, [_vevent("20261108T120000Z", "Busy", uid="other")] + GOOD_PLAIN[1:], "UID"),
+    (GOOD_REGEX + [_vevent("20261110T090000Z", "Dentist", uid="u4")], GOOD_PLAIN, "Dentist"),
+    (GOOD_REGEX, GOOD_PLAIN + [_vevent("20261110T090000Z", "Dentist", uid="u4")], "Dentist"),
+    ([GOOD_REGEX[0], _vevent("20261108T140000Z", PHONE_TITLE, uid="u2")], GOOD_PLAIN, "phone"),
+    ([GOOD_REGEX[0]], GOOD_PLAIN, "phone"),
+])
+def test_check_hold_feeds_flags_each_defect(regex_events, plain_events, needle):
+    problems = _hold_feeds(regex_events, plain_events)
+    assert any(needle in p for p in problems), problems
+
+
+def test_check_masked_hold():
+    ics = _ics(_vevent("20261108T120000Z", "Busy"))
+    assert feed_smoke.check_masked_hold(ics, "20261108T120000Z", uid=UID) == []
+    assert feed_smoke.check_masked_hold(ics, "20261108T120000Z", uid="other")
+    assert feed_smoke.check_masked_hold(_ics(_vevent("20261108T120000Z", TITLE)), "20261108T120000Z")
+    assert feed_smoke.check_masked_hold(_ics(), "20261108T120000Z")
+
+
+def test_pending_reveals_maps_ids_to_their_pending_state():
+    body = {"feeds": [
+        {"id": "f1", "reveal_regexes": [], "pending_reveal": {"expires_at": "2026-11-07T01:00:00Z"}},
+        {"id": "f2", "reveal_regexes": [], "pending_reveal": None},
+    ]}
+    assert feed_smoke.pending_reveals(body) == {
+        "f1": {"expires_at": "2026-11-07T01:00:00Z"}, "f2": None,
+    }
+
+
+def test_revoke_problems():
+    assert feed_smoke.revoke_problems(200, {"revoked": True}) == []
+    assert feed_smoke.revoke_problems(200, {"revoked": False})
+    assert feed_smoke.revoke_problems(404, {"error": "not_found"})
+    assert feed_smoke.second_revoke_problems(404, {"error": "not_found"}) == []
+    assert feed_smoke.second_revoke_problems(200, {"revoked": True})
+
+
+def test_hold_residue_finds_live_holds_by_id():
+    events = [{"id": "h1"}, {"id": "h2", "status": "cancelled"}, {"id": "x"}]
+    assert feed_smoke.hold_residue(events, {"h1", "h2"}) == ["h1"]
+
+
+def test_module_exits_with_mains_return_code():
+    src = (BIN / "feed-smoke.py").read_text()
+    assert "sys.exit(main())" in src
+
+
+
+_PAGE = "<code>{}/cal/tok123/busy.ics</code>"
+
+
+def test_feed_url_in_reads_an_https_feed_url_on_a_live_target():
+    page = _PAGE.format("https://scheduler-dev.example")
+    assert feed_smoke.feed_url_in(page, {}) == "https://scheduler-dev.example/cal/tok123/busy.ics"
+    assert feed_smoke.feed_url_in(_PAGE.format("http://127.0.0.1:19400"), {}) is None
+
+
+def test_feed_url_in_reads_the_local_workers_http_feed_url_under_the_local_target():
+    env = {"SMOKE_TARGET": "local"}
+    page = _PAGE.format("http://127.0.0.1:19400")
+    assert feed_smoke.feed_url_in(page, env) == "http://127.0.0.1:19400/cal/tok123/busy.ics"
+    # Only the loopback http origin: a plain-http public host is still not a feed URL.
+    assert feed_smoke.feed_url_in(_PAGE.format("http://scheduler-dev.example"), env) is None
+
+
 if __name__ == "__main__":
     sys.exit(__import__("pytest").main([__file__, "-v"]))

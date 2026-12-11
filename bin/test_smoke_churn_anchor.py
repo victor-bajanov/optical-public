@@ -111,5 +111,44 @@ def test_drag_targets_sit_inside_the_deep_fit_peak():
         assert drop_min + 60 <= peak_end * 60, f"{leg} drop {hh}:{mm:02d} ends after the deep peak"
 
 
+# -- G8: the anchor re-resolve is churn-free and leaves week A committed -------
+
+def test_churn_of_reads_the_objective_component():
+    assert regsmoke._churn_of({"objective": {"total": 5, "components": {"churn": 0}}}) == 0
+    assert regsmoke._churn_of({"objective": {"components": {"churn": 12.5}}}) == 12.5
+    assert regsmoke._churn_of({"schedule": []}) is None
+    assert regsmoke._churn_of({"objective": {"components": {}}}) is None
+
+
+def _state(churn=0, committed_at="2026-09-01T00:00:00Z", statuses=None):
+    return dict(
+        anchor_body={"objective": {"components": {"churn": churn}}},
+        plan_a={"plan_hash": "ha", "committed_at": committed_at},
+        statuses=statuses if statuses is not None else {UUID_BASIC: "committed", UUID_FLOOR: "committed"},
+        dragged={UUID_BASIC: "basic", UUID_FLOOR: "x6floor"},
+    )
+
+
+def test_anchor_state_clean_passes():
+    assert regsmoke._anchor_state_problems(**_state()) == []
+
+
+def test_anchor_state_reports_nonzero_or_missing_churn():
+    assert any("churn" in m for m in regsmoke._anchor_state_problems(**_state(churn=10)))
+    s = _state()
+    s["anchor_body"] = {"schedule": []}
+    assert any("churn" in m for m in regsmoke._anchor_state_problems(**s))
+
+
+def test_anchor_state_reports_week_a_no_longer_committed():
+    msgs = regsmoke._anchor_state_problems(**_state(committed_at=None))
+    assert any("committed_at" in m for m in msgs)
+
+
+def test_anchor_state_reports_a_dragged_task_that_left_committed():
+    msgs = regsmoke._anchor_state_problems(**_state(statuses={UUID_BASIC: "pending", UUID_FLOOR: "committed"}))
+    assert len(msgs) == 1 and "basic" in msgs[0] and "pending" in msgs[0]
+
+
 if __name__ == "__main__":
     sys.exit(__import__("pytest").main([__file__, "-v"]))

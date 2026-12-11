@@ -1,0 +1,529 @@
+# Harness suites for bin/local-smoke.py (plan internal design notes,
+# "CI integration"). The CI jobs `local-e2e` and `local-e2e-full` read this file and
+# nothing else. Tiers:
+#   Skip      every changed path matches [skip] paths: nothing runs.
+#   Core      [suites] core, on every other PR.
+#   Affected  Core plus the [groups] the [[affected]] rules map the changed paths to
+#             (`--suite affected --base <sha>`).
+#   Full      Core plus every group, on each provider (`--suite full`): the
+#             `local-e2e:full` label, or a changed path whose rule adds "everything".
+#             CI's Full legs run `--suite full-extra` (Full minus Core), since
+#             local-e2e has already run Core on every provider.
+#
+# A RUN is one harness invocation, exactly as on the command line:
+# "<harness.py> [args]", with {provider} replaced by the run's provider. A run that
+# exists on one provider only, or needs a feature var on its stacks, is a table:
+# { run = "...", providers = ["microsoft"] } or { run = "...", flags = { NAME = "value" } }.
+# A run that skips steps by design on one provider names them exactly:
+# { run = "...", expect_partial = { microsoft = ["A3", "A4"] } }. That partial
+# (`no failures; N step(s) SKIPPED`, those steps and no others) counts as a pass;
+# any other skip set, or a partial on another provider, stays a failure, and a
+# declared run that goes fully green fails as a stale declaration.
+# A run that needs seeded state names its own fixture, { run = "...", fixture = "<name>" }
+# (bin/fixtures/local/<name>.toml), whatever the campaign's --fixture.
+# A campaign runs only the providers its tree has a stack for (the public tree:
+# Google alone).
+
+[suites]
+# The plan's Core list ("What runs on a PR"), as each ladder goes green locally.
+# A ladder joins CI by adding its run here; an empty suite would be the whoami proof.
+core = [
+  "config-smoke.py",
+  "timezone-smoke.py",
+  "feed-smoke.py --provider {provider}",
+  "regression-smoke.py --provider {provider}",
+  "regression-smoke.py --provider {provider} --webhook-check",
+  "multiuser-smoke.py --provider {provider} --levels 1,2,3,4,5,6",
+  "booking-smoke.py --provider {provider}",
+  "poll-smoke.py --provider {provider}",
+  "delegation-smoke.py --provider {provider}",
+]
+
+[skip]
+# The Skip tier: a PR whose every changed path matches one of these runs no local
+# e2e at all. fnmatch globs over repo-relative paths (`*` crosses `/`).
+paths = ["docs/**", "*.md", "marketing/**", "analysis/**", "bench/**"]
+
+# -----------------------------------------------------------------------------
+# Groups: what a path rule adds, and what Full runs. Every bin/<x>-smoke.py has a
+# group named <x> (bin/test_local_smoke.py fails otherwise), and a change to
+# bin/<x>-smoke.py adds group <x> (the plan's "any other bin/<x>-smoke.py" row,
+# applied in code). A group whose ladder or scenario card hasn't landed names it
+# in `pending`: it is mapped and reported ("not run yet (card T12)") but not run;
+# the card deletes `pending` (and fills `runs`) when it goes green.
+# -----------------------------------------------------------------------------
+
+[groups.config]
+runs = ["config-smoke.py"]
+
+[groups.timezone]
+runs = ["timezone-smoke.py"]
+
+[groups.feed]
+runs = ["feed-smoke.py --provider {provider}"]
+
+[groups.regression]
+runs = [
+  "regression-smoke.py --provider {provider}",
+  "regression-smoke.py --provider {provider} --webhook-check",
+  "regression-smoke.py --provider {provider} --feed-check",
+  # Not `--levels owned-meetings`: its fixture event has no attendee, so it is
+  # never an owned movable meeting and the level can only SKIP (exit 2) locally
+  # (known since T2; meeting-smoke is the import test). Live runs keep it.
+]
+
+[groups.multiuser]
+runs = ["multiuser-smoke.py --provider {provider}"]
+
+[groups.booking]
+runs = [
+  "booking-smoke.py --provider {provider}",
+  # Exchange removes a declined copy from the attendee's calendar (the fake
+  # models it), so on Microsoft A3/A4 have no copy to re-accept: a recorded SKIP.
+  { run = "booking-smoke.py --provider {provider} --mode decline", expect_partial = { microsoft = ["A3", "A4"] } },
+]
+
+[groups.meeting]
+runs = [
+  "meeting-smoke.py --provider {provider}",
+  "meeting-smoke.py --provider {provider} --accounts 3",
+]
+
+[groups.ms]
+runs = [{ run = "ms-smoke.py", providers = ["microsoft"] }]
+
+[groups.poll]
+runs = ["poll-smoke.py --provider {provider}"]
+
+[groups.identity]
+runs = ["identity-smoke.py --provider {provider}"]
+
+[groups.delegation]
+runs = ["delegation-smoke.py --provider {provider}"]
+
+[groups.meeting-find]
+runs = [
+  "meeting-find-smoke.py --provider {provider}",
+  # --fanout needs MEETING_FIND_FANOUT on, which no env block sets.
+  { run = "meeting-find-smoke.py --provider {provider} --fanout", flags = { MEETING_FIND_FANOUT = "true" } },
+]
+
+[groups.engine]
+# Unpinned, it asserts the launcher's `worker` phase; container, shadow and
+# fallback are live-only (no solver container locally).
+runs = ["engine-smoke.py", "engine-smoke.py --phase fanout"]
+
+# Hooks for the posture profile and the local-only scenarios (plan "Local-only
+# scenarios"): empty until their cards build them.
+[groups.trial-posture]
+# Card T12: the hosted trial's posture ([env.trial]), its own stacks whatever the
+# campaign's profile: the scenario, and the settings smokes (contexts, weights,
+# timezone) on trial's posture. The public tree has no trial block: these runs
+# are noted, not run.
+runs = [
+  { run = "trial-posture.py --provider {provider}", profile = "trial" },
+  { run = "config-smoke.py", profile = "trial" },
+  { run = "timezone-smoke.py", profile = "trial" },
+]
+
+[groups.many-accounts]
+# LS1: meeting find at the attendee cap, a twelve-invitee poll, one delegate for
+# five principals and three delegates for one, pairwise isolation across ten
+# users and a booking race, from the `crowd` fixture's extra accounts.
+runs = [{ run = "many-accounts.py --provider {provider}", fixture = "crowd" }]
+
+[groups.limits]
+# LS2: the SR-02 write budget, body cap and quotas, both public read limiters,
+# the outbound mail cap, the pending-action cap and the meeting-find hourly
+# limits. It needs A one row short of every quota: the near-quota fixture,
+# whatever the campaign's --fixture.
+runs = [{ run = "limits.py --provider {provider}", fixture = "near-quota" }]
+
+[groups.credential-loss]
+# LS3: the identity provider refusing a stored grant on cue (the fake's refresh
+# quirks and grant revoke): between resolve and commit, interaction_required, a
+# webhook replan, the wipe and 409 identity_credential_missing, a delegate's pair
+# flipped access_lost after 48 h (clock jump), and the Microsoft kill switch
+# thrown mid-run. It signs every wiped account in again itself.
+runs = ["credential-loss.py --provider {provider}"]
+
+[groups.lifecycle]
+# LS4: delisting (refresh refused, feed, booking page and poll sweep skipped),
+# the retention warning and deletion, activity clearing the warning,
+# self-serve delete and the purge window, on clock jumps. It turns its own
+# vars on with the runtime vars change (a restart of its own stack) and drops
+# them at cleanup; it needs only the cast signed in, so it runs from any
+# fixture. B and C end deleted, declared in its LOCAL_SMOKE_DESTROYS.
+runs = ["lifecycle.py --provider {provider}"]
+
+[groups.provider-weather]
+# LS5: the provider misbehaving on cue (the fake's quirks, which the scenario
+# turns on per step itself): throttles, lost, repeated and reordered pushes, a
+# forgotten sync token, refused writes in a poll walk, a refused push
+# subscription and a lapsed channel. It needs only A and B signed in, so it
+# runs from any fixture (the card names `baseline`).
+runs = ["provider-weather.py --provider {provider}"]
+
+[groups.time-driven]
+# LS6: polls, nudges, booking decline grace, confirm/accept link expiry, the
+# commit lease and the Monday cron, on clock jumps. It sets the vars it needs
+# on the running stack itself (WEEKLY_CRON_ENABLED among them).
+runs = ["time-driven.py --provider {provider}"]
+
+[full.hooks]
+# The rest of the plan's Full tier, not built yet. local-smoke prints each one on
+# a Full run ("<hook>: not built yet (...)"); the card that builds it wires it in
+# and deletes its line here.
+realistic_profile = "Core again under --quirk-profile realistic (the fake's quirk profile, card Q2; not --profile)"
+second_instant = "a second virtual instant: a Friday afternoon in a DST-change week"
+reset_dirty = "reset-smoke-env.py against a dirtied env (needs N1 snapshots)"
+
+# -----------------------------------------------------------------------------
+# The path map (plan "CI integration"): changed path -> groups added to Core.
+# fnmatch globs, `*` crosses `/`. "everything" selects the Full tier. Every
+# worker/src/ directory matches some rule (bin/test_local_smoke.py fails
+# otherwise); `adds = []` maps a directory to Core alone, on purpose.
+# -----------------------------------------------------------------------------
+
+[[affected]]
+paths = ["worker/src/polls/**", "worker/src/cron/poll-sweep.ts", "bin/poll-smoke.py"]
+adds = ["poll"]
+
+[[affected]]
+paths = ["worker/src/booking/**", "worker/src/cron/booking-decline-sweep.ts", "bin/booking-smoke.py"]
+adds = ["booking"]
+
+[[affected]]
+paths = ["worker/src/meetings/**", "bin/meeting-smoke.py"]
+adds = ["meeting"]
+
+[[affected]]
+paths = ["worker/src/meeting-find/**", "worker/src/meeting-placement/**", "worker/src/engine/**"]
+adds = ["meeting-find", "engine"]
+
+# Group-cost moves: meeting-find-smoke's S9-S14 drive them; meeting-smoke
+# covers the owned meetings they relocate.
+[[affected]]
+paths = ["worker/src/group-moves/**"]
+adds = ["meeting", "meeting-find"]
+
+[[affected]]
+paths = ["worker/src/delegations/**", "worker/src/auth/credential-route.ts"]
+adds = ["delegation"]
+
+[[affected]]
+paths = ["worker/src/auth/**", "worker/src/lifecycle/**", "worker/src/admin/**", "worker/src/confirm/**"]
+adds = ["identity", "delegation", "trial-posture", "lifecycle", "credential-loss"]
+
+[[affected]]
+paths = ["worker/src/middleware/**", "worker/src/db/quotas.ts", "worker/src/public-read/**"]
+adds = ["limits"]
+
+[[affected]]
+paths = ["worker/src/calendar-feed/**"]
+adds = ["feed"]   # already core
+
+[[affected]]
+paths = [
+  "worker/src/providers/**", "worker/src/index-providers.ts", "worker/src/webhooks/**",
+  "worker/src/planning/**", "worker/migrations/**", "worker/wrangler.toml",
+]
+adds = ["everything"]
+
+[[affected]]
+paths = [
+  "bin/_smoke_lib.py", "bin/_smoke_registry.py", "bin/smoke-runner.py", "bin/local-smoke.py",
+  "bin/local-suites.toml", "bin/fixtures/local/**", "worker/local/**",
+]
+adds = ["everything"]
+
+[[affected]]
+# The calendar-mocks SHA or a wrangler bump. The launcher's runtime conformance
+# test already runs on every non-Skip tier.
+paths = ["worker/package.json", "worker/package-lock.json"]
+adds = ["everything"]
+
+# Not in the plan's table: the remaining worker/src/ directories, so each one is
+# an explicit decision. Core already exercises them (resolve, commit, mail,
+# rendering, schemas); a feature's own handler or table adds its group below.
+[[affected]]
+paths = [
+  "worker/src/cron/**", "worker/src/db/**", "worker/src/diff/**", "worker/src/durable-objects/**",
+  "worker/src/handlers/**", "worker/src/mail/**", "worker/src/recurrence/**", "worker/src/schema/**",
+  "worker/src/types/**", "worker/src/util/**", "worker/src/web/**",
+]
+adds = []
+
+[[affected]]
+# LS6: the Monday cron and the cron dispatch.
+paths = ["worker/src/cron/monday-resolve.ts", "worker/src/cron/scheduled-entry.ts",
+         "bin/local-scenarios/time-driven.py"]
+adds = ["time-driven"]
+
+[[affected]]
+# LS3: the scenario, and the delegation grace its CL6 pins (the 48 h flip).
+paths = ["bin/local-scenarios/credential-loss.py", "worker/src/delegations/verified-recently.ts",
+         "worker/src/cron/delegation-maintenance.ts"]
+adds = ["credential-loss"]
+
+[[affected]]
+# LS2: the scenario, its fixture's seed, and the limits outside the plan's rows.
+paths = ["bin/local-scenarios/limits.py", "bin/near-quota-seed.py",
+         "worker/src/mail/outbound-cap.ts", "worker/src/db/pending-actions.ts"]
+adds = ["limits"]
+
+[[affected]]
+# LS4: the scenario (worker/src/lifecycle/** and account.ts map above).
+paths = ["bin/local-scenarios/lifecycle.py"]
+adds = ["lifecycle"]
+
+[[affected]]
+# LS1: the scenario, its crowd seed step and the helper both share.
+paths = ["bin/local-scenarios/many-accounts.py", "bin/local-crowd-seed.py", "bin/_local_crowd.py"]
+adds = ["many-accounts"]
+
+[[affected]]
+paths = ["worker/src/cron/renew-subscriptions.ts"]
+adds = ["multiuser", "provider-weather"]   # M8 renewal (core runs M1-M6); LS5 RENEW/EXPIRY
+
+[[affected]]
+# LS5: the webhook debounce (WH-*), the poll booking walk's write-failure
+# cap (POLL-*), the delegated poll-mode pass (PUSH-REFUSED), the scenario.
+paths = ["worker/src/durable-objects/resolve-coordinator.ts", "worker/src/polls/booking.ts",
+         "worker/src/cron/delegated-poll-pass.ts", "bin/local-scenarios/provider-weather.py"]
+adds = ["provider-weather"]
+
+[[affected]]
+paths = ["worker/src/cron/delegat*.ts", "worker/src/db/delegations.ts", "worker/src/handlers/delegations.ts"]
+adds = ["delegation"]
+
+[[affected]]
+paths = ["worker/src/db/polls.ts", "worker/src/handlers/polls.ts", "worker/src/web/poll-status-page.ts"]
+adds = ["poll"]
+
+[[affected]]
+paths = ["worker/src/db/booking*.ts", "worker/src/handlers/booking-page.ts"]
+adds = ["booking"]
+
+[[affected]]
+paths = ["worker/src/db/meeting-policy.ts"]
+adds = ["meeting"]
+
+[[affected]]
+paths = ["worker/src/handlers/meeting-find.ts"]
+adds = ["meeting-find"]
+
+[[affected]]
+paths = ["worker/src/handlers/account.ts", "worker/src/mail/lifecycle-templates.ts", "worker/src/mail/system-mailer.ts"]
+adds = ["lifecycle", "trial-posture"]
+
+[[affected]]
+paths = ["worker/src/web/provider-chooser-page.ts", "worker/src/web/sign-in-refused-page.ts"]
+adds = ["identity", "trial-posture"]
+
+
+# -----------------------------------------------------------------------------
+# The mutation table (card Q3; plan "Fidelity strategy" 5): `bin/local-smoke.py
+# --mutate` runs each row's harness with the row's fake quirk(s) on (calendar-mocks,
+# PUT /__fake/quirks) and checks what must happen:
+#   expect = "fail"  the named `step` goes red: the harness notices the provider
+#                    misbehaving (a step that stays green is a loose assertion);
+#   expect = "pass"  the harness rides the quirk out (tolerated).
+# A row passes on its verdict: ok; or gap, when `gap` names a known harness or
+# worker gap (today's outcome is the other one; reported, not fixed here, and a
+# failure as gap_closed once it closes). A quirk that never fired fails the row
+# (not_fired): it proves nothing. `scope = { callers = ["app"] }` keeps a quirk on
+# the worker's own calls, so the harness's setup and read-back stay honest.
+# Fields: id, run (+ providers, flags, as a suite entry), quirks and/or
+# quirk_profile, step (as the harness prints it; regression levels as L<n>),
+# expect, why, gap. No suite runs a row: --mutate is its own invocation (CI's
+# Full legs), so no Core or Full run turns a quirk on.
+#
+# The hostile profile has no row of its own: its throttles are unscoped, so they
+# hit the harness's setup reads first; hostile-throttles-resolve is its throttles
+# on the worker alone.
+#
+# Catalogue quirks with no row, and why (add one when a harness reaches it):
+#   push_https_only, graph_subscription_refused, subscription_refused: no harness
+#     arms a channel while the harness runs; M6's subscribe finds the one armed at
+#     sign-in (the quirk never fires). LS5 provider-weather.
+#   refresh_invalid_grant, refresh_interaction_required: no harness outlives the
+#     worker's provider access token, so the worker never refreshes (never fires).
+#     LS3 credential-loss, with a clock jump.
+#   graph_no_delete_notifications: no harness deletes a booking's event by hand
+#     (SR-31); booking --mode decline declines instead.
+#   send_as_unverified: delegation's D3.MAIL never reads send-as on this cast's
+#     route (never fires).
+#   msa_no_teams: no harness asks for a Teams meeting on the MSA.
+#   partial_scope_grant on Microsoft: Entra shows no consent page when a consented
+#     account signs in again (identity I6), so nothing is unticked (never fires);
+#     a first sign-in under it is LS3 / trial-posture ground.
+#   webhook_reorder: needs two notifications in flight on one subscription; the
+#     burst row covers held and released deliveries.
+# -----------------------------------------------------------------------------
+
+[[mutate]]
+id = "webhook-drop-multiuser"
+run = "multiuser-smoke.py --provider {provider} --levels 1,6"
+quirks = [{ name = "webhook_drop" }]
+step = "M6"
+expect = "fail"
+why = "B's calendar change never reaches the worker, so B is never replanned (runbook: M6 proves the fake's push delivery)"
+
+[[mutate]]
+id = "webhook-drop-webhook-check"
+run = "regression-smoke.py --provider {provider} --webhook-check"
+quirks = [{ name = "webhook_drop" }]
+step = "webhook-check"
+expect = "fail"
+why = "no notification, no webhook replan: the check must not find a replanned plan with a render_snapshot"
+
+[[mutate]]
+id = "webhook-duplicate-webhook-check"
+run = "regression-smoke.py --provider {provider} --webhook-check"
+quirks = [{ name = "webhook_duplicate" }]
+step = "webhook-check"
+expect = "pass"
+why = "a repeated notification is idempotent: one debounced replan, the same diff"
+
+[[mutate]]
+id = "webhook-delay-multiuser"
+run = "multiuser-smoke.py --provider {provider} --levels 1,6"
+quirks = [{ name = "webhook_delay", params = { ms = 3000 } }]
+step = "M6"
+expect = "pass"
+why = "a late notification still replans B well inside M6's 120 s budget"
+
+[[mutate]]
+id = "webhook-burst-multiuser"
+run = "multiuser-smoke.py --provider {provider} --levels 1,6"
+quirks = [{ name = "webhook_burst", params = { size = 3, maxHoldMs = 3000 } }]
+step = "M6"
+expect = "pass"
+why = "notifications held back and released together still replan B once"
+
+[[mutate]]
+id = "sync-token-gone-webhook-check"
+run = "regression-smoke.py --provider {provider} --webhook-check"
+quirks = [{ name = "sync_token_gone" }]
+step = "webhook-check"
+expect = "pass"
+why = "a stale sync token (Google 410 fullSyncRequired, Graph SyncStateNotFound) falls back to a full sync and the replan still lands"
+
+[[mutate]]
+id = "throttle-resolve"
+run = "regression-smoke.py --provider {provider} --levels 1"
+quirks = [{ name = "throttle", params = { status = 503 }, scope = { callers = ["app"] } }]
+step = "L1"
+expect = "fail"
+why = "a provider that throttles every read can't be planned against: L1's resolve must not answer 200 (it answers 500 internal_error today, see throttle-once-resolve)"
+
+[[mutate]]
+id = "throttle-once-resolve"
+run = "regression-smoke.py --provider {provider} --levels 1"
+quirks = [{ name = "throttle", params = { status = 429, n = 1 }, scope = { callers = ["app"] } }]
+step = "L1"
+expect = "pass"
+why = "one 429 with Retry-After: 1 is what both providers document as retry-with-backoff"
+gap = "worker bug: a single 429 on the resolve's event read (Google events.list, Graph delta) is a 500 internal_error; the worker neither retries nor answers 503 calendar_unavailable"
+
+[[mutate]]
+id = "write-rejected-commit"
+run = "regression-smoke.py --provider {provider} --levels 7"
+quirks = [{ name = "calendar_write_rejected", scope = { callers = ["app"] } }]
+step = "L7"
+expect = "fail"
+why = "a chunk the provider refuses to create is no commit (the worker answers a bare 500 today, an unhandled CalendarWriteRejectedError on the commit path)"
+
+[[mutate]]
+id = "write-rejected-poll"
+run = "poll-smoke.py --provider {provider}"
+quirks = [{ name = "calendar_write_rejected", scope = { callers = ["app"] } }]
+step = "P5"
+expect = "fail"
+why = "the booking walk stops at the first refused write and escalates: the poll is never booked"
+
+[[mutate]]
+id = "write-rejected-booking"
+run = "booking-smoke.py --provider {provider}"
+quirks = [{ name = "calendar_write_rejected", scope = { callers = ["app"] } }]
+step = "B6"
+expect = "fail"
+why = "a booker's claim whose calendar event is refused is not a confirmed booking"
+
+[[mutate]]
+id = "freebusy-stuck-meeting-find"
+run = "meeting-find-smoke.py --provider {provider}"
+providers = ["microsoft"]
+quirks = [{ name = "exchange_freebusy_stuck", scope = { callers = ["app"] } }]
+step = "S1"
+expect = "fail"
+why = "getSchedule error 5037 for everyone: the find can't read B's free/busy (422 attendee_availability_unknown)"
+
+[[mutate]]
+id = "revocation-lag-meeting-find"
+run = "meeting-find-smoke.py --provider {provider}"
+providers = ["google"]
+quirks = [{ name = "revocation_lag", params = { calls = 1000 } }]
+step = "S9"
+expect = "fail"
+why = "B's revoked share keeps granting past S9's wait: S9 must not judge the found meeting while A can still read B's free/busy (no resolve may decide with B readable); Microsoft's S9 skips (the harness doesn't toggle Exchange sharing)"
+
+[[mutate]]
+id = "sharing-delay-meeting"
+run = "meeting-smoke.py --provider {provider}"
+providers = ["google"]
+quirks = [{ name = "sharing_propagation_delay", params = { calls = 2 } }]
+step = "2A"
+expect = "pass"
+why = "a new share invisible for a couple of reads: 2A's wait-for-visibility rides it out (Microsoft's run shares nothing new)"
+
+[[mutate]]
+id = "rsvp-kept-meeting"
+run = "meeting-smoke.py --provider {provider}"
+providers = ["google"]
+quirks = [{ name = "rsvp_kept_on_time_change" }]
+step = "2F"
+expect = "fail"
+why = "2F checks a moved meeting's attendee RSVP went back to needsAction (Google's behaviour); Microsoft's 2F skips that check"
+
+[[mutate]]
+id = "partial-scope-resignin-google"
+run = "identity-smoke.py --provider {provider}"
+providers = ["google"]
+quirks = [{ name = "partial_scope_grant", params = { scopes = ["https://www.googleapis.com/auth/calendar.events"] } }]
+step = "I6"
+expect = "pass"
+why = "B unticks a scope at I6's re-sign-in, but include_granted_scopes unions B's existing grant (Google incremental auth): the grant is whole, no refusal page"
+
+[[mutate]]
+id = "unverified-email-identity"
+run = "identity-smoke.py --provider {provider}"
+providers = ["microsoft"]
+quirks = [{ name = "unverified_email_claim" }]
+step = "I6"
+expect = "fail"
+why = "an Entra email claim without xms_edov is ignored for the UPN, and the cast's B signs in as a UPN apart from its mailbox (cast.json b_upn): B's re-sign-in mints as the UPN, and mu-smoke-login refuses it against B's --login-hint (the mailbox), so I6 goes red; trusting the claim (nOAuth) would mint as the mailbox and pass. The UPN fallback itself is pinned by worker/test/auth/microsoft-identity-provider.test.ts"
+
+[[mutate]]
+id = "realistic-multiuser"
+run = "multiuser-smoke.py --provider {provider} --levels 1,6"
+quirk_profile = "realistic"
+step = "M6"
+expect = "pass"
+why = "the realistic profile (small propagation and webhook delays, an occasional duplicate) is what a healthy live run sees"
+
+[[mutate]]
+id = "hostile-throttles-resolve"
+run = "regression-smoke.py --provider {provider} --levels 1"
+# The hostile profile's two throttles, scoped to the worker: the profile itself
+# is unscoped, so it would throttle the harness's own blank-week read and crash
+# it before L1's resolve ever ran.
+quirks = [
+  { name = "throttle", params = { status = 429, n = 1, every = 4, retry_after = 1 }, scope = { callers = ["app"] } },
+  { name = "throttle", params = { status = 503, n = 1, every = 9, retry_after = 1 }, scope = { callers = ["app"] } },
+]
+step = "L1"
+expect = "pass"
+why = "intermittent 429 and 503 bursts with Retry-After are what both providers document as retry-with-backoff"
+gap = "worker bug (as throttle-once-resolve): the first throttled read of the resolve is a 500 internal_error, with no retry"

@@ -500,6 +500,30 @@ describe("resolveMeetingPoll (gated)", () => {
     expect(calls.book).toEqual([SLOT]);
   });
 
+  // Final review fix 1 (SR-51): a confirmed act-as resolve books on the
+  // actor's own pair, so the replay hands the engine deps.actorSubject.
+  for (const body of [{ action: "book", slotStartUtc: SLOT }, { action: "bookBest" }] as const) {
+    it(`${body.action}: the replay passes deps.actorSubject to the booking engine`, async () => {
+      const notify = new MockNotificationProvider();
+      const calendar = new MockCalendarProvider();
+      const app = makeApp(notify, calendar);
+      const pollId = await createDirect(app, notify);
+      await app.request(`/v1/polls/${pollId}/resolve`, { method: "POST", ...json(body, AGENT_AUTH) }, GATED);
+      const row = await env.DB.prepare("SELECT id, payload FROM pending_actions WHERE op = 'resolveMeetingPoll'").first<{ id: string; payload: string }>();
+      const seen: Array<{ actor?: string } | undefined> = [];
+      __setPollBookingEngineForTests({
+        bookPollSlot: async (_e, _id, _slot, opts) => { seen.push(opts); return { ok: true, eventId: "evt-1" }; },
+        maybeBookOnAllIn: async () => {},
+        bookBestNow: async (_e, _id, opts) => { seen.push(opts); return { ok: true, slotStartUtc: SLOT, eventId: "evt-best" }; },
+      });
+      const out = await getConfirmableOp("resolveMeetingPoll")!.replay(GATED, OWNER, JSON.parse(row!.payload), {
+        actionId: row!.id, actorSubject: "asst@org", calendarProvider: calendar, notificationProvider: notify,
+      });
+      expect(out.ok).toBe(true);
+      expect(seen).toEqual([{ actor: "asst@org" }]);
+    });
+  }
+
   it("book: a poll cancelled before confirm is not booked", async () => {
     const notify = new MockNotificationProvider();
     const app = makeApp(notify);
@@ -511,6 +535,31 @@ describe("resolveMeetingPoll (gated)", () => {
     expect(res.status).toBe(409);
     expect(await res.text()).toMatch(/cancelled/);
     expect(calls.book).toEqual([]);
+  });
+
+  it("book: a provider rejection of the event is 409 book_failed/calendar_write_rejected, with its own confirm-page copy (SR-32)", async () => {
+    const notify = new MockNotificationProvider();
+    const app = makeApp(notify);
+    const pollId = await createDirect(app, notify);
+    const booked: string[] = [];
+    __setPollBookingEngineForTests({
+      bookPollSlot: async (_e, _id, slot) => { booked.push(slot); return { ok: false, reason: "calendar_write_rejected" }; },
+      maybeBookOnAllIn: async () => {},
+      bookBestNow: async () => ({ ok: false, reason: "no_qualifying_slot" }),
+    });
+    // Ungated: the API answer carries the detail.
+    const direct = await app.request(`/v1/polls/${pollId}/resolve`, { method: "POST", ...json({ action: "book", slotStartUtc: SLOT }, HUMAN_AUTH) }, GATED);
+    expect(direct.status).toBe(409);
+    expect(await direct.json()).toMatchObject({ error: "book_failed", detail: "calendar_write_rejected" });
+    // Gated: the confirm page names the cause instead of the generic copy.
+    await app.request(`/v1/polls/${pollId}/resolve`, { method: "POST", ...json({ action: "book", slotStartUtc: SLOT }, AGENT_AUTH) }, GATED);
+    const res = await postConfirm(app, linkFrom(notify));
+    expect(res.status).toBe(409);
+    const html = await res.text();
+    expect(html).toMatch(/your calendar refused the event/);
+    expect(html).toMatch(/an attendee address, or a meeting option/);
+    expect(html).not.toMatch(/the booking didn(?:'|&#39;|&#x27;)t go through/);
+    expect(booked).toEqual([SLOT, SLOT]);
   });
 
   it("bookBest: answers 202, then books once on confirm", async () => {

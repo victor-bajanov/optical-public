@@ -3,6 +3,8 @@ import { env } from "cloudflare:test";
 import { ensureSubscription } from "../../src/webhooks/subscription-manager";
 import { MockCalendarProvider } from "../../src/providers/mock-calendar-provider";
 import { getCalendarSync, casCalendarSyncChannel } from "../../src/db/calendar-sync";
+import { upsertDiscovered } from "../../src/db/delegations";
+import { IdentityCredentialMissingError } from "../../src/auth/identity-store";
 
 /** Wraps env.DB so the upsertCalendarSync write (INSERT INTO calendar_sync)
  *  throws — simulates a D1 write failure right after a new Graph
@@ -547,6 +549,7 @@ describe("ensureSubscription — subject offboarded mid-flight (no stored grant)
       channel_expires_at: "2026-05-20T00:00:00Z",
       channel_resource_id: "res-old",
       channel_callback_url: "https://x/v1/webhook/google-calendar",
+      credential_subject: null,
     });
   });
 
@@ -557,5 +560,133 @@ describe("ensureSubscription — subject offboarded mid-flight (no stored grant)
     const row = await getCalendarSync(env.DB, "holder@example.com", "primary");
     expect(row?.channel_id).toBe("ch-new");
     expect(row?.channel_resource_id).toBe("res-new");
+  });
+});
+
+// Delegated access, card T5 test 2 (plan §4.6): a channel armed by another
+// credential than the one now resolved is rotated even when fresh; the PRIOR
+// channel is stopped through the PRIOR credential (the only one that can stop
+// it), the new one is armed through the new; a prior credential with no
+// grant left is skipped and logged, and the rotation still completes.
+describe("ensureSubscription — credential change (handover)", () => {
+  const P = "exec@org";
+  const D = "asst@org";
+  const URL_G = "https://x/v1/webhook/google-calendar";
+  const WED = new Date("2026-08-19T12:00:00Z"); // not a forced-rotate Sunday
+  const FRESH = new Date(WED.getTime() + 6 * 24 * 3600 * 1000).toISOString();
+
+  beforeEach(async () => {
+    for (const t of ["calendar_sync", "identity_tokens", "delegations", "users"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+  });
+
+  async function seedRow(credential: string | null, callback = URL_G) {
+    await env.DB.prepare(
+      "INSERT INTO calendar_sync (owner_subject, calendar_id, next_sync_token, channel_id, channel_token, channel_expires_at, channel_resource_id, channel_callback_url, credential_subject) VALUES (?, 'primary', 'sync-old', 'ch-old', 'secret', ?, 'res-old', ?, ?)",
+    ).bind(P, FRESH, callback, credential).run();
+  }
+
+  it("delegate-armed fresh channel + owner credential: rotates, stops the prior via the PRIOR credential", async () => {
+    await seedGrant(P);
+    await seedRow(D);
+    const own = new MockCalendarProvider();
+    const prior = new MockCalendarProvider();
+    const via = vi.fn(async (_c: string) => prior);
+    const r = await ensureSubscription({
+      db: env.DB, ownerSubject: P, calendar: own, callbackUrl: URL_G, now: WED,
+      credentialSubject: P, calendarForCredential: via,
+    });
+    expect(r.subscribed).toBe(true);
+    expect(own.getSubscribeCallCount()).toBe(1);
+    expect(via).toHaveBeenCalledWith(D);
+    expect(prior.getStoppedChannels()).toEqual([{ channelId: "ch-old", resourceId: "res-old" }]);
+    expect(own.getStoppedChannels()).toEqual([]);
+    const row = await getCalendarSync(env.DB, P, "primary");
+    expect(row?.channel_id).toMatch(/^mock-channel-/);
+    expect(row?.credential_subject).toBeNull();
+    expect(row?.next_sync_token).toBeNull();
+  });
+
+  it("owner-armed fresh channel + delegate credential: rotates and records the delegate", async () => {
+    await seedGrant(P);
+    await seedGrant(D);
+    await upsertDiscovered(env.DB, { owner: P, delegate: D, provider: "google", calendarTarget: P, accessRole: "writer" });
+    await seedRow(null);
+    const viaD = new MockCalendarProvider();
+    const priorOwn = new MockCalendarProvider();
+    const r = await ensureSubscription({
+      db: env.DB, ownerSubject: P, calendar: viaD, callbackUrl: URL_G, now: WED,
+      credentialSubject: D, calendarForCredential: async (c) => { expect(c).toBe(P); return priorOwn; },
+    });
+    expect(r.subscribed).toBe(true);
+    expect(priorOwn.getStoppedChannels()).toEqual([{ channelId: "ch-old", resourceId: "res-old" }]);
+    expect((await getCalendarSync(env.DB, P, "primary"))?.credential_subject).toBe(D);
+  });
+
+  it("a prior credential with no grant: the stop is skipped and logged without an address, rotation completes", async () => {
+    await seedGrant(P);
+    await seedRow(D);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const own = new MockCalendarProvider();
+    const r = await ensureSubscription({
+      db: env.DB, ownerSubject: P, calendar: own, callbackUrl: URL_G, now: WED,
+      credentialSubject: P,
+      calendarForCredential: async () => { throw new IdentityCredentialMissingError(); },
+    });
+    expect(r.subscribed).toBe(true);
+    expect((await getCalendarSync(env.DB, P, "primary"))?.channel_id).toMatch(/^mock-channel-/);
+    const line = warn.mock.calls.find((c) => c[0] === "channel_stop_skipped");
+    expect(line?.[1]).toEqual({ reason: "credential_missing", channelId: "ch-old", resourceId: "res-old" });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(D);
+    warn.mockRestore();
+  });
+
+  it("without a calendarForCredential the prior delegate-armed channel is not stopped with the wrong credential", async () => {
+    await seedGrant(P);
+    await seedRow(D);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const own = new MockCalendarProvider();
+    await ensureSubscription({ db: env.DB, ownerSubject: P, calendar: own, callbackUrl: URL_G, now: WED, credentialSubject: P });
+    expect(own.getStoppedChannels()).toEqual([]);
+    expect(warn.mock.calls.some((c) => c[0] === "channel_stop_skipped")).toBe(true);
+    warn.mockRestore();
+  });
+
+  it("a credential change never renews in place (the subscription belongs to the prior credential)", async () => {
+    await seedGrant(P);
+    await seedRow(D, "https://x/v1/webhook/microsoft-calendar");
+    const own = new MockCalendarProvider({ supportsRenew: true });
+    await ensureSubscription({
+      db: env.DB, ownerSubject: P, calendar: own, callbackUrl: "https://x/v1/webhook/microsoft-calendar", now: WED,
+      credentialSubject: P, calendarForCredential: async () => new MockCalendarProvider(),
+    });
+    expect(own.renewedChannelIds).toEqual([]);
+    expect(own.getSubscribeCallCount()).toBe(1);
+  });
+
+  it("the same credential and a fresh channel is still a no-op", async () => {
+    await seedGrant(D);
+    await upsertDiscovered(env.DB, { owner: P, delegate: D, provider: "google", calendarTarget: P, accessRole: "writer" });
+    await seedRow(D);
+    const cal = new MockCalendarProvider();
+    const r = await ensureSubscription({ db: env.DB, ownerSubject: P, calendar: cal, callbackUrl: URL_G, now: WED, credentialSubject: D });
+    expect(r.subscribed).toBe(false);
+    expect(cal.getSubscribeCallCount()).toBe(0);
+  });
+
+  it("rotate:true (moved calendar_target) rotates a fresh channel without renewing in place and nulls the sync token", async () => {
+    await seedGrant(D);
+    await upsertDiscovered(env.DB, { owner: P, delegate: D, provider: "microsoft", calendarTarget: P, accessRole: "write" });
+    await seedRow(D, "https://x/v1/webhook/microsoft-calendar");
+    const cal = new MockCalendarProvider({ supportsRenew: true });
+    const r = await ensureSubscription({
+      db: env.DB, ownerSubject: P, calendar: cal, callbackUrl: "https://x/v1/webhook/microsoft-calendar", now: WED,
+      credentialSubject: D, rotate: true,
+    });
+    expect(r.subscribed).toBe(true);
+    expect(cal.renewedChannelIds).toEqual([]);
+    expect(cal.getStoppedChannels()).toEqual([{ channelId: "ch-old", resourceId: "res-old" }]);
+    const row = await getCalendarSync(env.DB, P, "primary");
+    expect(row?.channel_id).toMatch(/^mock-channel-/);
+    expect(row?.next_sync_token).toBeNull();
   });
 });

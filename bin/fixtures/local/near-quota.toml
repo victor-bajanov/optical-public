@@ -1,0 +1,21 @@
+# The `near-quota` fixture (plan internal design notes,
+# "Local-only scenarios"; card LS2): A and B signed in, and A one row short of
+# every SR-02 per-owner quota (tasks 20,000, templates 500, and per rolling 365
+# days projects 500, polls 2,000, feeds 1,000), so bin/local-scenarios/limits.py
+# reaches each quota with one create instead of thousands.
+#
+# The seeded rows are inert: tasks `done`, templates active from 2099, polls
+# `cancelled`, feeds revoked (the 10-active-feed cap stays free), every id
+# `nq-…`. Building it runs near-quota-seed.py once, against the stack's own D1,
+# on the stack's virtual clock. The rolling-hour counters the scenario needs
+# (outbound mail, meeting-find audit rows) are not here: they are relative to
+# the run's clock, so the scenario seeds them itself.
+description = "A (admin) and B signed in; A one row short of every SR-02 quota (tasks, templates, projects, polls, feeds)."
+provider = "any"
+
+[cast]
+mint = "build"
+letters = ["A", "B"]
+
+[[seed]]
+run = "near-quota-seed.py"

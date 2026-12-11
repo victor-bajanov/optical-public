@@ -1,0 +1,8 @@
+B3 PASS — 4 bookable slot(s) on page 0 (has_more); first is 2026-09-03T09:00:00+10:00
+B6 PASS — claimed 2026-09-03T09:00:00+10:00 as booking bk_abc123 (location_kind=phone, with a note)
+ALL PASS
+CLEANUP — cleaned:
+  - booking bk_abc123 deleted
+CLEANUP — NOT cleaned:
+  - calendar event evt_123 DELETE answered 500
+  - CRITICAL: TURNSTILE_SECRET restore NOT verified: timeout — the booking page may still accept unchallenged claims. Re-run the secret put by hand and probe again.

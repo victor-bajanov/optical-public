@@ -5,6 +5,7 @@ import { MockCalendarProvider } from "../../src/providers/mock-calendar-provider
 import type { CalendarEvent } from "../../src/providers/types";
 import type { Fetcher } from "@cloudflare/workers-types";
 import { seedMissingDefaultContexts } from "../fixtures/seed-contexts";
+import { DELEGATION_TEST_ALLOWLIST } from "../fixtures/delegation-env";
 
 // A single owned movable meeting in the window: the signed-in user organises it
 // and one external attendee has accepted. start is well inside the window so it
@@ -99,6 +100,27 @@ describe("runResolve owned meetings", () => {
     // from external_pinned so it does not block itself.
     expect(captured.problem.external_pinned.find((p: any) => p.id === MEETING_ID)).toBeUndefined();
   });
+
+  // Delegated access, decision 37 (card T13): the import marks a meeting from
+  // a private event only under DELEGATION_ENABLED; flag off, rows are today's.
+  for (const [flag, marked] of [["true", true], ["false", false]] as const) {
+    it(`DELEGATION_ENABLED=${flag}: a private owned meeting's row ${marked ? "carries" : "omits"} source.private`, async () => {
+      const cal = new MockCalendarProvider({
+        events: [{ ...ownedMeetingEvent(), private: true }],
+        freeBusy: { "a@x.com": { busy: [] } },
+      });
+      const r = await runResolve({
+        env: { ...meetingEnv, DELEGATION_ENABLED: flag, MEMBERSHIP_ALLOWLIST: DELEGATION_TEST_ALLOWLIST, SOLVER: capturingSolver({ problem: null }) },
+        calendar: cal, windowStart: "2026-05-18T00:00:00Z", windowEnd: "2026-05-25T00:00:00Z",
+        accountEmail: "primary", trigger: "api",
+      });
+      expect(r.kind).toBe("ok");
+      const row = await env.DB.prepare("SELECT json_extract(body, '$.source') AS s FROM tasks WHERE owner_subject = 'primary'").first<{ s: string }>();
+      expect(JSON.parse(row!.s)).toEqual(marked
+        ? { kind: "meeting", external_id: MEETING_ID, private: true }
+        : { kind: "meeting", external_id: MEETING_ID });
+    });
+  }
 
   it("freezes an imminent meeting: not a solver task, still a busy block in external_pinned", async () => {
     // A large min-notice makes the meeting imminent (start < now + minNotice),

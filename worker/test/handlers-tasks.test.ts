@@ -5,7 +5,7 @@ import { atomicTask, chunkedDeepTask } from "./fixtures/tasks";
 import { OpenAPIHono } from "@hono/zod-openapi";
 import type { Env } from "../src/env";
 import type { CalendarProvider } from "../src/providers/calendar-provider";
-import { tasksApp } from "../src/handlers/tasks";
+import { tasksApp, MEETING_LOCKED_FIELDS } from "../src/handlers/tasks";
 import { MockCalendarProvider } from "../src/providers/mock-calendar-provider";
 import { SCHEDULER_CHUNK_ID_KEY } from "../src/providers/types";
 
@@ -620,6 +620,56 @@ describe("/v1/tasks — source.kind 'meeting' is server-owned (O9.5)", () => {
     expect(b.source).toEqual(MEETING_SOURCE);
   });
 
+  // Delegated access, decision 37 (card T13): source.private marks a meeting
+  // imported from a PRIVATE event (meetings/sync.ts). Server-owned like the
+  // meeting kind: no client can set it, and no PATCH can drop it.
+  async function seedPrivateMeetingRow(): Promise<string> {
+    const id = await seedMeetingRow();
+    await env.DB.prepare("UPDATE tasks SET body = json_set(body, '$.source.private', json('true')) WHERE id = ?").bind(id).run();
+    return id;
+  }
+
+  it("PATCH on a private meeting row still works, and keeps source.private (absent from the echoed source)", async () => {
+    const id = await seedPrivateMeetingRow();
+    const r1 = await patch(id, { priority: 61 });
+    expect(r1.status).toBe(200);
+    // Flag off (this suite): the response is today's shape (fix list 1d); the row keeps the mark.
+    expect(((await r1.json()) as { source: unknown }).source).toEqual(MEETING_SOURCE);
+    expect(await sourceOf(id)).toEqual({ ...MEETING_SOURCE, private: true });
+    const r2 = await patch(id, { priority: 62, source: MEETING_SOURCE });
+    expect(r2.status).toBe(200);
+    expect(await sourceOf(id)).toEqual({ ...MEETING_SOURCE, private: true });
+    const r3 = await patch(id, { source: { ...MEETING_SOURCE, private: false } });
+    expect(r3.status).toBe(200);
+    expect(await sourceOf(id)).toEqual({ ...MEETING_SOURCE, private: true });
+  });
+
+  it("flag off: GET and list never show source.private (fix list 1d)", async () => {
+    const id = await seedPrivateMeetingRow();
+    const one = (await (await SELF.fetch(`https://x/v1/tasks/${id}`, { headers: { Authorization: "Bearer tok" } })).json()) as { source: unknown };
+    expect(one.source).toEqual(MEETING_SOURCE);
+    const list = (await (await SELF.fetch("https://x/v1/tasks", { headers: { Authorization: "Bearer tok" } })).json()) as { tasks: Array<{ source: unknown }> };
+    expect(list.tasks[0]!.source).toEqual(MEETING_SOURCE);
+  });
+
+  it("a client can never set source.private (POST or PATCH): 400 invalid_source", async () => {
+    const r = await SELF.fetch("https://x/v1/tasks", {
+      method: "POST", headers: authedHeaders,
+      body: JSON.stringify({ ...atomicTask, source: { kind: "mcp", external_id: "e1", private: true } }),
+    });
+    expect(r.status).toBe(400);
+    expect(((await r.json()) as { error: string }).error).toBe("invalid_source");
+    const c = await SELF.fetch("https://x/v1/tasks", {
+      method: "POST", headers: authedHeaders,
+      body: JSON.stringify({ ...atomicTask, source: { kind: "mcp", external_id: "e1" } }),
+    });
+    const t = (await c.json()) as { id: string };
+    const p = await patch(t.id, { source: { kind: "mcp", external_id: "e1", private: true } });
+    expect(p.status).toBe(400);
+    expect(((await p.json()) as { error: string }).error).toBe("invalid_source");
+    expect(await sourceOf(t.id)).toEqual({ kind: "mcp", external_id: "e1" });
+  });
+
   it("PATCH on a meeting row accepts the stored source echoed back unchanged (GET-modify-PATCH round trip)", async () => {
     const id = await seedMeetingRow();
     const got = (await (await SELF.fetch(`https://x/v1/tasks/${id}`, { headers: { Authorization: "Bearer tok" } })).json()) as {
@@ -628,5 +678,75 @@ describe("/v1/tasks — source.kind 'meeting' is server-owned (O9.5)", () => {
     const r = await patch(id, { priority: 70, source: got.source });
     expect(r.status).toBe(200);
     expect(await sourceOf(id)).toEqual(MEETING_SOURCE);
+  });
+  // SR-04: what the meetings sync writes from the live event (title, length,
+  // start marker) and what would turn the meeting into something commit can't
+  // represent (chunks, group_policy, a non-meeting context) is server-owned on a
+  // meeting row. A change is refused as a whole, naming every offending field;
+  // an echo of the stored value is accepted (GET-modify-PATCH round trips).
+  describe("locked fields on a meeting row (SR-04)", () => {
+    async function bodyOf(id: string): Promise<Record<string, unknown>> {
+      const row = await env.DB.prepare("SELECT body FROM tasks WHERE id = ?").bind(id).first<{ body: string }>();
+      return JSON.parse(row!.body) as Record<string, unknown>;
+    }
+
+    it("exports the locked set", () => {
+      expect([...MEETING_LOCKED_FIELDS]).toEqual(["title", "context", "duration_minutes", "chunks", "group_policy", "earliest_start"]);
+    });
+
+    const changes: Record<string, unknown> = {
+      title: "Renamed",
+      context: "deep",
+      duration_minutes: 180,
+      chunks: [{ duration_minutes: 60 }, { duration_minutes: 60 }],
+      group_policy: { same_day: true, ordered: false },
+      earliest_start: "2026-05-21T03:00:00.000Z",
+    };
+    for (const [field, value] of Object.entries(changes)) {
+      it(`refuses a change of ${field} with 400 invalid_meeting_patch and writes nothing`, async () => {
+        const id = await seedMeetingRow();
+        const before = await bodyOf(id);
+        const r = await patch(id, { [field]: value, priority: 10 });
+        expect(r.status).toBe(400);
+        expect(await r.json()).toEqual({ error: "invalid_meeting_patch", fields: [field] });
+        expect(await bodyOf(id)).toEqual(before);
+      });
+    }
+
+    it("refuses clearing the start marker (earliest_start: null)", async () => {
+      const id = await seedMeetingRow();
+      const r = await patch(id, { earliest_start: null });
+      expect(r.status).toBe(400);
+      expect(await r.json()).toEqual({ error: "invalid_meeting_patch", fields: ["earliest_start"] });
+    });
+
+    it("names every offending field at once", async () => {
+      const id = await seedMeetingRow();
+      const before = await bodyOf(id);
+      const r = await patch(id, { duration_minutes: 180, title: "Renamed", priority: 10 });
+      expect(r.status).toBe(400);
+      expect(await r.json()).toEqual({ error: "invalid_meeting_patch", fields: ["title", "duration_minutes"] });
+      expect(await bodyOf(id)).toEqual(before);
+    });
+
+    it("accepts every stored locked value echoed back unchanged", async () => {
+      const id = await seedMeetingRow();
+      const got = (await (await SELF.fetch(`https://x/v1/tasks/${id}`, { headers: { Authorization: "Bearer tok" } })).json()) as Record<string, unknown>;
+      const r = await patch(id, {
+        title: got.title, context: got.context, duration_minutes: got.duration_minutes,
+        earliest_start: got.earliest_start, source: got.source, priority: 55,
+      });
+      expect(r.status).toBe(200);
+      const after = await bodyOf(id);
+      expect(after).toMatchObject({ title: "1:1 with Alex", context: "meeting", duration_minutes: 30, earliest_start: "2026-05-20T03:00:00.000Z", priority: 55 });
+    });
+
+    it("leaves an ordinary task's fields writable", async () => {
+      const c = await SELF.fetch("https://x/v1/tasks", { method: "POST", headers: authedHeaders, body: JSON.stringify(atomicTask) });
+      const t = (await c.json()) as { id: string };
+      const r = await patch(t.id, { title: "Renamed", duration_minutes: 45, earliest_start: "2026-05-21T03:00:00.000Z" });
+      expect(r.status).toBe(200);
+      expect(await bodyOf(t.id)).toMatchObject({ title: "Renamed", duration_minutes: 45 });
+    });
   });
 });

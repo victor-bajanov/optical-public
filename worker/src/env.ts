@@ -16,7 +16,10 @@ export interface Env {
   // platform types — the RPC stub satisfies it at runtime. OPTIONAL: a
   // deployment without the [[services]] block must degrade to the in-process
   // sequential path, never fail a resolve (see fanoutEligible()).
-  ENGINE_RPC?: import("./engine/fanout").EngineRpcBinding;
+  // Card M14: the same binding also serves the meeting find's per-person leaf
+  // (EngineRpc.pricePerson), typed by meeting-placement/leaf-rpc.ts so the
+  // engine module stays free of placement types.
+  ENGINE_RPC?: import("./engine/fanout").EngineRpcBinding & import("./meeting-placement/leaf-rpc").MeetingLeafBinding;
   // Workers Rate Limiting bindings for the public availability reads
   // (public-read/rate-limit.ts). Not vars: the limit and period are the
   // `simple = { limit, period }` of each env block's [[ratelimits]] entries
@@ -30,6 +33,13 @@ export interface Env {
   // Runbook §K "Public read cache and limits".
   PUBLIC_READ_IP_LIMITER?: import("./public-read/rate-limit").RateLimitBinding;
   PUBLIC_READ_TARGET_LIMITER?: import("./public-read/rate-limit").RateLimitBinding;
+  // SR-02: the per-subject /v1 write budget (middleware/write-limit.ts), the
+  // third [[ratelimits]] entry of every env block (600 / 60 s per bearer
+  // subject, the actor under act-as). Optional so an off-platform run fails
+  // open with one `v1_write_limiter_unbound` warning; deliberately NOT
+  // mirrored in vitest.workspace.ts (the suite's fixture subjects write far
+  // faster than any client). test/public-read/wiring.test.ts pins both.
+  V1_WRITE_LIMITER?: import("./public-read/rate-limit").RateLimitBinding;
 
   // Vars
   ACCESS_TEAM_DOMAIN: string;
@@ -168,6 +178,20 @@ export interface Env {
   // raw token instead of an operator pasting each invitee link. Prod omits
   // it → prod tokens can never read the mailbox. Stringly-typed.
   MICROSOFT_MAIL_READ_SCOPE_ENABLED?: string;
+  // Delegated access (plan internal design notes §4.11):
+  // exactly "true" lets an assistant operate an executive whose calendar the
+  // provider shares with them, and requests the delegation scopes
+  // (auth/delegation-scopes.ts). Anything else is off, and is the kill switch:
+  // the credential route returns the principal's own grant or throws, so
+  // delegated transport stops within the access-token cache TTL. Ships "false"
+  // in every env block; never on the hosted trial. Stringly-typed.
+  DELEGATION_ENABLED?: string;
+  // Delegated access, poll mode (cron/delegated-poll-pass.ts): the cadence,
+  // in minutes, at which a delegated principal with no live push channel is
+  // replanned from the */5 trigger. Unset/unparseable -> 15; 1-4 clamp up to
+  // 5 (the trigger period); "0" turns poll mode off (a kill switch). Only
+  // read when DELEGATION_ENABLED is "true". Stringly-typed.
+  DELEGATION_POLL_MINUTES?: string;
   // Public booking page master switch; anything other than "true" 404s every
   // /book route so a disabled deployment never advertises the feature.
   BOOKING_PAGE_ENABLED?: string;
@@ -242,6 +266,73 @@ export interface Env {
   // Per-subject outbound mail cap per UTC day (429 past it). Unset = code
   // default 50. Stringly-typed.
   OUTBOUND_MAIL_DAILY_CAP?: string;
+  // Meeting find call limits per rolling hour (meeting-find/config.ts):
+  // provider calls on one attendee's credential (default 120; over it the
+  // attendee's meetings are priced frozen) and attendee calls one requester's
+  // finds may cause (default 500; over it 429). "0" is a kill switch.
+  MEETING_FIND_ATTENDEE_HOURLY_CALLS?: string;
+  MEETING_FIND_REQUESTER_HOURLY_CALLS?: string;
+  // Internal meeting find (handlers/meeting-find.ts, meeting-find/config.ts).
+  // Master switch: exactly "true" enables findMeetingTime/bookMeetingTime;
+  // anything else is 403 feature_disabled after auth. Default OFF.
+  MEETING_FIND_ENABLED?: string;
+  // Group cost policy name (meeting-placement/policy.ts policyFor); unset or
+  // unknown -> normalised_sum (an unknown name is logged).
+  MEETING_FIND_COST_POLICY?: string;
+  // Finds per requester (actor) per rolling hour, over audit_log meeting_find
+  // rows. Unset/unparseable -> 20; "0" = no finds (kill switch).
+  MEETING_FIND_HOURLY_LIMIT?: string;
+  // Earliest start offered, minutes from now. Unset/unparseable -> 60.
+  MEETING_FIND_MIN_NOTICE_MINUTES?: string;
+  // K, the shortlisted slots priced exactly. Unset/unparseable -> 8; below 5
+  // clamps up to 5 (the maxOptions max).
+  MEETING_FIND_SHORTLIST?: string;
+  // The whole find's wall budget, seconds (provider reads included; may be
+  // fractional). Unset/unparseable -> 20; negative clamps to 0. "0" leaves no
+  // time for any exact solve: every option is priced from estimates and
+  // every person comes back certified: false (smoke only).
+  MEETING_FIND_WALL_BUDGET_S?: string;
+  // Wall guard on every engine pass of a what-if, ms. Unset/unparseable ->
+  // 300; negative clamps to 0. "0" stops every pass at once, so the find
+  // answers from estimates (certified: false); smoke only.
+  MEETING_FIND_PASS_TIME_LIMIT_MS?: string;
+  // Per-person fan-out (card M14, meeting-find/config.ts leafRunnerFor):
+  // exactly "true" prices each Optical participant's leaf over ENGINE_RPC
+  // (EngineRpc.pricePerson) when ENGINE_RPC is bound and there are at least 2
+  // Optical participants; otherwise leaves run in-process. A failed or
+  // timed-out leaf re-runs in-process and the find still answers
+  // (`meeting_find_fanout {leaves, rpc_failed, wall_ms}`). Ships dark:
+  // "false" in every wrangler.toml vars block.
+  MEETING_FIND_FANOUT?: string;
+  // Group-cost meeting moves (group-moves/config.ts; plan
+  // internal design notes "Flag and tunables").
+  // Flag: exactly "true" enables, and only with OWNED_MEETINGS_ENABLED="true".
+  // Default OFF; stated in every wrangler.toml vars block.
+  GROUP_COST_MOVES_ENABLED?: string;
+  // Tunables, left to the code defaults (not in wrangler.toml). Each:
+  // unset/unparseable -> default, negative -> 0, "0" turns that thing off.
+  // Placements (not reuses) per organiser per rolling hour. Default 12.
+  GROUP_MOVE_HOURLY_LIMIT?: string;
+  // Placements in one resolve. Default 3.
+  GROUP_MOVE_MAX_PER_RESOLVE?: string;
+  // Wall budget for all placements of one resolve, seconds. Default 15.
+  GROUP_MOVE_WALL_BUDGET_S?: string;
+  // Placement memo lifetime, minutes. Default 60.
+  GROUP_MOVE_REUSE_MINUTES?: string;
+  // Cool-down after a committed fit move, hours. Default 24.
+  GROUP_MOVE_FIT_COOLDOWN_HOURS?: string;
+  // A found meeting starting sooner than this (minutes) is not moved.
+  // Default 1440. Ordinary owned meetings use MEETING_MIN_NOTICE_MINUTES.
+  FOUND_MEETING_MIN_NOTICE_MINUTES?: string;
+  // Slots priced exactly. Unset -> MEETING_FIND_SHORTLIST's effective value;
+  // floor 2.
+  GROUP_MOVE_SHORTLIST?: string;
+  // Per engine pass wall guard, ms. Unset -> MEETING_FIND_PASS_TIME_LIMIT_MS's
+  // effective value.
+  GROUP_MOVE_PASS_TIME_LIMIT_MS?: string;
+  // Calls on one person's credential per rolling hour (finds and group moves
+  // summed). Unset -> MEETING_FIND_ATTENDEE_HOURLY_CALLS's effective value.
+  GROUP_MOVE_ATTENDEE_HOURLY_CALLS?: string;
   // When exactly "true", a different provider subject signing in with an
   // existing account's email is refused instead of rebinding. Default OFF.
   REFUSE_PROVIDER_REBIND?: string;

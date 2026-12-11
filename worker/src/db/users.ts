@@ -115,7 +115,7 @@ export function bumpLastSeenStmt(db: D1Database, subject: string, now: Date = ne
 export async function bumpLastSeenBestEffort(
   db: D1Database,
   subject: string,
-  via: "bearer" | "accept_link",
+  via: "bearer" | "accept_link" | "act_as",
   now: Date = new Date(),
 ): Promise<void> {
   try {

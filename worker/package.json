@@ -5,13 +5,16 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p test/local-fake",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:ci": "bash scripts/ci-test.sh",
     "migrate:local": "wrangler d1 migrations apply scheduler --local",
     "migrate:remote": "wrangler d1 migrations apply scheduler --remote",
-    "openapi:build": "tsx scripts/build-openapi.ts"
+    "openapi:build": "tsx scripts/build-openapi.ts",
+    "local:launch": "tsx local/launch.mjs",
+    "test:local": "tsx --test local/test/*.test.mjs",
+    "test:local-conformance": "node local/conformance/run.mjs"
   },
   "dependencies": {
     "@hono/zod-openapi": "^0.19.10",
@@ -24,9 +27,10 @@
     "@cloudflare/vitest-pool-workers": "^0.5.0",
     "@cloudflare/workers-types": "^4.20250327.0",
     "@fast-check/vitest": "^0.2.1",
+    "calendar-mocks": "git+https://github.com/victor-bajanov/calendar-mocks-public.git#a3f20757a14f77e52db2b0f301bb6d0c926c6851",
     "tsx": "^4.22.3",
     "typescript": "^5.8.2",
     "vitest": "^2.1.0",
-    "wrangler": "^4.6.0"
+    "wrangler": "4.92.0"
   }
 }

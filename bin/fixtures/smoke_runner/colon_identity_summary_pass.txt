@@ -1,0 +1,9 @@
+  I1: PASS  (1.0s)
+  I2: PASS  (1.1s)
+  I3: PASS  (1.2s)
+  I4: PASS  (1.3s)
+  I5: PASS  (1.4s)
+  I6: PASS  (1.5s)
+  I7: PASS  (0.2s)  SKIP: mail-read flag off, accept-link checks not run
+  I8: PASS  (1.7s)
+TOTAL pass=7 skipped=1 of 8

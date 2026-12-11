@@ -68,7 +68,10 @@ const AUTH = { Authorization: "Bearer fake" };
 
 async function seedPoll(over: Partial<Parameters<typeof createPoll>[1]> = {}) {
   const now = new Date();
-  const rangeStart = isoDate(now);
+  // From tomorrow: a range starting today puts the first paintable cell
+  // minutes from now, so a test that paints it can see it slip into the
+  // past between two requests (a 400 on a half-hour boundary).
+  const rangeStart = isoDate(new Date(now.getTime() + 86_400_000));
   const rangeEnd = isoDate(new Date(now.getTime() + 60 * 86_400_000));
   const deadlineUtc = new Date(now.getTime() + 90 * 86_400_000).toISOString();
   return createPoll(env.DB, {
@@ -230,7 +233,7 @@ describe("GET /poll/:id/status?t= (capability-token browser entry point)", () =>
     const poll = await seedPoll();
     const inviteeId = newInviteeId();
     const inviteeToken = await signCapabilityWithEnv(
-      { purpose: "poll-response", pollId: poll.id, inviteeId, subject: OWNER, ttlSeconds: 3600 },
+      { purpose: "poll-response", pollId: poll.id, inviteeId, subject: OWNER, expiresAt: Math.floor(Date.now() / 1000) + (3600) },
       TEST_ENV,
     );
     const app = appWith();

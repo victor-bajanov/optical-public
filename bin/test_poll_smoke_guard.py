@@ -408,5 +408,143 @@ def test_parse_args_runs_before_the_weekend_gate(monkeypatch, capsys):
     assert "REFUSING TO RUN" not in err
 
 
+# =============================================================================
+# R4: a green run that leaves residue exits 1, and the cleanup verifies the
+# wipe (post-wipe counts, wiped >= created) instead of trusting it.
+# =============================================================================
+
+
+def _main_env(monkeypatch, *, d1: bool):
+    _clear_poll_smoke_env(monkeypatch)
+    monkeypatch.setenv("SCHEDULER_URL", "https://scheduler-dev.example.com")
+    monkeypatch.setenv("A_BEARER", "tok")
+    monkeypatch.setenv("A_REFRESH", "refresh")
+    monkeypatch.setenv("A_EXPECTED_EMAIL", "a@example.com")
+    monkeypatch.setenv("INVITEE_A_EMAIL", "b@example.com")
+    monkeypatch.setenv("INVITEE_B_EMAIL", "c@example.com")
+    monkeypatch.setenv("POLL_SMOKE_ALLOW_ANY_DAY", "true")
+    if d1:
+        monkeypatch.setenv("D1_DATABASE_ID", smoke_lib.DEV_DB_ID)
+    monkeypatch.setattr(sys, "argv", ["poll-smoke.py", "--provider", "microsoft"])
+    monkeypatch.setattr(poll_smoke, "SchedulerClient", _FakeSchedForMain)
+    monkeypatch.setattr(poll_smoke, "make_calendar_client", lambda s, p: _FakeCalForMain())
+    monkeypatch.setattr(poll_smoke, "make_mail_reader", lambda s, p: _FakeReaderForMain())
+    for fn in ("run_nudge_check", "run_unhappy_mode", "run_hidden_invitee_mode",
+               "run_guestwait_mode", "run_bookbest_mode", "run_edit_mode"):
+        monkeypatch.setattr(poll_smoke, fn, lambda *a, **k: None)
+
+    def one_green_step(env, sched, cal, public, state):
+        state.poll_ids.add("POLL1")
+        state.ok("P1", "created")
+
+    monkeypatch.setattr(poll_smoke, "run_happy_path", one_green_step)
+
+
+class _FakeD1:
+    env_name = "dev"  # PollSmokeEnv.from_environ reads it via wrangler_env_for
+
+    def __init__(self, ids, residue):
+        self.ids = ids
+        self.residue = residue
+        self.executed = []
+
+    def query(self, sql):
+        if sql.startswith("SELECT id FROM polls"):
+            return [{"id": i} for i in self.ids]
+        for table, n in self.residue.items():
+            if f"FROM {table} " in sql:
+                return [{"n": n}]
+        raise AssertionError(f"unexpected query {sql}")
+
+    def execute(self, sql):
+        self.executed.append(sql)
+
+    def execute_changes(self, sql):
+        self.executed.append(sql)
+        return 1
+
+
+def _run_main():
+    try:
+        return poll_smoke.main()
+    finally:
+        poll_smoke.configure_mail_reader(None)
+
+
+def test_main_exits_1_when_cleanup_could_not_run(monkeypatch, capsys):
+    _main_env(monkeypatch, d1=False)
+    assert _run_main() == 1
+    out = capsys.readouterr().out
+    assert "CLEANUP — NOT cleaned:" in out
+    assert "ALL PASS" not in out
+
+
+def test_main_exits_0_when_the_wipe_is_verified(monkeypatch, capsys):
+    _main_env(monkeypatch, d1=True)
+    fake = _FakeD1(["POLL1"], {"polls": 0, "poll_invitees": 0, "bookings": 0})
+    monkeypatch.setattr(poll_smoke, "d1_for_db_id", lambda db_id, root: fake)
+    assert _run_main() == 0
+    assert "ALL PASS" in capsys.readouterr().out
+    assert any(s.startswith("DELETE FROM polls") for s in fake.executed)
+    # the organiser's mail cap counter is reset before any step runs
+    assert fake.executed[0].startswith("DELETE FROM outbound_mail_counts WHERE subject = ")
+
+
+def test_main_exits_1_when_rows_survive_the_wipe(monkeypatch, capsys):
+    _main_env(monkeypatch, d1=True)
+    fake = _FakeD1(["POLL1"], {"polls": 0, "poll_invitees": 2, "bookings": 0})
+    monkeypatch.setattr(poll_smoke, "d1_for_db_id", lambda db_id, root: fake)
+    assert _run_main() == 1
+    out = capsys.readouterr().out
+    assert "poll_invitees: 2 row(s) left after the wipe" in out
+
+
+def test_main_hands_the_calendar_to_every_mode_that_rereads_an_event(monkeypatch):
+    _main_env(monkeypatch, d1=False)
+    cal = _FakeCalForMain()
+    monkeypatch.setattr(poll_smoke, "make_calendar_client", lambda s, p: cal)
+    seen = {}
+    for fn in ("run_happy_path", "run_unhappy_mode", "run_hidden_invitee_mode",
+               "run_guestwait_mode", "run_bookbest_mode", "run_edit_mode"):
+        monkeypatch.setattr(poll_smoke, fn, lambda env, sched, c, public, state, _fn=fn: seen.__setitem__(_fn, c))
+    _run_main()
+    assert set(seen) == {"run_happy_path", "run_unhappy_mode", "run_hidden_invitee_mode",
+                         "run_guestwait_mode", "run_bookbest_mode", "run_edit_mode"}
+    assert all(c is cal for c in seen.values())
+
+
+
+def test_main_deletes_the_plans_p6_stored_and_counts_a_failed_delete_as_residue(monkeypatch, capsys):
+    _main_env(monkeypatch, d1=True)
+    fake = _FakeD1(["POLL1"], {"polls": 0, "poll_invitees": 0, "bookings": 0})
+    monkeypatch.setattr(poll_smoke, "d1_for_db_id", lambda db_id, root: fake)
+
+    def green_with_plans(env, sched, cal, public, state):
+        state.poll_ids.add("POLL1")
+        state.plan_hashes.update({"H1", "H2"})
+        state.ok("P1", "created")
+
+    monkeypatch.setattr(poll_smoke, "run_happy_path", green_with_plans)
+    calls = []
+
+    class Sched(_FakeSchedForMain):
+        def request(self, method, path, **kw):
+            import httpx as _httpx
+            calls.append((method, path))
+            req = _httpx.Request(method, "https://x" + path)
+            if path == "/v1/plans/H1":
+                return _httpx.Response(204 if method == "DELETE" else 404, request=req)
+            if path == "/v1/plans/H2":
+                return _httpx.Response(409, json={"error": "already_committed"}, request=req)
+            return super().request(method, path, **kw)
+
+    monkeypatch.setattr(poll_smoke, "SchedulerClient", Sched)
+    assert _run_main() == 1
+    out = capsys.readouterr().out
+    assert ("DELETE", "/v1/plans/H1") in calls and ("GET", "/v1/plans/H1") in calls
+    assert "proposed plan H1 deleted" in out
+    assert "proposed plan H2 NOT deleted" in out
+
+
 if __name__ == "__main__":
     sys.exit(__import__("pytest").main([__file__, "-v"]))

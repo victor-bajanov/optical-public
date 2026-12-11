@@ -63,13 +63,56 @@ the calendar.acls scope (two-account: C; three-account: A, B, C).
 NOTE: most scenarios RESOLVE (propose) only and assert on the proposed plan, so
 no Google notifications are sent. The exceptions are M1 (three-account) and 2F
 (two-account), which COMMIT the proposed move — sending sendUpdates=all to the
-attendee — to exercise the commit path end to end (M1 verifies the Google event
-was patched off its slot; 2F verifies the committed meeting is then frozen).
+attendee — to exercise the commit path end to end. Both then re-read what the
+commit must have changed: tasks.last_committed_move_at in D1, the organiser's
+event at the committed slot (M1: Y2), the attendee's RSVP reset to needsAction
+on the organiser's copy, and the attendee's own copy at the new slot. 2F also
+re-resolves and asserts the meeting's movable_verdict is commit_stability.
+
+Every resolve's meeting task carries the worker's movable_verdict {at, ok,
+reason}; each scenario asserts it (ok:true on the placement scenarios,
+reason attendee_availability_unknown on 2B/M2/M3), since three freeze reasons
+share the attendee_availability_unknown warning. Once any scenario has
+imported its meeting, a later missing import is a FAIL, not a SKIP. Cleanup
+re-lists tasks, events and sharing after deleting them; any residue exits 1.
+
+Group-cost moves (GROUP_COST_MOVES_ENABLED, on in the smoke deployments;
+reviewed for card G14 of internal design notes).
+Every attendee here is an Optical user (C in two-account mode; A, B, C in three),
+so with the flag on each scenario with a pinned competitor (2A, 2D, 2E, 2F,
+M1) is a displaced ordinary meeting, placed at group cost. Every expectation
+is kept, because it still holds:
+  - 2A, 2E, M1 (Y2) and 2D (Y1): the seeded hours leave X, Y1, Y2 on the
+    Tuesday and the same times on other days. The attendee's block at Y1 is
+    hard busy in their own week, and a priced attendee's hard busy
+    constrains (G-D10a). The organiser's churn makes any other day their
+    worst slot (normalised to 1), while the attendee's fit gap between Y2
+    and a plateau slot stays under their width, so Y2 wins; with no block,
+    Y1 costs nobody anything. Past the group-move hourly limit the fallback
+    is today's organiser-only move, to the same slot.
+  - 2C: nothing moves it, so it is never a candidate.
+  - 2B, M2, M3: an Optical attendee the organiser can't read is an ordinary
+    attendee, and the not_declined policy names them, so the meeting freezes
+    (attendee_availability_unknown) before any placement; on Microsoft the
+    unreadable attendee is an outside address, as today.
+  - 2F: commit's re-check reads the attendee over the new slot, free, so the
+    move commits; the re-resolve freezes it on commit_stability as today.
+  - Verdicts stay ok:true for a group-placed ordinary meeting (G-D15).
+One proof is weaker with the flag on: 2E's Y2 then follows from C being a
+priced Optical invitee, not from the not_declined policy alone. The policy
+half is proven by the worker's test/planning/group-constraining-set.test.ts,
+or by this harness on a smoke deployment with the flag off. Pinning it here would need a
+calendar-only C with a block (C offboarded), which would make this harness
+token-destructive; not done. Group pricing itself is smoked by
+bin/meeting-find-smoke.py S9-S14.
 
 Requires:
   SCHEDULER_URL, D1_DATABASE_ID (dev db)
   B_BEARER/B_REFRESH/B_EXPECTED_EMAIL, C_BEARER/C_REFRESH/C_EXPECTED_EMAIL
   (three-account mode also requires A_BEARER/A_REFRESH/A_EXPECTED_EMAIL)
+  MS2_ATTENDEE_EMAIL (--provider microsoft with 2B, M2 or M3): an address
+  outside the tenant, their unreadable attendee; a Microsoft run never hides
+  a calendar
 
 Usage:
   op run --env-file=.env -- uv run bin/meeting-smoke.py            # two-account
@@ -84,7 +127,8 @@ import importlib.util
 import os
 import sys
 import time as _time
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -118,6 +162,7 @@ post_resolve = _smoke_lib.post_resolve
 post_commit = _smoke_lib.post_commit
 set_self_response = _smoke_lib.set_self_response
 rsvp_as_attendee = _smoke_lib.rsvp_as_attendee
+_next_monday = _smoke_lib.next_monday
 # Shared preflight guard (WP4): bin/multiuser-smoke.py's check_whoami became
 # a thin binding to this same _smoke_lib helper — see its own module for the
 # minimal change. Both harnesses' preflight now run the identical check.
@@ -404,13 +449,6 @@ def gen_layout(monday: date, label: str, home_tz: str = HOME_TZ) -> SlotLayout:
 # =============================================================================
 
 
-def _next_monday(day: date) -> date:
-    days = (7 - day.weekday()) % 7
-    if days == 0:
-        days = 7
-    return day + timedelta(days=days)
-
-
 def _event_end_date(ev: dict) -> date | None:
     for key in ("end", "start"):
         slot = ev.get(key) or {}
@@ -469,22 +507,31 @@ def find_blank_monday_multi(cals: list[CalendarClientLike], start_after: date) -
 
 def wait_for_visibility(viewer_cal: CalendarClientLike, target_email: str,
                         want_visible: bool, time_min: str, time_max: str,
-                        timeout: float = 120.0, interval: float = 5.0) -> None:
+                        provider: str = "google", timeout: float | None = None,
+                        interval: float | None = None, owner_label: str = "the owner") -> None:
     """Poll freeBusy.query from `viewer_cal`'s side until `target_email`'s
     readability matches want_visible, or fail with an explicit propagation
-    message. Google applies an ACL change to free/busy with lag, so callers
-    invoke this after every grant/revoke before relying on the new topology."""
-    deadline = _time.monotonic() + timeout
-    last: dict = {}
-    while _time.monotonic() < deadline:
-        last = viewer_cal.query_freebusy([target_email], time_min, time_max)
-        if visibility_matches(last, target_email, want_visible):
-            return
-        _time.sleep(interval)
+    message. The provider applies a sharing change to free/busy with lag
+    (Google's ACL ~2 min, Exchange's org-default calendarPermissions up to
+    ~10), so callers invoke this after every grant/revoke before relying on
+    the new topology; the budget is _smoke_lib.sharing_propagation_timeout."""
+    timeout = _smoke_lib.sharing_propagation_timeout(provider) if timeout is None else timeout
+    interval = _smoke_lib.sharing_poll_interval(provider) if interval is None else interval
     state = "visible" if want_visible else "invisible"
+    last: dict = {}
+
+    def check() -> bool:
+        nonlocal last
+        last = viewer_cal.query_freebusy([target_email], time_min, time_max)
+        return visibility_matches(last, target_email, want_visible)
+
+    if _smoke_lib.poll_sharing(check, timeout=timeout, interval=interval,
+                               what=f"{target_email} to read {state}"):
+        return
     raise AssertionError(
         f"topology did not propagate: {target_email} expected {state} within "
-        f"{timeout:.0f}s; last freebusy={last!r}"
+        f"{timeout:.0f}s ({_smoke_lib.sharing_propagation_hint(provider, owner_label, want_visible)}); "
+        f"last freebusy={last!r}"
     )
 
 
@@ -530,23 +577,29 @@ def task_is_harness_owned(task: dict, meeting_event_ids: set[str]) -> bool:
     return False
 
 
-def find_meeting_task_id_in(tasks: list[dict], meeting_event_id: str) -> str | None:
-    """UUID of the meeting task whose source.external_id == meeting_event_id."""
+def find_meeting_task_in(tasks: list[dict], meeting_event_id: str) -> dict | None:
+    """The meeting task whose source.external_id == meeting_event_id."""
     for t in tasks:
         src = t.get("source") or {}
-        if src.get("kind") == "meeting" and src.get("external_id") == meeting_event_id:
-            tid = t.get("id")
-            if isinstance(tid, str):
-                return tid
+        if (src.get("kind") == "meeting" and src.get("external_id") == meeting_event_id
+                and isinstance(t.get("id"), str)):
+            return t
     return None
 
 
-def find_meeting_task_id(sched: SchedulerClient, meeting_event_id: str) -> str | None:
-    """Return the UUID of the meeting task this harness created (correlated by the
-    Google event id), or None if the feature is OFF / not yet imported."""
+def find_meeting_task_id_in(tasks: list[dict], meeting_event_id: str) -> str | None:
+    """UUID of the meeting task whose source.external_id == meeting_event_id."""
+    t = find_meeting_task_in(tasks, meeting_event_id)
+    return t["id"] if t else None
+
+
+def fetch_meeting_task(sched: SchedulerClient, meeting_event_id: str) -> dict | None:
+    """The meeting task this harness created (correlated by the calendar event
+    id, with its resolve-stamped movable_verdict), or None if the feature is
+    OFF / not yet imported."""
     r = sched.request("GET", "/v1/tasks")
     r.raise_for_status()
-    return find_meeting_task_id_in(r.json().get("tasks", []), meeting_event_id)
+    return find_meeting_task_in(r.json().get("tasks", []), meeting_event_id)
 
 
 def delete_mtgsmoke_tasks(sched: SchedulerClient, meeting_event_ids: set[str] = frozenset()) -> None:
@@ -560,15 +613,14 @@ def delete_mtgsmoke_tasks(sched: SchedulerClient, meeting_event_ids: set[str] = 
             sched.request("DELETE", f"/v1/tasks/{t['id']}")
 
 
-def delete_mtgsmoke_calendar_events(cal: CalendarClientLike, monday: date) -> None:
+def delete_mtgsmoke_calendar_events(cal: CalendarClientLike, monday: date, home_tz: str | None) -> None:
     """Delete all harness-created calendar events in the week of monday.
     send_updates=False explicit (review fix #8: CalendarClient.delete_event's
     default is now None/no-suppression, matching every OTHER caller's pre-
     WP4 expectations) — this cleanup path folds in the old delete_event_
     quietly helper's always-quiet behaviour, since these deletes are harness
     teardown, not a real cancellation a real attendee should be notified of."""
-    time_min = f"{monday.isoformat()}T00:00:00Z"
-    time_max = f"{(monday + timedelta(days=7)).isoformat()}T00:00:00Z"
+    time_min, time_max = _smoke_lib.local_week_span(monday, home_tz)
     for ev in cal.list_events(time_min, time_max):
         if ev.get("summary", "").startswith(_MS_EVENT_PREFIX):
             cal.delete_event(ev["id"], send_updates=False)
@@ -625,6 +677,274 @@ def assert_unknown_warning_absent(warnings: list[str], label: str) -> None:
         )
 
 
+# Harness-vs-worker clock tolerance for "this happened during the scenario"
+# checks on worker-written instants (movable_verdict.at, last_committed_move_at).
+CLOCK_SKEW_S = 120.0
+
+
+def assert_verdict(task: dict | None, ok: bool, reason: str | None,
+                   since: datetime, label: str = "verdict",
+                   until: datetime | None = None) -> None:
+    """Raise unless the meeting task's resolve-stamped `movable_verdict` is
+    exactly {ok, reason} and was stamped in [since, until] (± CLOCK_SKEW_S).
+
+    The verdict is the only place the worker says WHY a meeting was frozen:
+    attendee_availability_unknown, no_constraining_attendees and
+    no_availability_windows all emit the same `attendee_availability_unknown`
+    warning, so the warning alone can't tell them apart. The time window
+    rules out a verdict left by an earlier resolve."""
+    if task is None:
+        raise AssertionError(f"{label}: meeting task missing; cannot read movable_verdict")
+    v = task.get("movable_verdict")
+    if not isinstance(v, dict) or "ok" not in v or "at" not in v:
+        raise AssertionError(f"{label}: meeting task has no movable_verdict (got {v!r})")
+    if v.get("ok") is not ok or v.get("reason") != reason:
+        raise AssertionError(
+            f"{label}: movable_verdict is ok={v.get('ok')!r} reason={v.get('reason')!r}, "
+            f"expected ok={ok!r} reason={reason!r}")
+    try:
+        at = _iso_to_dt(str(v["at"]))
+    except ValueError:
+        raise AssertionError(f"{label}: movable_verdict.at unparseable: {v['at']!r}") from None
+    skew = timedelta(seconds=CLOCK_SKEW_S)
+    if at < since - skew:
+        raise AssertionError(
+            f"{label}: movable_verdict.at {v['at']!r} is before the scenario began "
+            f"({since.isoformat()}); it is a stale verdict, not this resolve's")
+    if until is not None and at > until + skew:
+        raise AssertionError(
+            f"{label}: movable_verdict.at {v['at']!r} is after {until.isoformat()}")
+
+
+RSVP_RESET_MS_SKIP = ("RSVP-reset check SKIP: Exchange response reset not verified; "
+                      "attendee copy moved is the Microsoft proof")
+
+
+def committed_move_stamp_sql(task_id: str) -> str:
+    return f"SELECT last_committed_move_at FROM tasks WHERE id = {sql_str(task_id)}"
+
+
+def assert_move_stamp(rows: list[dict], since: datetime, label: str) -> None:
+    """Raise unless D1's tasks.last_committed_move_at is set and no earlier
+    than `since` (± CLOCK_SKEW_S). Commit stamps it only after a real PATCH."""
+    stamp = rows[0].get("last_committed_move_at") if rows else None
+    if not stamp:
+        raise AssertionError(
+            f"{label}: tasks.last_committed_move_at is not set after commit (rows={rows!r}); "
+            f"the commit did not record a meeting move")
+    if _iso_to_dt(str(stamp)) < since - timedelta(seconds=CLOCK_SKEW_S):
+        raise AssertionError(
+            f"{label}: last_committed_move_at {stamp!r} predates the commit "
+            f"({since.isoformat()})")
+
+
+def assert_rsvp_reset(responses: dict[str, str], email: str, label: str) -> None:
+    """Raise unless `email`'s responseStatus on the organiser's copy is back
+    at needsAction: a time change resets the attendee's RSVP."""
+    got = responses.get(email.lower())
+    if got != "needsAction":
+        raise AssertionError(
+            f"{label}: {email}'s RSVP on the organiser's copy is {got!r} after the "
+            f"committed move, expected 'needsAction' (a time change resets it)")
+
+
+def find_event_in(events: list[dict], *, event_id: str | None = None,
+                  summary: str | None = None) -> dict | None:
+    for ev in events:
+        if event_id is not None and ev.get("id") == event_id:
+            return ev
+        if summary is not None and ev.get("summary") == summary:
+            return ev
+    return None
+
+
+def assert_event_at(ev: dict | None, slot_iso: str, label: str) -> None:
+    """Raise unless the (normalised) calendar event starts at slot_iso."""
+    if ev is None:
+        raise AssertionError(f"{label}: event not found on the calendar")
+    start = (ev.get("start") or {}).get("dateTime", "")
+    if not _instants_close(start, slot_iso):
+        raise AssertionError(f"{label}: event starts at {start!r}, expected {slot_iso!r}")
+
+
+def assert_event_length(ev: dict | None, minutes: int, label: str) -> None:
+    """Raise unless the (normalised) calendar event is exactly `minutes` long.
+    A committed move keeps the meeting's live length (SR-04)."""
+    if ev is None:
+        raise AssertionError(f"{label}: event not found on the calendar")
+    start = (ev.get("start") or {}).get("dateTime", "")
+    end = (ev.get("end") or {}).get("dateTime", "")
+    try:
+        got = (datetime.fromisoformat(end.replace("Z", "+00:00"))
+               - datetime.fromisoformat(start.replace("Z", "+00:00")))
+    except ValueError:
+        raise AssertionError(f"{label}: event has no readable start/end ({start!r}, {end!r})") from None
+    if got != timedelta(minutes=minutes):
+        raise AssertionError(
+            f"{label}: event is {got.total_seconds() / 60:g} minutes long, expected {minutes} "
+            f"(a committed move must keep the meeting's length)")
+
+
+def assert_meeting_length_locked(sched: SchedulerClient, task: dict, label: str) -> None:
+    """SR-04 pin: a client cannot change an imported meeting's length. A PATCH
+    of duration_minutes (+15) must be refused with 400 invalid_meeting_patch
+    naming the field, the task must still show its stored length, and an echo
+    of the stored value must be accepted (GET-modify-PATCH round trips). Three
+    /v1 calls, no calendar traffic."""
+    tid = task.get("id")
+    stored = task.get("duration_minutes")
+    if not isinstance(tid, str) or not isinstance(stored, int):
+        raise AssertionError(f"{label}: meeting task has no id/duration_minutes to pin: {task!r}")
+    r = sched.request("PATCH", f"/v1/tasks/{tid}", json={"duration_minutes": stored + 15})
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    if r.status_code != 400:
+        raise AssertionError(
+            f"{label}: PATCH duration_minutes {stored + 15} on meeting task {tid} was accepted "
+            f"({r.status_code}); a meeting's length must be locked (400 invalid_meeting_patch)")
+    if not isinstance(body, dict) or body.get("error") != "invalid_meeting_patch" \
+            or "duration_minutes" not in (body.get("fields") or []):
+        raise AssertionError(
+            f"{label}: PATCH duration_minutes on meeting task {tid} answered 400 {body!r}, "
+            f"expected invalid_meeting_patch naming duration_minutes")
+    g = sched.request("GET", f"/v1/tasks/{tid}")
+    got = g.json().get("duration_minutes") if g.status_code == 200 else None
+    if got != stored:
+        raise AssertionError(
+            f"{label}: meeting task {tid} reads duration_minutes {got!r} after the refused "
+            f"PATCH, expected {stored}")
+    e = sched.request("PATCH", f"/v1/tasks/{tid}", json={"duration_minutes": stored})
+    if e.status_code != 200:
+        raise AssertionError(
+            f"{label}: echoing meeting task {tid}'s stored duration_minutes answered "
+            f"{e.status_code}, expected 200 (an unchanged value is accepted)")
+
+
+def poll_until(check, timeout: float, interval: float = 2.0, sleep=None) -> None:
+    """Call `check` until it stops raising AssertionError or `timeout`
+    elapses; then re-raise its last AssertionError. Always calls it once."""
+    deadline = _time.monotonic() + timeout
+    while True:
+        try:
+            check()
+            return
+        except AssertionError:
+            if _time.monotonic() >= deadline:
+                raise
+        (sleep or _time.sleep)(interval)
+
+
+def _utc(iso: str) -> datetime:
+    dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def webhook_plan_since(plans: list[dict], since_iso: str, slot_iso: str) -> str | None:
+    """The plan_hash of a pending plan (GET /v1/plans) created at or after
+    `since_iso` whose window covers `slot_iso`, or None. Before the harness's
+    own resolve, that is the organiser's webhook replan of the week."""
+    since, slot = _utc(since_iso), _utc(slot_iso)
+    for p in plans:
+        w = p.get("window") or {}
+        if not (p.get("created_at") and w.get("start") and w.get("end")):
+            continue
+        if _utc(p["created_at"]) >= since and _utc(w["start"]) <= slot < _utc(w["end"]):
+            return p.get("plan_hash")
+    return None
+
+
+# Creating the meeting fires the organiser's webhook: a 10 s debounce
+# (DEBOUNCE_MS) plus the provider's notification delay, then a replan of the week.
+WEBHOOK_REPLAN_WAIT_S = 60.0
+
+
+def wait_for_webhook_replan(sched, since_iso: str, slot_iso: str, label: str,
+                            timeout: float = WEBHOOK_REPLAN_WAIT_S) -> None:
+    """Let the organiser's webhook replan of the meeting's week land before
+    the harness resolves, so it can't supersede the plan about to be
+    committed. Best effort: a replan with nothing to change stores no plan,
+    so the wait ends with a note, not a failure (commit_surviving_supersede
+    covers a later one)."""
+    def check() -> None:
+        r = sched.request("GET", "/v1/plans")
+        r.raise_for_status()
+        if webhook_plan_since(r.json().get("plans") or [], since_iso, slot_iso) is None:
+            raise AssertionError("no webhook replan yet")
+    try:
+        poll_until(check, timeout, interval=3.0)
+        print(f"{label}: organiser's webhook replan landed; resolving now")
+    except AssertionError:
+        print(f"{label} note: no webhook replan within {timeout:.0f}s; resolving anyway")
+
+
+COMMIT_SUPERSEDE_ATTEMPTS = 3
+
+
+class GateSkipped(Exception):
+    """resolve_and_gate found the feature off inside a resolve_check: the
+    scenario SKIPs (not an AssertionError, so no retry or FAIL)."""
+
+
+def _iso_now() -> str:
+    return (datetime.now(tz=timezone.utc) - timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def commit_surviving_supersede(resolve_check, commit, label: str,
+                               attempts: int = COMMIT_SUPERSEDE_ATTEMPTS):
+    """Resolve (resolve_check: re-runs the scenario's assertions and returns
+    the resolve body) and commit its plan. A 404 means a webhook replan of the
+    same week superseded (deleted) the plan in between, which is the worker
+    working as designed, so re-resolve, re-check and commit again. Returns
+    (resolve_body, commit_body); any other non-200 fails at once."""
+    for _ in range(attempts):
+        body = resolve_check()
+        plan_hash = body.get("plan_hash")
+        if not plan_hash:
+            raise AssertionError(f"{label}: resolve body had no plan_hash to commit")
+        status, c_body = commit(plan_hash)
+        if status == 200:
+            return body, c_body
+        if status != 404:
+            raise AssertionError(f"{label}: commit returned {status}: {c_body!r}")
+        print(f"{label} note: commit 404 (a webhook replan superseded {plan_hash[:8]}); re-resolving")
+    raise AssertionError(
+        f"{label}: commit returned 404 {attempts} times: a replan superseded each plan before its commit")
+
+
+def cleanup_residue(label: str, tasks: list[dict], events: list[dict],
+                    meeting_event_ids: set[str]) -> list[str]:
+    """Harness artifacts still present after a cleanup: harness-owned tasks
+    and prefix events. Real tasks/events are never named."""
+    out: list[str] = []
+    for t in tasks:
+        if task_is_harness_owned(t, meeting_event_ids):
+            ext = (t.get("source") or {}).get("external_id")
+            out.append(f"{label}: task {t.get('id')} ({ext}) still present")
+    for ev in events:
+        if (ev.get("summary") or "").startswith(_MS_EVENT_PREFIX):
+            out.append(f"{label}: event {ev.get('id')} {ev.get('summary')!r} still present")
+    return out
+
+
+def visibility_residue(label: str, grantees: list[str], active_emails: set[str],
+                       snapshot: object, baseline: object) -> list[str]:
+    """Sharing left behind: a freeBusyReader grant to another active account
+    (Google), or an org-default role that differs from the captured baseline
+    (Graph; Google's snapshot and baseline are both None)."""
+    out = [f"{label}: free/busy grant to {g} still present"
+           for g in grantees if g in active_emails]
+    if snapshot != baseline:
+        out.append(f"{label}: visibility {snapshot!r} not restored to baseline {baseline!r}")
+    return out
+
+
+def final_exit_code(code: int, residue: list[str]) -> int:
+    """Cleanup residue is a failure whatever the scenarios said."""
+    return 1 if residue else code
+
+
 # =============================================================================
 # Run modes, context, and hermetic setup/teardown spine
 # =============================================================================
@@ -639,7 +959,23 @@ def active_labels(accounts: int) -> list[str]:
 
 
 def default_levels(accounts: int) -> list[str]:
-    return ["2A", "2B", "2C", "2D", "2E", "2F"] if accounts == 2 else ["M1", "M2", "M3"]
+    """Canonical run order. 2B, the only 2-account scenario that needs C's
+    free/busy hidden from B, runs first: every other one needs C visible and
+    leaves it visible, so a run hides C at most once (Exchange applies a hide
+    slowly: over 600 s, four times running, on 2026-11-17)."""
+    return ["2B", "2A", "2C", "2D", "2E", "2F"] if accounts == 2 else ["M1", "M2", "M3"]
+
+
+# Scenarios whose unreadable attendee is, on Microsoft, MS2_ATTENDEE_EMAIL.
+OUTSIDE_ATTENDEE_SCENARIOS = ("2B", "M2", "M3")
+
+
+def order_levels(labels: list[str], accounts: int) -> list[str]:
+    """`labels` in default_levels order (a runner subset arrives in its own
+    order); an unknown label keeps its relative place at the end."""
+    canon = default_levels(accounts)
+    known = [l for l in canon if l in labels]
+    return known + [l for l in labels if l not in canon]
 
 
 @dataclass
@@ -661,13 +997,33 @@ class RunContext:
     # None (a no-op — its delete-only-what-we-created semantics via
     # acl_grants already restore exactly).
     visibility_baseline: dict[str, object]
+    # Set once any scenario's resolve has imported its meeting as a task: from
+    # then on a missing import is a regression (FAIL), not "feature OFF" (SKIP).
+    meeting_import_proven: bool = False
+    # Every meeting event id this run created, so teardown can sweep (and
+    # verify gone) the meeting tasks they imported as, not just filler tasks.
+    meeting_event_ids: set[str] = field(default_factory=set)
+    # Cleanup that didn't stick (re-listed after deleting/revoking); any entry
+    # fails the run (final_exit_code).
+    residue: list[str] = field(default_factory=list)
+    provider: str = "google"
+    # Microsoft only: an address outside the tenant (MS2_ATTENDEE_EMAIL),
+    # 2B's unreadable attendee. getSchedule can't read it by default.
+    outside_attendee: str = ""
+    # Microsoft only: (owner_label, grantee_label) -> the failed readability
+    # wait's message. One 600 s wait per pair per run; later scenarios fail
+    # at once instead of each waiting again (~50 min on 2026-11-17).
+    unreadable: dict[tuple[str, str], str] = field(default_factory=dict)
+    # How long a cleanup re-list may take to settle (a webhook replan fires
+    # ~10 s after a calendar change and can briefly re-import a meeting).
+    cleanup_settle_s: float = 30.0
 
     def email(self, label: str) -> str:
         return self.menv.email(label)
 
 
 def startup_sweep(menv: MeetingEnv, sched: dict[str, SchedulerClient],
-                  cal: dict[str, CalendarClientLike]) -> None:
+                  cal: dict[str, CalendarClientLike], provider: str = "google") -> None:
     """Clear artifacts a crashed prior run may have left, BEFORE seeding:
     harness-owned tasks on every active account, and any freeBusyReader grant
     among the active accounts (owner→grantee both in {A,B,C}). Stray prefix
@@ -676,6 +1032,13 @@ def startup_sweep(menv: MeetingEnv, sched: dict[str, SchedulerClient],
     active_emails = {menv.email(l) for l in menv.labels}
     for label in menv.labels:
         delete_mtgsmoke_tasks(sched[label])
+        if provider == "microsoft":
+            # Never hide a Microsoft calendar here: Exchange applies a sharing
+            # change after minutes to hours (no documented bound), and a run
+            # that died before teardown would leave C hidden as the next run's
+            # baseline. Scenarios that need visibility grant it themselves;
+            # 2B uses an attendee outside the tenant instead of a hide.
+            continue
         try:
             for grantee in cal[label].list_freebusy_grantees():
                 # On Graph, list_freebusy_grantees returns the "<org-default>"
@@ -690,7 +1053,8 @@ def startup_sweep(menv: MeetingEnv, sched: dict[str, SchedulerClient],
 
 def hermetic_setup(menv: MeetingEnv, d1: DevD1,
                    sched: dict[str, SchedulerClient],
-                   cal: dict[str, CalendarClientLike], accounts: int) -> RunContext:
+                   cal: dict[str, CalendarClientLike], accounts: int,
+                   provider: str = "google") -> RunContext:
     """Isolate a blank week across all active calendars and seed deterministic
     business hours (10:00–11:30 Mon–Fri) + home_tz (Sydney) for every active
     account so the X/Y1/Y2 geometry is enumerable."""
@@ -702,7 +1066,7 @@ def hermetic_setup(menv: MeetingEnv, d1: DevD1,
     # hermetic_teardown, instead of silently narrowing the tenant's real
     # sharing default to "none" for good after one run.
     visibility_baseline = {l: cal[l].snapshot_visibility() for l in menv.labels}
-    startup_sweep(menv, sched, cal)
+    startup_sweep(menv, sched, cal, provider)
     monday = find_blank_monday_multi([cal[l] for l in menv.labels], date.today())
     for label in menv.labels:
         subject = menv.email(label)
@@ -714,7 +1078,7 @@ def hermetic_setup(menv: MeetingEnv, d1: DevD1,
         set_home_tz(d1, subject, organiser_home_tz(label, os.environ))
     return RunContext(menv=menv, d1=d1, accounts=accounts, monday=monday,
                       sched=sched, cal=cal, acl_grants=[],
-                      visibility_baseline=visibility_baseline)
+                      visibility_baseline=visibility_baseline, provider=provider)
 
 
 def hermetic_teardown(ctx: RunContext) -> None:
@@ -728,6 +1092,7 @@ def hermetic_teardown(ctx: RunContext) -> None:
             set_home_tz(ctx.d1, subject, None)
         except Exception as exc:
             print(f"teardown: config cleanup failed for {label}: {exc}")
+            ctx.residue.append(f"{label}: config cleanup failed: {exc}")
     # remove residual recorded grants (scenarios normally remove their own)
     for owner_label, grantee_email in list(ctx.acl_grants):
         try:
@@ -741,15 +1106,80 @@ def hermetic_teardown(ctx: RunContext) -> None:
     # Google, see CalendarClient.restore_visibility).
     for label, snapshot in ctx.visibility_baseline.items():
         try:
+            # Only write when the run changed it: on Graph every write is a
+            # sharing change Exchange applies late (minutes to hours).
+            if snapshot is not None and ctx.cal[label].snapshot_visibility() == snapshot:
+                continue
             ctx.cal[label].restore_visibility(snapshot)
         except Exception as exc:
             print(f"teardown: visibility restore failed for {label}: {exc}")
+    # Events before tasks, on every account: a webhook replan re-imports any
+    # meeting whose event still exists, so a task deleted first can come back.
     for label in ctx.menv.labels:
         try:
-            delete_mtgsmoke_tasks(ctx.sched[label])
-            delete_mtgsmoke_calendar_events(ctx.cal[label], ctx.monday)
+            delete_mtgsmoke_calendar_events(ctx.cal[label], ctx.monday, organiser_home_tz(label, os.environ))
         except Exception as exc:
-            print(f"teardown: artifact cleanup failed for {label}: {exc}")
+            print(f"teardown: event cleanup failed for {label}: {exc}")
+    for label in ctx.menv.labels:
+        try:
+            delete_mtgsmoke_tasks(ctx.sched[label], ctx.meeting_event_ids)
+        except Exception as exc:
+            print(f"teardown: task cleanup failed for {label}: {exc}")
+    # Re-list what was just deleted/revoked/restored: a cleanup is only done
+    # once a fresh read shows nothing left (MS4).
+    active_emails = {ctx.email(l) for l in ctx.menv.labels}
+    for label in ctx.menv.labels:
+        try:
+            ctx.residue.extend(_settled_artifact_residue(ctx, label, ctx.meeting_event_ids))
+        except Exception as exc:
+            ctx.residue.append(f"{label}: could not verify artifact cleanup: {exc}")
+        try:
+            grantees = ctx.cal[label].list_freebusy_grantees()
+        except Exception as exc:
+            # A 403 here is an owner without calendar.acls: its grants can't
+            # have been written either (the scenario SKIPped), so nothing to undo.
+            if getattr(getattr(exc, "response", None), "status_code", None) == 403:
+                print(f"teardown: {label} cannot list sharing (403); none was granted")
+                continue
+            ctx.residue.append(f"{label}: could not verify sharing cleanup: {exc}")
+            continue
+        try:
+            ctx.residue.extend(visibility_residue(
+                label, grantees, active_emails,
+                ctx.cal[label].snapshot_visibility(), ctx.visibility_baseline.get(label)))
+        except Exception as exc:
+            ctx.residue.append(f"{label}: could not verify visibility restore: {exc}")
+    for r in ctx.residue:
+        print(f"teardown RESIDUE: {r}")
+
+
+def _settled_artifact_residue(ctx: RunContext, label: str,
+                              meeting_event_ids: set[str]) -> list[str]:
+    """_artifact_residue re-read until it comes back empty or
+    ctx.cleanup_settle_s elapses; returns the last read."""
+    last: list[str] = []
+
+    def check() -> None:
+        last[:] = _artifact_residue(ctx, label, meeting_event_ids)
+        if last:
+            raise AssertionError("; ".join(last))
+
+    try:
+        poll_until(check, ctx.cleanup_settle_s, interval=5.0)
+    except AssertionError:
+        pass
+    return list(last)
+
+
+def _artifact_residue(ctx: RunContext, label: str, meeting_event_ids: set[str]) -> list[str]:
+    """Re-list `label`'s tasks and isolated-week events; name any harness
+    artifact still there."""
+    r = ctx.sched[label].request("GET", "/v1/tasks")
+    r.raise_for_status()
+    time_min, time_max = _smoke_lib.local_week_span(ctx.monday, organiser_home_tz(label, os.environ))
+    return cleanup_residue(label, r.json().get("tasks", []),
+                           ctx.cal[label].list_events(time_min, time_max),
+                           set(meeting_event_ids))
 
 
 # --- scenario building blocks -------------------------------------------------
@@ -757,7 +1187,7 @@ def hermetic_teardown(ctx: RunContext) -> None:
 
 def setup_meeting(ctx: RunContext, organiser_label: str,
                   attendee_labels: list[str], layout: SlotLayout,
-                  accept: bool = True) -> str:
+                  accept: bool = True, outside_emails: Sequence[str] = ()) -> str:
     """Create the owned meeting at X on the organiser's calendar with the given
     attendees. With `accept=True` (default) each attendee accepts and we wait for
     the acceptance to propagate to the organiser's copy. With `accept=False` the
@@ -767,10 +1197,13 @@ def setup_meeting(ctx: RunContext, organiser_label: str,
     meeting event id."""
     organiser_cal = ctx.cal[organiser_label]
     attendee_emails = [ctx.email(l) for l in attendee_labels]
+    # outside_emails are invited but never accept (we hold no credential for
+    # them); they stay needsAction, which the not_declined default counts.
     meeting_event_id = organiser_cal.create_event(
         layout.meeting_summary, layout.x_start_iso, layout.x_end_iso,
-        attendee_emails=attendee_emails, send_updates=False,
+        attendee_emails=attendee_emails + list(outside_emails), send_updates=False,
     )
+    ctx.meeting_event_ids.add(meeting_event_id)
     if not accept:
         return meeting_event_id
     for l in attendee_labels:
@@ -786,13 +1219,35 @@ def setup_meeting(ctx: RunContext, organiser_label: str,
 def grant_and_wait(ctx: RunContext, owner_label: str, grantee_label: str,
                    layout: SlotLayout) -> None:
     """Owner grants grantee freeBusyReader, then poll from the grantee's side
-    until the owner's free/busy is visible. Records the grant for teardown."""
+    until the owner's free/busy is visible. Records the grant for teardown.
+    When the grantee can already read the owner (an earlier scenario's grant,
+    which scenarios no longer revoke), nothing is written and nothing waits."""
     grantee_email = ctx.email(grantee_label)
-    ctx.cal[owner_label].set_visibility(grantee_email, "freeBusyReader", owner_label)
-    ctx.acl_grants.append((owner_label, grantee_email))
-    wait_for_visibility(ctx.cal[grantee_label], ctx.email(owner_label),
-                        want_visible=True,
-                        time_min=layout.x_start_iso, time_max=layout.y2_end_iso)
+    pair = (owner_label, grantee_label)
+    if ctx.provider == "microsoft" and pair in ctx.unreadable:
+        raise AssertionError(
+            f"{grantee_label} still can't read {owner_label}'s free/busy: it already "
+            f"waited the full budget earlier in this run ({ctx.unreadable[pair]}); "
+            f"not waiting again. Exchange hasn't applied the sharing yet; re-run later.")
+    current = ctx.cal[grantee_label].query_freebusy(
+        [ctx.email(owner_label)], layout.x_start_iso, layout.y2_end_iso)
+    if visibility_matches(current, ctx.email(owner_label), want_visible=True):
+        return
+    # On Graph, write only when the org-default permission really is none:
+    # rewriting one that already shares, while Exchange is still applying it,
+    # only restarts the wait.
+    if ctx.provider != "microsoft" or ctx.cal[owner_label].get_visibility_role() == "none":
+        ctx.cal[owner_label].set_visibility(grantee_email, "freeBusyReader", owner_label)
+        ctx.acl_grants.append((owner_label, grantee_email))
+    try:
+        wait_for_visibility(ctx.cal[grantee_label], ctx.email(owner_label),
+                            want_visible=True,
+                            time_min=layout.x_start_iso, time_max=layout.y2_end_iso,
+                            provider=ctx.provider, owner_label=owner_label)
+    except AssertionError as e:
+        if ctx.provider == "microsoft":
+            ctx.unreadable[pair] = str(e)
+        raise
 
 
 def revoke_and_wait(ctx: RunContext, owner_label: str, grantee_label: str,
@@ -805,23 +1260,77 @@ def revoke_and_wait(ctx: RunContext, owner_label: str, grantee_label: str,
                          if g != (owner_label, grantee_email)]
     wait_for_visibility(ctx.cal[grantee_label], ctx.email(owner_label),
                         want_visible=False,
-                        time_min=layout.x_start_iso, time_max=layout.y2_end_iso)
+                        time_min=layout.x_start_iso, time_max=layout.y2_end_iso,
+                        provider=ctx.provider, owner_label=owner_label)
 
 
 def resolve_and_gate(ctx: RunContext, organiser_label: str,
                      meeting_event_id: str, label: str
-                     ) -> tuple[dict, str] | None:
-    """Resolve the organiser's week and return (resolve_body, meeting_task_id),
-    or None if the owned-meetings feature is OFF / not imported (caller SKIPs).
-    Raises AssertionError on a non-200 resolve."""
+                     ) -> tuple[dict, str, dict] | None:
+    """Resolve the organiser's week and return (resolve_body, meeting_task_id,
+    meeting_task), or None if the owned-meetings feature is OFF / not imported
+    (caller SKIPs). Once an earlier scenario in this run has imported its
+    meeting, a missing import is a regression and raises instead (MS4).
+    Raises AssertionError on a non-200 resolve, and when the imported meeting's
+    length is not locked against a client PATCH (SR-04,
+    assert_meeting_length_locked)."""
     sched = ctx.sched[organiser_label]
     status, body = post_resolve(sched, ctx.monday)
     if status != 200:
         raise AssertionError(f"{label}: resolve returned {status}: {body!r}")
-    meeting_task_id = find_meeting_task_id(sched, meeting_event_id)
-    if meeting_task_id is None:
+    task = fetch_meeting_task(sched, meeting_event_id)
+    if task is None:
+        if ctx.meeting_import_proven:
+            raise AssertionError(
+                f"{label}: meeting {meeting_event_id} was not imported as a task, but "
+                f"an earlier scenario in this run imported its meeting; the feature "
+                f"is on, so this is a failure, not a skip")
         return None
-    return body, meeting_task_id
+    ctx.meeting_import_proven = True
+    assert_meeting_length_locked(sched, task, label)
+    return body, task["id"], task
+
+
+def verify_committed_move(ctx: RunContext, organiser_label: str, attendee_label: str,
+                          meeting_task_id: str, meeting_event_id: str,
+                          layout: SlotLayout, slot_iso: str,
+                          commit_started: datetime, label: str,
+                          timeout: float = 60.0) -> list[str]:
+    """Re-read everything a committed meeting move must have changed (MS3):
+    D1's last_committed_move_at, the organiser's event at the committed slot
+    and still MEETING_DURATION_MIN long (SR-04),
+    the attendee's RSVP reset to needsAction on the organiser's copy, and the
+    attendee's own copy at the new slot (all polled: they propagate, and the
+    wrangler D1 CLI has shown read-after-write lag). Returns the notes of any
+    check reported as SKIP (never PASS): on Microsoft the RSVP reset, which
+    nothing proves Exchange does; the attendee's copy moving is the proof."""
+    skips: list[str] = []
+    poll_until(lambda: assert_move_stamp(
+        ctx.d1.query(committed_move_stamp_sql(meeting_task_id)), commit_started, label),
+        timeout)
+    time_min = f"{ctx.monday.isoformat()}T00:00:00Z"
+    time_max = f"{(ctx.monday + timedelta(days=7)).isoformat()}T00:00:00Z"
+    org_cal = ctx.cal[organiser_label]
+    att_cal = ctx.cal[attendee_label]
+    def organiser_event_moved() -> None:
+        ev = find_event_in(org_cal.list_events(time_min, time_max), event_id=meeting_event_id)
+        assert_event_at(ev, slot_iso, f"{label} organiser's event")
+        # SR-04: the move keeps the meeting's live length.
+        assert_event_length(ev, MEETING_DURATION_MIN, f"{label} organiser's event")
+
+    poll_until(organiser_event_moved, timeout)
+    if ctx.provider == "microsoft":
+        skips.append(RSVP_RESET_MS_SKIP)
+        print(f"{label} {RSVP_RESET_MS_SKIP}")
+    else:
+        poll_until(lambda: assert_rsvp_reset(
+            org_cal.attendee_responses(meeting_event_id), ctx.email(attendee_label), label),
+            timeout)
+    # The attendee's copy has its own id on Graph, so match it by summary.
+    poll_until(lambda: assert_event_at(
+        find_event_in(att_cal.list_events(time_min, time_max), summary=layout.meeting_summary),
+        slot_iso, f"{label} {attendee_label}'s copy"), timeout)
+    return skips
 
 
 # =============================================================================
@@ -852,8 +1361,8 @@ def _elapsed(started: datetime) -> float:
     return (datetime.now(tz=timezone.utc) - started).total_seconds()
 
 
-def _pass(label: str, started: datetime) -> ScenarioResult:
-    return ScenarioResult(label, passed=True, elapsed_seconds=_elapsed(started))
+def _pass(label: str, started: datetime, notes: str = "") -> ScenarioResult:
+    return ScenarioResult(label, passed=True, elapsed_seconds=_elapsed(started), notes=notes)
 
 
 def _fail(label: str, started: datetime, notes: str) -> ScenarioResult:
@@ -875,8 +1384,9 @@ def run_m1(ctx: RunContext) -> ScenarioResult:
     """M1 — full visibility, attendee constrains destination. A organises, B
     attends. Topology: A sees B (B→A). Meeting A+B at X; pinned competitor on A
     at X; block on B at Y1. Expect: moved off X, NOT at Y1, lands at Y2, no
-    warning. Then COMMITS the move and verifies Google patched the real event off
-    X — sending sendUpdates=all to B (the committed feature under test).
+    warning. Then COMMITS the move — sending sendUpdates=all to B (the committed
+    feature under test) — and verifies the move stamp, A's event and B's copy
+    at Y2, and B's RSVP reset to needsAction (verify_committed_move).
 
     Under --provider microsoft this scenario's create_event(...) call sends
     real invitation email to every named attendee — Graph has no
@@ -889,57 +1399,63 @@ def run_m1(ctx: RunContext) -> ScenarioResult:
     plan_hashes: set[str] = set()
     try:
         grant_and_wait(ctx, owner_label="B", grantee_label="A", layout=layout)
+        setup_at = _iso_now()
         meeting_event_id = setup_meeting(ctx, "A", ["B"], layout)
         block_id = ctx.cal["B"].create_event(
             layout.block_summary, layout.y1_start_iso, layout.y1_end_iso)
+        # As 2A: a new event reaches free/busy late on Exchange.
+        wait_for_busy_at(ctx.cal["A"], ctx.email("B"),
+                         layout.y1_start_iso, layout.y1_end_iso,
+                         timeout=_smoke_lib.sharing_propagation_timeout(ctx.provider))
         seed_filler_task(ctx.sched["A"], ctx.monday, "M1",
                          pinned_at=layout.x_start_iso,
                          duration_minutes=MEETING_DURATION_MIN)
+        wait_for_webhook_replan(ctx.sched["A"], setup_at, layout.x_start_iso, "M1")
 
-        gated = resolve_and_gate(ctx, "A", meeting_event_id, "M1")
-        if gated is None:
-            return _skip("M1", started, "feature OFF or A not consented")
-        body, meeting_task_id = gated
-        if body.get("plan_hash"):
-            plan_hashes.add(body["plan_hash"])
-        chunks = select_meeting_chunks(body.get("schedule", []), meeting_task_id)
-        if not chunks:
-            raise AssertionError("M1: meeting was not scheduled")
-        assert_moved_off_slot(chunks, layout.x_start_iso, "M1")
-        assert_no_chunk_at(chunks, layout.y1_start_iso, "M1")
-        assert_chunk_at(chunks, layout.y2_start_iso, "M1")
-        assert_unknown_warning_absent(body.get("warnings") or [], "M1")
-        print(f"M1: proposed move to {chunks[0]['start']} (Y2); B's Y1 block honoured")
+        seen: dict = {}
 
-        # Commit the proposed move and verify Google patched the real event off X
+        def resolve_check() -> dict:
+            gated = resolve_and_gate(ctx, "A", meeting_event_id, "M1")
+            if gated is None:
+                raise GateSkipped()
+            body, meeting_task_id, task = gated
+            if body.get("plan_hash"):
+                plan_hashes.add(body["plan_hash"])
+            chunks = select_meeting_chunks(body.get("schedule", []), meeting_task_id)
+            if not chunks:
+                raise AssertionError("M1: meeting was not scheduled")
+            assert_moved_off_slot(chunks, layout.x_start_iso, "M1")
+            assert_no_chunk_at(chunks, layout.y1_start_iso, "M1")
+            assert_chunk_at(chunks, layout.y2_start_iso, "M1")
+            assert_unknown_warning_absent(body.get("warnings") or [], "M1")
+            assert_verdict(task, True, None, started, "M1", until=datetime.now(tz=timezone.utc))
+            print(f"M1: proposed move to {chunks[0]['start']} (Y2); B's Y1 block honoured")
+            seen["meeting_task_id"] = meeting_task_id
+            return body
+
+        # Commit the proposed move and re-read what it must have changed: the
+        # D1 move stamp, A's event at Y2, B's RSVP reset and B's copy at Y2
         # (sends sendUpdates=all to B — the committed feature under test).
-        plan_hash = body.get("plan_hash")
-        if not plan_hash:
-            raise AssertionError("M1: resolve body had no plan_hash to commit")
-        c_status, c_body = post_commit(ctx.sched["A"], plan_hash)
-        if c_status != 200:
-            raise AssertionError(f"M1: commit returned {c_status}: {c_body!r}")
-        week_end = f"{(ctx.monday + timedelta(days=7)).isoformat()}T00:00:00Z"
-        patched = [ev for ev in ctx.cal["A"].list_events(layout.x_start_iso, week_end)
-                   if ev.get("summary", "") == layout.meeting_summary]
-        if not patched:
-            raise AssertionError(
-                "M1: meeting event missing on A's calendar after commit (not patched)")
-        start_raw = (patched[0].get("start") or {}).get("dateTime", "")
-        if _instants_close(start_raw, layout.x_start_iso):
-            raise AssertionError(
-                f"M1: calendar event still at X {layout.x_start_iso!r} after commit "
-                f"(patch did not apply): {patched[0]!r}")
-        print(f"M1 OK: committed → event patched to {start_raw!r} (off X); "
-              f"sendUpdates=all sent to B")
-        return _pass("M1", started)
+        commit_started = datetime.now(tz=timezone.utc)
+        try:
+            commit_surviving_supersede(
+                resolve_check, lambda h: post_commit(ctx.sched["A"], h), "M1")
+        except GateSkipped:
+            return _skip("M1", started, "feature OFF or A not consented")
+        meeting_task_id = seen["meeting_task_id"]
+        skips = verify_committed_move(ctx, "A", "B", meeting_task_id, meeting_event_id,
+                                      layout, layout.y2_start_iso, commit_started, "M1")
+        print(f"M1 OK: committed → event at Y2 {layout.y2_start_iso!r} on A and B's "
+              f"copy; last_committed_move_at stamped; B's RSVP reset checked unless SKIP")
+        return _pass("M1", started, "; ".join(skips))
     except AssertionError as e:
         return _fail("M1", started, str(e))
     finally:
-        try:
-            revoke_and_wait(ctx, "B", "A", layout)
-        except Exception as exc:
-            print(f"M1: ACL revoke failed: {exc}")
+        if ctx.provider != "microsoft":  # Microsoft never hides (see default_levels)
+            try:
+                revoke_and_wait(ctx, "B", "A", layout)
+            except Exception as exc:
+                print(f"M1: ACL revoke failed: {exc}")
         _scenario_cleanup(ctx, "A", meeting_event_id,
                           [("B", block_id)] if block_id else [], plan_hashes)
 
@@ -948,7 +1464,8 @@ def run_m2(ctx: RunContext) -> ScenarioResult:
     """M2 — invisible attendee → unknown warning. C organises, A attends.
     Topology: C cannot see A (revoke A→C). Meeting C+A at X. No competitor
     required (the warning is independent of movement). Expect:
-    attendee_availability_unknown for A present.
+    attendee_availability_unknown for A present, no meeting chunk, and
+    movable_verdict reason attendee_availability_unknown.
 
     Under --provider microsoft this scenario's create_event(...) call sends
     real invitation email to every named attendee — Graph has no
@@ -959,19 +1476,31 @@ def run_m2(ctx: RunContext) -> ScenarioResult:
     meeting_event_id: str | None = None
     plan_hashes: set[str] = set()
     try:
-        revoke_and_wait(ctx, owner_label="A", grantee_label="C", layout=layout)
-        meeting_event_id = setup_meeting(ctx, "C", ["A"], layout)
+        if ctx.provider == "microsoft":
+            # As 2B: the unreadable attendee is an address outside the tenant,
+            # never a hide of A (Exchange applies those late, or not at all).
+            meeting_event_id = setup_meeting(ctx, "C", [], layout, accept=False,
+                                             outside_emails=[ctx.outside_attendee])
+        else:
+            revoke_and_wait(ctx, owner_label="A", grantee_label="C", layout=layout)
+            meeting_event_id = setup_meeting(ctx, "C", ["A"], layout)
 
         gated = resolve_and_gate(ctx, "C", meeting_event_id, "M2")
         if gated is None:
             return _skip("M2", started, "feature OFF or C not consented")
-        body, meeting_task_id = gated
+        body, meeting_task_id, task = gated
         if body.get("plan_hash"):
             plan_hashes.add(body["plan_hash"])
         assert_unknown_warning_present(body.get("warnings") or [], "M2")
         chunks = select_meeting_chunks(body.get("schedule", []), meeting_task_id)
-        where = chunks[0]["start"] if chunks else "<unscheduled>"
-        print(f"M2 OK: attendee_availability_unknown present for A; meeting at {where}")
+        if chunks:
+            raise AssertionError(
+                f"M2: meeting produced a chunk at {chunks[0]['start']!r} despite A's "
+                f"free/busy being unreadable; it must be frozen (no chunk)")
+        assert_verdict(task, False, "attendee_availability_unknown", started, "M2",
+                       until=datetime.now(tz=timezone.utc))
+        print("M2 OK: attendee_availability_unknown warning + verdict for A; meeting "
+              "frozen (no chunk)")
         return _pass("M2", started)
     except AssertionError as e:
         return _fail("M2", started, str(e))
@@ -1003,8 +1532,14 @@ def run_m3(ctx: RunContext) -> ScenarioResult:
     plan_hashes: set[str] = set()
     try:
         grant_and_wait(ctx, owner_label="B", grantee_label="C", layout=layout)
-        revoke_and_wait(ctx, owner_label="A", grantee_label="C", layout=layout)
-        meeting_event_id = setup_meeting(ctx, "C", ["A", "B"], layout)
+        if ctx.provider == "microsoft":
+            # The unknown attendee is the outside address (as 2B/M2); B is
+            # the readable one, at the tenant default.
+            meeting_event_id = setup_meeting(ctx, "C", ["B"], layout,
+                                             outside_emails=[ctx.outside_attendee])
+        else:
+            revoke_and_wait(ctx, owner_label="A", grantee_label="C", layout=layout)
+            meeting_event_id = setup_meeting(ctx, "C", ["A", "B"], layout)
         block_id = ctx.cal["B"].create_event(
             layout.block_summary, layout.y1_start_iso, layout.y1_end_iso)
         seed_filler_task(ctx.sched["C"], ctx.monday, "M3",
@@ -1014,7 +1549,7 @@ def run_m3(ctx: RunContext) -> ScenarioResult:
         gated = resolve_and_gate(ctx, "C", meeting_event_id, "M3")
         if gated is None:
             return _skip("M3", started, "feature OFF or C not consented")
-        body, meeting_task_id = gated
+        body, meeting_task_id, task = gated
         if body.get("plan_hash"):
             plan_hashes.add(body["plan_hash"])
         assert_unknown_warning_present(body.get("warnings") or [], "M3")
@@ -1025,16 +1560,19 @@ def run_m3(ctx: RunContext) -> ScenarioResult:
                 f"A's free/busy being unreadable — one unknown attendee must freeze "
                 f"the meeting even though B's free/busy IS readable. It must stay "
                 f"frozen at X ({layout.x_start_iso!r}), producing no chunk.")
+        assert_verdict(task, False, "attendee_availability_unknown", started, "M3",
+                       until=datetime.now(tz=timezone.utc))
         print("M3 OK: A invisible (B visible) → attendee_availability_unknown + "
               "meeting frozen at X (partial visibility does not unfreeze)")
         return _pass("M3", started)
     except AssertionError as e:
         return _fail("M3", started, str(e))
     finally:
-        try:
-            revoke_and_wait(ctx, "B", "C", layout)
-        except Exception as exc:
-            print(f"M3: ACL revoke (B->C) failed: {exc}")
+        if ctx.provider != "microsoft":
+            try:
+                revoke_and_wait(ctx, "B", "C", layout)
+            except Exception as exc:
+                print(f"M3: ACL revoke (B->C) failed: {exc}")
         _scenario_cleanup(ctx, "C", meeting_event_id,
                           [("B", block_id)] if block_id else [], plan_hashes)
 
@@ -1052,7 +1590,7 @@ def _scenario_cleanup(ctx: RunContext, organiser_label: str,
     meeting event id), prefix events on every involved calendar, blocking events,
     and plans. ACL grants are removed by the scenario body / hermetic_teardown."""
     sched = ctx.sched[organiser_label]
-    delete_mtgsmoke_tasks(sched, {meeting_event_id} if meeting_event_id else set())
+    ids = {meeting_event_id} if meeting_event_id else set()
     for label, event_id in block_specs:
         try:
             ctx.cal[label].delete_event(event_id, send_updates=False)
@@ -1060,11 +1598,23 @@ def _scenario_cleanup(ctx: RunContext, organiser_label: str,
             print(f"cleanup: delete block on {label} ({event_id}) failed: {exc}")
     for label in ctx.menv.labels:
         try:
-            delete_mtgsmoke_calendar_events(ctx.cal[label], ctx.monday)
+            delete_mtgsmoke_calendar_events(ctx.cal[label], ctx.monday, organiser_home_tz(label, os.environ))
         except Exception as exc:
             print(f"cleanup: event sweep on {label} failed: {exc}")
+    # Tasks only once the events are gone: a webhook replan re-imports any
+    # meeting whose event still exists.
+    delete_mtgsmoke_tasks(sched, ids)
     for h in plan_hashes:
         sched.request("DELETE", f"/v1/plans/{h}")
+    # Re-list (MS4): a leftover here would leak into the next scenario's week.
+    for label in ctx.menv.labels:
+        try:
+            left = _settled_artifact_residue(ctx, label, ids)
+        except Exception as exc:
+            left = [f"{label}: could not verify scenario cleanup: {exc}"]
+        for r in left:
+            print(f"cleanup RESIDUE: {r}")
+        ctx.residue.extend(left)
 
 
 def run_2a(ctx: RunContext) -> ScenarioResult:
@@ -1086,6 +1636,11 @@ def run_2a(ctx: RunContext) -> ScenarioResult:
         meeting_event_id = setup_meeting(ctx, "B", ["C"], layout)
         block_id = ctx.cal["C"].create_event(
             layout.block_summary, layout.y1_start_iso, layout.y1_end_iso)
+        # Exchange publishes a new event to free/busy with a delay: resolving
+        # before B can see the block put the meeting on Y1 (2026-11-17).
+        wait_for_busy_at(ctx.cal["B"], ctx.email("C"),
+                         layout.y1_start_iso, layout.y1_end_iso,
+                         timeout=_smoke_lib.sharing_propagation_timeout(ctx.provider))
         seed_filler_task(ctx.sched["B"], ctx.monday, "2A",
                          pinned_at=layout.x_start_iso,
                          duration_minutes=MEETING_DURATION_MIN)
@@ -1093,7 +1648,7 @@ def run_2a(ctx: RunContext) -> ScenarioResult:
         gated = resolve_and_gate(ctx, "B", meeting_event_id, "2A")
         if gated is None:
             return _skip("2A", started, "feature OFF or B not consented")
-        body, meeting_task_id = gated
+        body, meeting_task_id, task = gated
         if body.get("plan_hash"):
             plan_hashes.add(body["plan_hash"])
         chunks = select_meeting_chunks(body.get("schedule", []), meeting_task_id)
@@ -1103,15 +1658,14 @@ def run_2a(ctx: RunContext) -> ScenarioResult:
         assert_no_chunk_at(chunks, layout.y1_start_iso, "2A")
         assert_chunk_at(chunks, layout.y2_start_iso, "2A")
         assert_unknown_warning_absent(body.get("warnings") or [], "2A")
+        assert_verdict(task, True, None, started, "2A", until=datetime.now(tz=timezone.utc))
         print(f"2A OK: meeting at {chunks[0]['start']} (Y2); C's Y1 block honoured")
         return _pass("2A", started)
     except AssertionError as e:
         return _fail("2A", started, str(e))
     finally:
-        try:
-            revoke_and_wait(ctx, "C", "B", layout)
-        except Exception as exc:
-            print(f"2A: ACL revoke failed: {exc}")
+        # C stays visible for the next scenario; 2B hides it itself and
+        # hermetic_teardown restores the baseline once (see default_levels).
         _scenario_cleanup(ctx, "B", meeting_event_id,
                           [("C", block_id)] if block_id else [], plan_hashes)
 
@@ -1137,10 +1691,18 @@ def run_2b(ctx: RunContext) -> ScenarioResult:
     block_id: str | None = None
     plan_hashes: set[str] = set()
     try:
-        revoke_and_wait(ctx, owner_label="C", grantee_label="B", layout=layout)
-        meeting_event_id = setup_meeting(ctx, "B", ["C"], layout)
-        block_id = ctx.cal["C"].create_event(
-            layout.block_summary, layout.y1_start_iso, layout.y1_end_iso)
+        if ctx.provider == "microsoft":
+            # No hide on Exchange (it applies late, no documented bound): the
+            # unreadable attendee is an address outside the tenant, which
+            # getSchedule can't read (ms-smoke step 6 relies on the same).
+            # Left needsAction; there is no C block, as B could not see it.
+            meeting_event_id = setup_meeting(ctx, "B", [], layout, accept=False,
+                                             outside_emails=[ctx.outside_attendee])
+        else:
+            revoke_and_wait(ctx, owner_label="C", grantee_label="B", layout=layout)
+            meeting_event_id = setup_meeting(ctx, "B", ["C"], layout)
+            block_id = ctx.cal["C"].create_event(
+                layout.block_summary, layout.y1_start_iso, layout.y1_end_iso)
         seed_filler_task(ctx.sched["B"], ctx.monday, "2B",
                          pinned_at=layout.x_start_iso,
                          duration_minutes=MEETING_DURATION_MIN)
@@ -1148,7 +1710,7 @@ def run_2b(ctx: RunContext) -> ScenarioResult:
         gated = resolve_and_gate(ctx, "B", meeting_event_id, "2B")
         if gated is None:
             return _skip("2B", started, "feature OFF or B not consented")
-        body, meeting_task_id = gated
+        body, meeting_task_id, task = gated
         if body.get("plan_hash"):
             plan_hashes.add(body["plan_hash"])
         assert_unknown_warning_present(body.get("warnings") or [], "2B")
@@ -1158,6 +1720,8 @@ def run_2b(ctx: RunContext) -> ScenarioResult:
                 f"2B: meeting was relocated (chunk at {chunks[0]['start']!r}) despite "
                 f"C's free/busy being unreadable — degrade-to-immovable did not apply. "
                 f"It must stay frozen at X ({layout.x_start_iso!r}), producing no chunk.")
+        assert_verdict(task, False, "attendee_availability_unknown", started, "2B",
+                       until=datetime.now(tz=timezone.utc))
         print("2B OK: C invisible → attendee_availability_unknown + meeting frozen "
               "at X (no move proposed despite the pinned competitor)")
         return _pass("2B", started)
@@ -1188,7 +1752,7 @@ def run_2c(ctx: RunContext) -> ScenarioResult:
         gated = resolve_and_gate(ctx, "B", meeting_event_id, "2C")
         if gated is None:
             return _skip("2C", started, "feature OFF or B not consented")
-        body, meeting_task_id = gated
+        body, meeting_task_id, task = gated
         if body.get("plan_hash"):
             plan_hashes.add(body["plan_hash"])
         chunks = select_meeting_chunks(body.get("schedule", []), meeting_task_id)
@@ -1196,15 +1760,14 @@ def run_2c(ctx: RunContext) -> ScenarioResult:
             raise AssertionError("2C: meeting was not scheduled")
         assert_chunk_at(chunks, layout.x_start_iso, "2C")
         assert_unknown_warning_absent(body.get("warnings") or [], "2C")
+        assert_verdict(task, True, None, started, "2C", until=datetime.now(tz=timezone.utc))
         print(f"2C OK: meeting stayed at X ({chunks[0]['start']}); no warning")
         return _pass("2C", started)
     except AssertionError as e:
         return _fail("2C", started, str(e))
     finally:
-        try:
-            revoke_and_wait(ctx, "C", "B", layout)
-        except Exception as exc:
-            print(f"2C: ACL revoke failed: {exc}")
+        # C stays visible for the next scenario; 2B hides it itself and
+        # hermetic_teardown restores the baseline once (see default_levels).
         _scenario_cleanup(ctx, "B", meeting_event_id, [], plan_hashes)
 
 
@@ -1232,7 +1795,7 @@ def run_2d(ctx: RunContext) -> ScenarioResult:
         gated = resolve_and_gate(ctx, "B", meeting_event_id, "2D")
         if gated is None:
             return _skip("2D", started, "feature OFF or B not consented")
-        body, meeting_task_id = gated
+        body, meeting_task_id, task = gated
         if body.get("plan_hash"):
             plan_hashes.add(body["plan_hash"])
         chunks = select_meeting_chunks(body.get("schedule", []), meeting_task_id)
@@ -1241,15 +1804,14 @@ def run_2d(ctx: RunContext) -> ScenarioResult:
         assert_moved_off_slot(chunks, layout.x_start_iso, "2D")
         assert_chunk_at(chunks, layout.y1_start_iso, "2D")
         assert_unknown_warning_absent(body.get("warnings") or [], "2D")
+        assert_verdict(task, True, None, started, "2D", until=datetime.now(tz=timezone.utc))
         print(f"2D OK: meeting at {chunks[0]['start']} (Y1, nearest free); no warning")
         return _pass("2D", started)
     except AssertionError as e:
         return _fail("2D", started, str(e))
     finally:
-        try:
-            revoke_and_wait(ctx, "C", "B", layout)
-        except Exception as exc:
-            print(f"2D: ACL revoke failed: {exc}")
+        # C stays visible for the next scenario; 2B hides it itself and
+        # hermetic_teardown restores the baseline once (see default_levels).
         _scenario_cleanup(ctx, "B", meeting_event_id, [], plan_hashes)
 
 
@@ -1280,7 +1842,8 @@ def run_2e(ctx: RunContext) -> ScenarioResult:
         # other scenarios their latency — wait explicitly for C's Y1 block to be
         # visible in B's freebusy before resolving.
         wait_for_busy_at(ctx.cal["B"], ctx.email("C"),
-                         layout.y1_start_iso, layout.y1_end_iso)
+                         layout.y1_start_iso, layout.y1_end_iso,
+                         timeout=_smoke_lib.sharing_propagation_timeout(ctx.provider))
         seed_filler_task(ctx.sched["B"], ctx.monday, "2E",
                          pinned_at=layout.x_start_iso,
                          duration_minutes=MEETING_DURATION_MIN)
@@ -1288,7 +1851,7 @@ def run_2e(ctx: RunContext) -> ScenarioResult:
         gated = resolve_and_gate(ctx, "B", meeting_event_id, "2E")
         if gated is None:
             return _skip("2E", started, "feature OFF or B not consented")
-        body, meeting_task_id = gated
+        body, meeting_task_id, task = gated
         if body.get("plan_hash"):
             plan_hashes.add(body["plan_hash"])
         chunks = select_meeting_chunks(body.get("schedule", []), meeting_task_id)
@@ -1298,16 +1861,15 @@ def run_2e(ctx: RunContext) -> ScenarioResult:
         assert_no_chunk_at(chunks, layout.y1_start_iso, "2E")
         assert_chunk_at(chunks, layout.y2_start_iso, "2E")
         assert_unknown_warning_absent(body.get("warnings") or [], "2E")
+        assert_verdict(task, True, None, started, "2E", until=datetime.now(tz=timezone.utc))
         print(f"2E OK: needsAction C constrained placement → Y2 "
               f"({chunks[0]['start']}); not_declined default honoured")
         return _pass("2E", started)
     except AssertionError as e:
         return _fail("2E", started, str(e))
     finally:
-        try:
-            revoke_and_wait(ctx, "C", "B", layout)
-        except Exception as exc:
-            print(f"2E: ACL revoke failed: {exc}")
+        # C stays visible for the next scenario; 2B hides it itself and
+        # hermetic_teardown restores the baseline once (see default_levels).
         _scenario_cleanup(ctx, "B", meeting_event_id,
                           [("C", block_id)] if block_id else [], plan_hashes)
 
@@ -1335,35 +1897,47 @@ def run_2f(ctx: RunContext) -> ScenarioResult:
     plan_hashes: set[str] = set()
     try:
         grant_and_wait(ctx, owner_label="C", grantee_label="B", layout=layout)
+        setup_at = _iso_now()
         meeting_event_id = setup_meeting(ctx, "B", ["C"], layout)
         seed_filler_task(ctx.sched["B"], ctx.monday, "2F",
                          pinned_at=layout.x_start_iso,
                          duration_minutes=MEETING_DURATION_MIN)
+        wait_for_webhook_replan(ctx.sched["B"], setup_at, layout.x_start_iso, "2F")
 
-        gated = resolve_and_gate(ctx, "B", meeting_event_id, "2F")
-        if gated is None:
+        seen: dict = {}
+
+        def resolve_check() -> dict:
+            gated = resolve_and_gate(ctx, "B", meeting_event_id, "2F")
+            if gated is None:
+                raise GateSkipped()
+            body, meeting_task_id, task = gated
+            if body.get("plan_hash"):
+                plan_hashes.add(body["plan_hash"])
+            chunks = select_meeting_chunks(body.get("schedule", []), meeting_task_id)
+            if not chunks:
+                raise AssertionError("2F: meeting was not scheduled on first resolve")
+            assert_moved_off_slot(chunks, layout.x_start_iso, "2F")
+            assert_verdict(task, True, None, started, "2F", until=datetime.now(tz=timezone.utc))
+            seen["meeting_task_id"] = meeting_task_id
+            seen["committed_slot"] = chunks[0]["start"]
+            return body
+
+        commit_started = datetime.now(tz=timezone.utc)
+        try:
+            commit_surviving_supersede(
+                resolve_check, lambda h: post_commit(ctx.sched["B"], h), "2F")
+        except GateSkipped:
             return _skip("2F", started, "feature OFF or B not consented")
-        body, meeting_task_id = gated
-        if body.get("plan_hash"):
-            plan_hashes.add(body["plan_hash"])
-        chunks = select_meeting_chunks(body.get("schedule", []), meeting_task_id)
-        if not chunks:
-            raise AssertionError("2F: meeting was not scheduled on first resolve")
-        assert_moved_off_slot(chunks, layout.x_start_iso, "2F")
-        committed_slot = chunks[0]["start"]
-
-        plan_hash = body.get("plan_hash")
-        if not plan_hash:
-            raise AssertionError("2F: first resolve had no plan_hash to commit")
-        c_status, c_body = post_commit(ctx.sched["B"], plan_hash)
-        if c_status != 200:
-            raise AssertionError(f"2F: commit returned {c_status}: {c_body!r}")
+        meeting_task_id = seen["meeting_task_id"]
+        committed_slot = seen["committed_slot"]
+        skips = verify_committed_move(ctx, "B", "C", meeting_task_id, meeting_event_id,
+                                      layout, committed_slot, commit_started, "2F")
 
         # Immediate re-resolve simulates the commit's own webhook self-trigger.
         gated2 = resolve_and_gate(ctx, "B", meeting_event_id, "2F")
         if gated2 is None:
             raise AssertionError("2F: meeting task vanished on the second resolve")
-        body2, meeting_task_id2 = gated2
+        body2, meeting_task_id2, task2 = gated2
         if body2.get("plan_hash"):
             plan_hashes.add(body2["plan_hash"])
         chunks2 = select_meeting_chunks(body2.get("schedule", []), meeting_task_id2)
@@ -1372,16 +1946,17 @@ def run_2f(ctx: RunContext) -> ScenarioResult:
                 f"2F: meeting was re-promoted on the second resolve (chunk at "
                 f"{chunks2[0]['start']!r}) — the commit-stability freeze did not "
                 f"apply (committed slot was {committed_slot!r})")
-        print(f"2F OK: committed move → {committed_slot}; immediate re-resolve "
-              f"froze the meeting (no second move proposed)")
-        return _pass("2F", started)
+        assert_verdict(task2, False, "commit_stability", commit_started, "2F",
+                       until=datetime.now(tz=timezone.utc))
+        print(f"2F OK: committed move → {committed_slot} (event, C's copy, stamp, "
+              f"RSVP reset unless SKIP); immediate re-resolve froze the meeting "
+              f"(verdict commit_stability)")
+        return _pass("2F", started, "; ".join(skips))
     except AssertionError as e:
         return _fail("2F", started, str(e))
     finally:
-        try:
-            revoke_and_wait(ctx, "C", "B", layout)
-        except Exception as exc:
-            print(f"2F: ACL revoke failed: {exc}")
+        # C stays visible for the next scenario; 2B hides it itself and
+        # hermetic_teardown restores the baseline once (see default_levels).
         _scenario_cleanup(ctx, "B", meeting_event_id, [], plan_hashes)
 
 
@@ -1585,7 +2160,7 @@ def self_test() -> int:
     # --- mode → active accounts / default levels (pure) ---
     assert active_labels(2) == ["B", "C"]
     assert active_labels(3) == ["A", "B", "C"]
-    assert default_levels(2) == ["2A", "2B", "2C", "2D", "2E", "2F"]
+    assert default_levels(2) == ["2B", "2A", "2C", "2D", "2E", "2F"]
     assert default_levels(3) == ["M1", "M2", "M3"]
     _expect_raises_systemexit(lambda: active_labels(4))
 
@@ -1600,6 +2175,36 @@ def self_test() -> int:
     assert "exit 1" in msg, msg
     assert "no such table: config_business_hours" in msg, msg
     assert "INSERT INTO config_business_hours" in msg, msg
+
+    # --- movable_verdict / committed-move / residue checks (smoke audit MS1-MS4) ---
+    t0 = datetime(2026, 7, 14, 0, 0, tzinfo=timezone.utc)
+    fresh = "2026-07-14T00:00:05Z"
+    unknown = {"movable_verdict": {"at": fresh, "ok": False,
+                                   "reason": "attendee_availability_unknown"}}
+    assert_verdict(unknown, False, "attendee_availability_unknown", t0, "t")
+    assert_verdict({"movable_verdict": {"at": fresh, "ok": True, "reason": None}},
+                   True, None, t0, "t")
+    # A sibling freeze that shares the warning string must not pass.
+    _expect_raises(lambda: assert_verdict(
+        {"movable_verdict": {"at": fresh, "ok": False, "reason": "no_constraining_attendees"}},
+        False, "attendee_availability_unknown", t0, "t"))
+    _expect_raises(lambda: assert_verdict({}, True, None, t0, "t"))            # no verdict
+    _expect_raises(lambda: assert_verdict(None, True, None, t0, "t"))          # no task
+    _expect_raises(lambda: assert_verdict(                                     # stale
+        {"movable_verdict": {"at": "2026-07-13T00:00:00Z", "ok": True, "reason": None}},
+        True, None, t0, "t"))
+    assert_move_stamp([{"last_committed_move_at": fresh}], t0, "t")
+    _expect_raises(lambda: assert_move_stamp([{"last_committed_move_at": None}], t0, "t"))
+    assert_rsvp_reset({"c@x": "needsAction"}, "C@x", "t")
+    _expect_raises(lambda: assert_rsvp_reset({"c@x": "accepted"}, "c@x", "t"))
+    assert_event_at({"start": {"dateTime": "2026-07-14T23:30:00Z"}}, "2026-07-14T23:30:00Z", "t")
+    _expect_raises(lambda: assert_event_at(
+        {"start": {"dateTime": "2026-07-14T23:00:00Z"}}, "2026-07-14T23:30:00Z", "t"))
+    _expect_raises(lambda: assert_event_at(None, "2026-07-14T23:30:00Z", "t"))
+    assert cleanup_residue("B", [filler, other_meeting], [{"id": "e", "summary": "Lunch"}],
+                           ids) == [f"B: task u1 (mtg-smoke-filler-M1) still present"]
+    assert final_exit_code(0, []) == 0 and final_exit_code(0, ["x"]) == 1
+    assert final_exit_code(2, ["x"]) == 1
 
     print("self-test: OK")
     return 0
@@ -1653,11 +2258,20 @@ def run_live(args: argparse.Namespace) -> int:
     menv = MeetingEnv.from_environ(accounts)
     sched = {l: SchedulerClient(menv.identities[l]) for l in menv.labels}
     cal = {l: _smoke_lib.make_calendar_client(sched[l], args.provider) for l in menv.labels}
-    d1 = DevD1(repo_root=menv.repo_root)
+    # The wrangler env that owns D1_DATABASE_ID, never a bare DevD1 that would
+    # follow a stale SMOKE_WRANGLER_ENV to another env's D1 (INF-02).
+    d1 = _smoke_lib.d1_for_db_id(menv.d1_database_id, menv.repo_root)
     console = Console(stderr=True)
 
     requested = (args.levels.split(",") if args.levels else default_levels(accounts))
-    labels = [s.strip().upper() for s in requested if s.strip()]
+    labels = order_levels([s.strip().upper() for s in requested if s.strip()], accounts)
+    outside_attendee = os.environ.get("MS2_ATTENDEE_EMAIL", "").strip()
+    needing = [l for l in labels if l in OUTSIDE_ATTENDEE_SCENARIOS]
+    if args.provider == "microsoft" and needing and not outside_attendee:
+        raise SystemExit(
+            f"{', '.join(needing)} under --provider microsoft need MS2_ATTENDEE_EMAIL: an "
+            "address outside the tenant (the runner sets it from [microsoft].attendee), "
+            "used as the unreadable attendee instead of hiding a calendar")
     registry = SCENARIOS[accounts]
 
     ctx: RunContext | None = None
@@ -1670,7 +2284,8 @@ def run_live(args: argparse.Namespace) -> int:
             console.print(f"[bold]accounts={accounts} scenarios:[/] {labels}")
             return 0
 
-        ctx = hermetic_setup(menv, d1, sched, cal, accounts)
+        ctx = hermetic_setup(menv, d1, sched, cal, accounts, args.provider)
+        ctx.outside_attendee = outside_attendee
         console.print(f"[dim]isolated week: Monday {ctx.monday.isoformat()}[/]")
 
         results: list[ScenarioResult] = []
@@ -1696,7 +2311,6 @@ def run_live(args: argparse.Namespace) -> int:
                 "path was never exercised (feature OFF, or accounts not re-consented "
                 "to calendar.freebusy / calendar.acls). This is NOT a pass."
             )
-        return code
     finally:
         if ctx is not None:
             hermetic_teardown(ctx)
@@ -1704,6 +2318,12 @@ def run_live(args: argparse.Namespace) -> int:
             c.close()
         for s in sched.values():
             s.close()
+    # Cleanup is verified by re-listing (hermetic_teardown, _scenario_cleanup);
+    # anything left behind fails the run even if every scenario passed.
+    if ctx.residue:
+        console.print(f"[bold red]CLEANUP RESIDUE[/] ({len(ctx.residue)}): "
+                      + "; ".join(ctx.residue))
+    return final_exit_code(code, ctx.residue)
 
 
 def build_parser() -> argparse.ArgumentParser:

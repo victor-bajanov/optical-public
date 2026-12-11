@@ -2,13 +2,13 @@ import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import type { Env } from "../env";
 import type { CalendarProvider } from "../providers/calendar-provider";
 import type { NotificationProvider } from "../providers/notification-provider";
-import { getCalendarSync, upsertCalendarSync, getCalendarSyncByChannelId, PRIMARY_CALENDAR_ID } from "../db/calendar-sync";
+import { getCalendarSync, saveSyncToken, getCalendarSyncByChannelId, PRIMARY_CALENDAR_ID } from "../db/calendar-sync";
 import { timingSafeEqual } from "../auth/timing-safe";
-import { runResolve } from "../planning/resolve-internal";
+import { runResolve, type ResolveArgs, type ResolveResult } from "../planning/resolve-internal";
 import { computePlanDiff, type PlanBody } from "../diff/compute-diff";
 import { buildReplanEmailModel, type ReplanEmailModel } from "../diff/email-model";
-import { loadTitleMap } from "../diff/load-titles";
-import { attachRenderSnapshot, deleteProposedPlan, getCommittedDroppedForWeek, getCommittedPlansForSubject, updateCommittedPlanBodyStmt } from "../planning/proposed-plans";
+import { loadTitleMap, replanModelInputs } from "../diff/load-titles";
+import { attachRenderSnapshot, deleteProposedPlan, getCommittedDroppedForWeek, getCommittedPlansForSubject, getLivePlanWindows, updateCommittedPlanBodyStmt } from "../planning/proposed-plans";
 import { computeMovedPlanPatch, reconcileMovedTask, type PatchablePlanBody } from "../planning/manual-move-writeback";
 import { signCapabilityWithEnv } from "../auth/capability";
 import { identityAnchorTag } from "../auth/identity-rebind";
@@ -27,6 +27,8 @@ import type { Change, CalendarEvent } from "../providers/types";
 import { D } from "../schema/descriptions";
 import { sendPlanAcceptEmailOnce } from "../confirm/plan-mail";
 import { ownerNotificationEmail } from "../db/owner-email";
+import { claimClashNotices, sendHoldingClaims } from "../group-moves/clash-notice";
+import { mailClashNotice, mailDelivered, mailSkippedOf, type ClashNoticeOutcome } from "../group-moves/clash-mail";
 
 type AppVars = { calendarProvider: CalendarProvider; notificationProvider: NotificationProvider };
 
@@ -37,11 +39,48 @@ export interface MountOptions {
   windowMinutes?: number;
 }
 
-// Horizon for the fallback FULL fetch (no prior sync token, or Google
-// invalidated it). It bounds change *detection* only — the resolve window is
-// derived per-event from localWeekWindow, so the normal incremental path
-// (which returns changes regardless of date) is unaffected by this value.
+// Floor of the horizon for the fallback FULL fetch (no prior sync token, or
+// the provider invalidated it). The full fetch reaches further when the
+// subject has a live plan further out: to the latest live plan's window end
+// (fullFetchScope), capped at MAX_DETECT_DAYS. It bounds change *detection*
+// only — the resolve window is derived per-event from localWeekWindow, so the
+// normal incremental path (which returns changes regardless of date) is
+// unaffected by either value.
 const DEFAULT_DETECT_DAYS = 7;
+const MAX_DETECT_DAYS = 56;
+const DAY_MS = 24 * 3600 * 1000;
+
+/** What a full fetch reads and may replan. A full resync that stopped at
+ *  now + 7d never saw a change in a later planned week, so that week's plan
+ *  went stale (delegation-smoke P37, dev 2026-11-03).
+ *  - `detectEnd`: the later of now + windowDays (the floor) and the latest
+ *    window end among the subject's live (pending or committed) plans that
+ *    haven't ended, the latter capped at now + MAX_DETECT_DAYS.
+ *  - `floorMs` / `liveWindows`: a full fetch reports every event in its range
+ *    as changed, so past the floor only weeks a live plan covers may be
+ *    replanned (keepWeek). A gap week between two planned weeks has nothing
+ *    of Optical's to go stale, and resolving it would mail a proposal nobody
+ *    asked for. */
+interface FullFetchScope {
+  detectEnd: string;
+  floorMs: number;
+  liveWindows: { start: string; end: string }[];
+}
+
+async function fullFetchScope(env: Env, accountEmail: string, nowMs: number, windowDays: number): Promise<FullFetchScope> {
+  const floorMs = nowMs + windowDays * DAY_MS;
+  const liveWindows = await getLivePlanWindows(env.DB, accountEmail, new Date(nowMs));
+  const latestMs = liveWindows.reduce((m, w) => Math.max(m, Date.parse(w.end)), Number.NEGATIVE_INFINITY);
+  const planMs = Number.isFinite(latestMs) ? Math.min(latestMs, nowMs + MAX_DETECT_DAYS * DAY_MS) : floorMs;
+  return { detectEnd: new Date(Math.max(floorMs, planMs)).toISOString(), floorMs, liveWindows };
+}
+
+/** Full fetch only: a bucketed week is replanned when it starts before the
+ *  floor (today's behaviour) or a live plan's window starts in it. */
+function keepWeek(scope: FullFetchScope, liveWeekStarts: Set<number>, week: { start: string }): boolean {
+  const startMs = Date.parse(week.start);
+  return startMs < scope.floorMs || liveWeekStarts.has(startMs);
+}
 
 export const isSchedulerOwned = (e: CalendarEvent): boolean =>
   Boolean(e.extendedProperties?.private?.[SCHEDULER_CHUNK_ID_KEY]);
@@ -64,11 +103,22 @@ export interface ReplanArgs {
   // and system-fallback limit (confirm/plan-mail.ts). Webhook pushes and the
   // Monday cron leave it off: they mail on every real calendar change.
   dedupeMail?: boolean;
+  // replanNow only, delegated access: the delegate who called replanNow for
+  // the owner (`calendar` is then the delegate's own pair). The accept email
+  // still goes to the owner; its marker records the actor and counts against
+  // the actor's limits (confirm/plan-mail.ts). Each week's resolve is told
+  // too (ResolveArgs.actor: the audit actor of a group-cost placement).
+  // Webhook pushes and the crons never set it.
+  mailActor?: string;
+  // Test seam: the per-week resolve (default runResolve).
+  resolve?: (args: ResolveArgs) => Promise<ResolveResult>;
 }
+
+export type { ClashNoticeOutcome } from "../group-moves/clash-mail";
 
 export type ReplanResult =
   | { kind: "no_changes"; nextSyncToken: string | null }
-  | { kind: "no_diff" }
+  | { kind: "no_diff"; notice?: ClashNoticeOutcome }
   | { kind: "unsat"; unsatCore: unknown }
   | { kind: "solver_error"; status: number; detail: string }
   | {
@@ -87,6 +137,8 @@ interface AffectedWeek {
   inviteTitle: string;
   /** inviteTitle is the user's own text (O9.6 API redaction keeps it). */
   inviteOrganizedBySelf: boolean;
+  /** The triggering event is private (decision 37); a caller title never is. */
+  invitePrivate?: boolean;
   triggerEventIds: string[];
 }
 
@@ -100,6 +152,11 @@ const RESULT_RANK: Record<ReplanResult["kind"], number> = {
   no_diff: 1,
   no_changes: 0,
 };
+
+/** RESULT_RANK, with a no_diff that carried an unresolved-clash notice
+ *  (G-D18) above a bare one, so the mail it sent is what gets reported. */
+const resultRank = (r: ReplanResult): number =>
+  r.kind === "no_diff" && r.notice !== undefined ? RESULT_RANK.no_diff + 0.5 : RESULT_RANK[r.kind];
 
 /**
  * Runs the webhook replan flow without HTTP framing. Shared by the real
@@ -123,6 +180,8 @@ export async function runWebhookReplan(args: ReplanArgs): Promise<ReplanResult> 
     windowDays = DEFAULT_DETECT_DAYS,
     triggerInviteTitle,
     dedupeMail = false,
+    mailActor,
+    resolve = runResolve,
   } = args;
 
   const sync = await getCalendarSync(env.DB, accountEmail, PRIMARY_CALENDAR_ID);
@@ -131,8 +190,10 @@ export async function runWebhookReplan(args: ReplanArgs): Promise<ReplanResult> 
   // Human (non-scheduler-owned) events that changed. Deletes carry no time and
   // cannot be bucketed into a week, so — as before — they do not trigger a replan.
   let changedEvents: CalendarEvent[] = [];
-  const detectStart = new Date().toISOString();
-  const detectEnd = new Date(Date.now() + windowDays * 24 * 3600 * 1000).toISOString();
+  const nowMs = Date.now();
+  const detectStart = new Date(nowMs).toISOString();
+  // Set on the full-fetch paths only; the incremental path never consults it.
+  let fullScope: FullFetchScope | undefined;
 
   // Raw events from whichever fetch branch ran, BEFORE the scheduler-owned
   // filter — debugLog reports both so a color-change push is visible as
@@ -140,11 +201,16 @@ export async function runWebhookReplan(args: ReplanArgs): Promise<ReplanResult> 
   // shape that explains "done-by-color does not self-trigger a resolve".
   let fetchPath: string;
   let rawEvents: CalendarEvent[] = [];
+  // Ids the provider reported deleted (incremental `delete` changes carry no
+  // event body). Not a replan signal (see changedEvents), but booking-page
+  // release needs them (SR-31).
+  let deletedEventIds: string[] = [];
   if (sync?.next_sync_token) {
     const incremental = await calendar.fetchIncrementalChanges(sync.next_sync_token);
     if (incremental.syncTokenInvalidated) {
       fetchPath = "full_resync";
-      const full = await calendar.fetchEventsInWindow(detectStart, detectEnd);
+      fullScope = await fullFetchScope(env, accountEmail, nowMs, windowDays);
+      const full = await calendar.fetchEventsInWindow(detectStart, fullScope.detectEnd);
       newSyncToken = full.nextSyncToken;
       rawEvents = full.events;
     } else {
@@ -153,10 +219,14 @@ export async function runWebhookReplan(args: ReplanArgs): Promise<ReplanResult> 
       rawEvents = incremental.changes
         .filter((ch: Change): ch is Extract<Change, { kind: "upsert" }> => ch.kind === "upsert")
         .map((ch) => ch.event);
+      deletedEventIds = incremental.changes
+        .filter((ch: Change): ch is Extract<Change, { kind: "delete" }> => ch.kind === "delete")
+        .map((ch) => ch.eventId);
     }
   } else {
     fetchPath = "full_notoken";
-    const full = await calendar.fetchEventsInWindow(detectStart, detectEnd);
+    fullScope = await fullFetchScope(env, accountEmail, nowMs, windowDays);
+    const full = await calendar.fetchEventsInWindow(detectStart, fullScope.detectEnd);
     newSyncToken = full.nextSyncToken;
     rawEvents = full.events;
   }
@@ -244,9 +314,41 @@ export async function runWebhookReplan(args: ReplanArgs): Promise<ReplanResult> 
     (e) => isSchedulerOwned(e) && !(doneColorId !== "" && e.colorId === doneColorId),
   ).length;
 
+  // Booking-page decline detection (internal design notes,
+  // Card C) and deleted-event release (SR-31). Purely additive: it only ever
+  // writes `bookings.cancel_pending_at` — for optical_booking-tagged events
+  // among the SAME changed-event list the replan below uses, and for
+  // booking rows whose event the provider reports gone (a `delete` change,
+  // or an item in the cancelled shape; the second list is empty on Google's
+  // full fetch, which asks for showDeleted=false). It never touches isSignal
+  // or the scheduler-owned filter above.
+  //
+  // Placement: BEFORE the zero-changes early return below. A delete-only
+  // delivery (the owner removing a booking's event) has an empty changed
+  // list, so detection placed after that return would never see it. A
+  // decline is an upsert, so its delivery was never empty: moving detection
+  // here changes nothing for declines.
+  //
+  // Isolated in its own try/catch in the OTHER direction only: a detection
+  // failure must never break the replan, but a replan failure below is
+  // allowed to propagate as usual — this catch does not, and must not,
+  // shield anything past this point.
+  try {
+    // A cancelled-shape item is in changedEvents (a booking's event is never
+    // scheduler-owned, so isSignal keeps it) and detectBookingDeclines treats
+    // it as gone itself; only the bodiless deletes are passed separately.
+    await detectBookingDeclines(env.DB, accountEmail, changedEvents, new Date(), deletedEventIds);
+  } catch (err) {
+    debugLog(env, "dbg_webhook_decline_detect_error", {
+      owner: accountEmail,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
   debugLog(env, "dbg_webhook_fetch", {
     owner: accountEmail,
     path: fetchPath,
+    ...(fullScope ? { detectEnd: fullScope.detectEnd } : {}),
     raw: rawEvents.length,
     changed: changedEvents.length,
     undone: undoneCount,
@@ -325,36 +427,9 @@ export async function runWebhookReplan(args: ReplanArgs): Promise<ReplanResult> 
   if (changedEvents.length === 0 && !forceResolve) {
     debugLog(env, "dbg_webhook_no_changes", { owner: accountEmail, path: fetchPath });
     if (newSyncToken) {
-      await upsertCalendarSync(env.DB, accountEmail, PRIMARY_CALENDAR_ID, { next_sync_token: newSyncToken });
+      await storeWebhookSyncToken(env, accountEmail, newSyncToken);
     }
     return { kind: "no_changes", nextSyncToken: newSyncToken };
-  }
-
-  // Booking-page decline detection (internal design notes,
-  // Card C). Purely additive: it only ever writes `bookings.cancel_pending_at`
-  // for optical_booking-tagged events among the SAME changed-event list the
-  // replan below uses — never touches isSignal or the scheduler-owned filter
-  // above.
-  //
-  // Placement: after the zero-changes early return (line 295) and the
-  // manual-move write-back above, so a delivery with nothing for the replan
-  // to act on skips detection too — a decline is only actionable alongside
-  // some change worth reporting, and a delivery that's genuinely a no-op for
-  // BOTH is naturally replayed on the next webhook delivery for that event,
-  // so deferring here costs nothing. Before the week bucketing below, so
-  // detection always sees the exact same changed-event list the replan does.
-  //
-  // Isolated in its own try/catch in the OTHER direction only: a detection
-  // failure must never break the replan, but a replan failure below is
-  // allowed to propagate as usual — this catch does not, and must not,
-  // shield anything past this point.
-  try {
-    await detectBookingDeclines(env.DB, accountEmail, changedEvents, new Date());
-  } catch (err) {
-    debugLog(env, "dbg_webhook_decline_detect_error", {
-      owner: accountEmail,
-      error: err instanceof Error ? err.message : String(err),
-    });
   }
 
   // Bucket the changed events into the distinct local weeks they touch. The
@@ -363,11 +438,21 @@ export async function runWebhookReplan(args: ReplanArgs): Promise<ReplanResult> 
   // SCHEDULER_TZ) — the same tz resolve, supersede, the baselines and accept
   // bucket in, so every consumer agrees on which week a window belongs to.
   const tz = await getHomeTz(env.DB, accountEmail, env.SCHEDULER_TZ);
+  // Full fetch only: the local weeks (same tz) the live plans' windows start in.
+  const liveWeekStarts = new Set<number>();
+  for (const w of fullScope?.liveWindows ?? []) {
+    liveWeekStarts.add(Date.parse(localWeekWindow(w.start, tz).start));
+  }
   const weeks = new Map<string, AffectedWeek>();
+  const skippedWeeks = new Set<string>();
   for (const e of changedEvents) {
     // An all-day event buckets by its floating date, not its UTC-midnight
     // instant (which is the previous local day west of UTC).
     const window = localWeekWindow(eventBucketInstant(e, tz), tz);
+    if (fullScope && !keepWeek(fullScope, liveWeekStarts, window)) {
+      skippedWeeks.add(window.start);
+      continue;
+    }
     const existing = weeks.get(window.start);
     if (existing) {
       existing.triggerEventIds.push(e.id);
@@ -377,9 +462,20 @@ export async function runWebhookReplan(args: ReplanArgs): Promise<ReplanResult> 
         inviteTitle: triggerInviteTitle ?? e.summary,
         // A caller-supplied title is the caller's own text; else the event's.
         inviteOrganizedBySelf: triggerInviteTitle !== undefined || e.organizer?.self === true,
+        ...(triggerInviteTitle === undefined && e.private === true ? { invitePrivate: true } : {}),
         triggerEventIds: [e.id],
       });
     }
+  }
+  if (skippedWeeks.size > 0) {
+    debugLog(env, "dbg_webhook_unplanned_weeks_skipped", { owner: accountEmail, path: fetchPath, weeks: [...skippedWeeks] });
+  }
+  if (weeks.size === 0 && !forceResolve) {
+    // Full fetch whose only changes fall in unplanned weeks past the floor.
+    if (newSyncToken) {
+      await storeWebhookSyncToken(env, accountEmail, newSyncToken);
+    }
+    return { kind: "no_changes", nextSyncToken: newSyncToken };
   }
   if (weeks.size === 0) {
     // forceResolve with no detected human change → resolve the current week.
@@ -400,23 +496,34 @@ export async function runWebhookReplan(args: ReplanArgs): Promise<ReplanResult> 
   const results: ReplanResult[] = [];
   for (const week of weeks.values()) {
     results.push(
-      await resolveWeek({ env, calendar, notify, accountEmail, oauthIssuer, dryRun, week, tz, dedupeMail }),
+      await resolveWeek({ env, calendar, notify, accountEmail, oauthIssuer, dryRun, week, tz, dedupeMail, mailActor, resolve }),
     );
   }
 
   // Persist the webhook-derived sync token AFTER the resolves, since runResolve
   // also writes calendar_sync.next_sync_token from its own fetchEventsInWindow call.
   if (newSyncToken) {
-    await upsertCalendarSync(env.DB, accountEmail, PRIMARY_CALENDAR_ID, { next_sync_token: newSyncToken });
+    await storeWebhookSyncToken(env, accountEmail, newSyncToken);
   }
 
   // Report the most significant outcome across the weeks (errors over replans
   // over no-ops). Per-week emails have already been sent as a side effect.
-  return results.reduce((a, b) => (RESULT_RANK[b.kind] > RESULT_RANK[a.kind] ? b : a));
+  return results.reduce((a, b) => (resultRank(b) > resultRank(a) ? b : a));
+}
+
+/** The replan's sync-token save, guarded against the offboard race
+ *  (saveSyncToken): a replan still running when the subject's offboard lands
+ *  writes nothing, logs one line and returns as usual. */
+async function storeWebhookSyncToken(env: Env, accountEmail: string, token: string): Promise<void> {
+  if (!(await saveSyncToken(env.DB, accountEmail, PRIMARY_CALENDAR_ID, token))) {
+    console.info("sync_token_save_skipped", { owner: accountEmail, path: "webhook" });
+  }
 }
 
 /** Resolve one week and, if the plan differs from the calendar, email a diff
- *  with an accept link. The per-week unit of runWebhookReplan. */
+ *  with an accept link; if it doesn't but the resolve found an unresolved
+ *  clash not yet mailed, email that alone (G-D18). The per-week unit of
+ *  runWebhookReplan. */
 async function resolveWeek(args: {
   env: Env;
   calendar: CalendarProvider;
@@ -428,16 +535,19 @@ async function resolveWeek(args: {
   /** The subject's effective tz — the tz that produced `week.window`. */
   tz: string;
   dedupeMail: boolean;
+  mailActor?: string;
+  resolve: (args: ResolveArgs) => Promise<ResolveResult>;
 }): Promise<ReplanResult> {
-  const { env, calendar, notify, accountEmail, oauthIssuer, dryRun, week, tz, dedupeMail } = args;
+  const { env, calendar, notify, accountEmail, oauthIssuer, dryRun, week, tz, dedupeMail, mailActor, resolve } = args;
 
-  const result = await runResolve({
+  const result = await resolve({
     env,
     calendar,
     windowStart: week.window.start,
     windowEnd: week.window.end,
     accountEmail,
     trigger: "webhook",
+    ...(mailActor ? { actor: mailActor } : {}),
   });
 
   if (result.kind === "unsat") {
@@ -459,13 +569,20 @@ async function resolveWeek(args: {
     window: result.body.window,
   };
   const diff = computePlanDiff(result.body as unknown as PlanBody, baseline);
+  const clashes = result.unresolvedClashes ?? [];
+  const trigger = {
+    kind: "webhook" as const, inviteTitle: week.inviteTitle, inviteOrganizedBySelf: week.inviteOrganizedBySelf,
+    ...(week.invitePrivate ? { invitePrivate: true as const } : {}),
+  };
 
   if (diff.isEmpty) {
     // No-op replan: drop the row runResolve just inserted. Leaving it pending
     // would never be emailed yet would later surface as the "latest pending"
     // plan on the accept page (bare Accept button, no body). See the internal backlog.
     await deleteProposedPlan(env.DB, result.planHash, accountEmail);
-    return { kind: "no_diff" };
+    if (dryRun || clashes.length === 0) return { kind: "no_diff" };
+    const notice = await mailClashNotice({ env, notify, accountEmail, dedupeMail, mailActor, tz, trigger, result, diff });
+    return notice ? { kind: "no_diff", notice } : { kind: "no_diff" };
   }
 
   const ids = Array.from(new Set([
@@ -474,6 +591,7 @@ async function resolveWeek(args: {
     ...result.body.dropped.map((d) => d.task_id),
   ]));
   const titles = await loadTitleMap(env.DB, accountEmail, ids);
+  const privacy = await replanModelInputs(env, accountEmail, result);
 
   const cap = await signCapabilityWithEnv(
     {
@@ -492,23 +610,32 @@ async function resolveWeek(args: {
     externalEvents: result.externalEvents,
     window: result.body.window,
     tz,
-    trigger: { kind: "webhook", inviteTitle: week.inviteTitle, inviteOrganizedBySelf: week.inviteOrganizedBySelf },
+    trigger,
     triggerEventIds: week.triggerEventIds,
     warnings: result.body.warnings ?? [],
     meetingTaskIds: result.meetingTaskIds,
+    meetingFindEnabled: env.MEETING_FIND_ENABLED === "true",
+    ...privacy,
   });
   await attachRenderSnapshot(env.DB, result.planHash, model);
 
   if (dryRun) return { kind: "replanned", planHash: result.planHash, sent: false, model };
+  // The plan is mailed whatever its clashes (as before G-D18); the send claims
+  // the ones not yet mailed, so they aren't mailed again on their own. Every
+  // read that can fail runs before the claim or inside the held send.
   if (!dedupeMail) {
     // Owner mail goes to the latest verified sign-in address, never the bare
     // subject (db/owner-email.ts); the deduped path resolves it the same way.
     const to = await ownerNotificationEmail(env.DB, accountEmail);
-    await notify.sendReplanNotification(to, model, { acceptUrl, planHash: result.planHash });
+    const claimed = await claimClashNotices(env.DB, accountEmail, clashes);
+    await sendHoldingClaims(env.DB, accountEmail, claimed,
+      () => notify.sendReplanNotification(to, model, { acceptUrl, planHash: result.planHash }));
     return { kind: "replanned", planHash: result.planHash, sent: true, model };
   }
-  const mailed = await sendPlanAcceptEmailOnce(env, {
+  const claimed = await claimClashNotices(env.DB, accountEmail, clashes);
+  const mailed = await sendHoldingClaims(env.DB, accountEmail, claimed, () => sendPlanAcceptEmailOnce(env, {
     owner: accountEmail,
+    ...(mailActor ? { actor: mailActor } : {}),
     planHash: result.planHash,
     expiresAt: new Date(Date.now() + ACCEPT_TTL_SECONDS * 1000).toISOString(),
     logOp: "replanNow",
@@ -523,10 +650,9 @@ async function resolveWeek(args: {
         `${acceptUrl}\n\n` +
         "If you don't want it, ignore this email and nothing will change.\n",
     },
-  });
+  }), mailDelivered);
   if (mailed.kind === "sent") return { kind: "replanned", planHash: result.planHash, sent: true, model };
-  const mailSkipped = mailed.kind === "capped" ? "too_many_pending_actions" : mailed.kind;
-  return { kind: "replanned", planHash: result.planHash, sent: false, model, mailSkipped };
+  return { kind: "replanned", planHash: result.planHash, sent: false, model, mailSkipped: mailSkippedOf(mailed)! };
 }
 
 export function mountGoogleCalendarWebhookRoute(

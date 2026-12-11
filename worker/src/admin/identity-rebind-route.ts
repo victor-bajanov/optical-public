@@ -48,7 +48,10 @@ export const IdentityRebindResponse = z.object({
  * connected clients must re-authorise. It also deletes the account's pending
  * (uncommitted) plans and revokes its calendar feed tokens, and every emailed
  * accept link and organiser poll-status link dies with the anchor it was
- * minted under (identityAnchorTag). With UPSTREAM_REVOKE_ENABLED the grant is
+ * minted under (identityAnchorTag). Delegated access: the batch also deletes
+ * every delegations row naming the account (as principal or delegate) and the
+ * confirm links it asked for as an actor, and forgets channels its credential
+ * armed on principals' calendars. With UPSTREAM_REVOKE_ENABLED the grant is
  * also revoked at the IdP, after the clear. Whoever signs in next as that
  * address gets the whole account, so confirm who that is first.
  *

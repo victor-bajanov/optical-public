@@ -168,9 +168,12 @@ describe("cachedEventsReader", () => {
   it("the key carries no owner, window or deployment in clear", async () => {
     const owner = freshOwner();
     const key = await publicReadCacheKey(BASE_ENV, ORIGIN, "google", owner, await ownerWriteGeneration(env.DB, owner), START, END);
-    expect(key.startsWith(`${ORIGIN}/`)).toBe(true);
+    // A bare digest after the fixed prefix. Matching a year like "2031" flaked:
+    // a random owner's hex digest contains any 4-digit run ~1 time in 400.
+    expect(key).toMatch(new RegExp(`^${ORIGIN}/__optical/public-read-cache/v1/[0-9a-f]{64}$`));
     expect(key).not.toContain(owner);
-    expect(key).not.toContain("2031");
+    expect(key).not.toContain(START);
+    expect(key).not.toContain(END);
   });
 
   it("TTL 0 disables the cache: every read is live and nothing is stored", async () => {

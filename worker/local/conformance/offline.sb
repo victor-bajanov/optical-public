@@ -1,0 +1,9 @@
+;; Runtime conformance test: "nothing leaves the machine". macOS sandbox profile, no root
+;; needed: allow everything except network egress to anything but loopback,
+;; and deny the DNS resolver socket so no name can even be looked up. The
+;; sandbox is inherited by child processes (workerd, the wrangler CLI).
+(version 1)
+(allow default)
+(deny network-outbound (remote ip "*:*"))
+(allow network-outbound (remote ip "localhost:*"))
+(deny network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))

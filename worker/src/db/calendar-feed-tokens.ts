@@ -1,11 +1,12 @@
 import type { Env } from "../env";
 import { generateOpaqueToken, hashToken } from "../auth/tokens";
 import { hashingKey } from "../auth/crypto-keys";
+import { FEEDS_ROW_QUOTA, quotaWindowStart } from "./quotas";
 
 export const MAX_ACTIVE_FEEDS = 10;
 
 export class FeedError extends Error {
-  constructor(public readonly code: "feed_limit" | "label_taken", message: string) {
+  constructor(public readonly code: "feed_limit" | "label_taken" | "quota_exceeded", message: string) {
     super(message);
     this.name = "FeedError";
   }
@@ -37,11 +38,18 @@ async function labelTaken(db: D1Database, owner: string, label: string, excludeI
   return row !== null;
 }
 
+/** The issuer to store (0051, decision 37): the delegate acting for the
+ *  owner, or NULL when the owner acts for themselves. */
+function issuer(owner: string, actor: string | undefined): string | null {
+  return actor && actor !== owner ? actor : null;
+}
+
 /** Create a new endpoint with a fresh secret. Caller passes ALREADY-VALIDATED
  *  regexes (validateRevealRegexes). Returns the plaintext secret for the
- *  reveal flow — it must never reach an API response body. */
+ *  reveal flow — it must never reach an API response body. `actor`: the
+ *  caller (a delegate under act-as is recorded as actor_subject). */
 export async function createFeed(
-  db: D1Database, env: Env, owner: string, label: string, revealRegexes: string[],
+  db: D1Database, env: Env, owner: string, label: string, revealRegexes: string[], actor?: string,
 ): Promise<{ id: string; secret: string }> {
   const active = await db
     .prepare("SELECT COUNT(*) AS n FROM calendar_feed_tokens WHERE owner_subject = ? AND revoked_at IS NULL")
@@ -52,10 +60,20 @@ export async function createFeed(
   const secret = generateOpaqueToken();
   const id = crypto.randomUUID();
   const hash = await hashToken(secret, hashingKey(env));
-  await db
-    .prepare("INSERT INTO calendar_feed_tokens (id, owner_subject, token_hash, label, reveal_rules, created_at) VALUES (?,?,?,?,?,?)")
-    .bind(id, owner, hash, label, JSON.stringify(revealRegexes), new Date().toISOString())
+  // SR-02: every row the owner created in the last 365 days counts, revoked
+  // ones included (revoking keeps the row, so a plain count would be a lifetime
+  // ceiling). The count is evaluated inside the INSERT so a burst at the
+  // boundary admits exactly one. The active cap above stays a pre-check.
+  const now = new Date();
+  const r = await db
+    .prepare(
+      `INSERT INTO calendar_feed_tokens (id, owner_subject, token_hash, label, reveal_rules, created_at, actor_subject)
+       SELECT ?,?,?,?,?,?,?
+       WHERE (SELECT COUNT(*) FROM calendar_feed_tokens WHERE owner_subject = ? AND created_at > ?) < ?`,
+    )
+    .bind(id, owner, hash, label, JSON.stringify(revealRegexes), now.toISOString(), issuer(owner, actor), owner, quotaWindowStart(now), FEEDS_ROW_QUOTA)
     .run();
+  if (r.meta.changes !== 1) throw new FeedError("quota_exceeded", `at most ${FEEDS_ROW_QUOTA} feed endpoints created in any 365 days, revoked ones included`);
   return { id, secret };
 }
 
@@ -105,15 +123,17 @@ export async function updateFeed(
 }
 
 /** Rotate the endpoint's secret IN PLACE (id and config stable). The old
- *  secret stops resolving immediately. Null for unknown/revoked/foreign. */
+ *  secret stops resolving immediately. Null for unknown/revoked/foreign. The
+ *  new secret's issuer is recorded (`actor`, as createFeed): the owner
+ *  regenerating clears a delegate's. */
 export async function regenerateFeed(
-  db: D1Database, env: Env, owner: string, id: string,
+  db: D1Database, env: Env, owner: string, id: string, actor?: string,
 ): Promise<{ secret: string } | null> {
   const secret = generateOpaqueToken();
   const hash = await hashToken(secret, hashingKey(env));
   const r = await db
-    .prepare("UPDATE calendar_feed_tokens SET token_hash = ? WHERE id = ? AND owner_subject = ? AND revoked_at IS NULL")
-    .bind(hash, id, owner)
+    .prepare("UPDATE calendar_feed_tokens SET token_hash = ?, actor_subject = ? WHERE id = ? AND owner_subject = ? AND revoked_at IS NULL")
+    .bind(hash, issuer(owner, actor), id, owner)
     .run();
   return (r.meta.changes ?? 0) === 1 ? { secret } : null;
 }
@@ -131,13 +151,15 @@ export async function revokeFeed(db: D1Database, owner: string, id: string): Pro
  *  match on the UNIQUE token_hash index is inherently timing-safe. */
 export async function resolveFeedToken(
   db: D1Database, env: Env, secret: string,
-): Promise<{ id: string; ownerSubject: string; revealRegexes: string[] } | null> {
+): Promise<{ id: string; ownerSubject: string; revealRegexes: string[]; actorSubject: string | null } | null> {
   const hash = await hashToken(secret, hashingKey(env));
   const row = await db
-    .prepare("SELECT id, owner_subject, reveal_rules FROM calendar_feed_tokens WHERE token_hash = ? AND revoked_at IS NULL")
+    .prepare("SELECT id, owner_subject, reveal_rules, actor_subject FROM calendar_feed_tokens WHERE token_hash = ? AND revoked_at IS NULL")
     .bind(hash)
-    .first<{ id: string; owner_subject: string; reveal_rules: string | null }>();
-  return row ? { id: row.id, ownerSubject: row.owner_subject, revealRegexes: parseRegexes(row.reveal_rules) } : null;
+    .first<{ id: string; owner_subject: string; reveal_rules: string | null; actor_subject: string | null }>();
+  return row
+    ? { id: row.id, ownerSubject: row.owner_subject, revealRegexes: parseRegexes(row.reveal_rules), actorSubject: row.actor_subject }
+    : null;
 }
 
 /** Best-effort last_used_at stamp on a poll. */

@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = []
+# dependencies = ["httpx>=0.27"]
 # ///
 """Mint one or more smoke identities (A, B, C) and print the FULL env block,
 eval-able to stdout.
@@ -19,6 +19,21 @@ can hold both a Google and a Microsoft cast at once (internal design notes
 poll-smoke's INVITEE_A/B_EMAIL are never emitted under --provider microsoft:
 poll invitees stay the Gmail smoke mailboxes from [poll], not Microsoft
 letters.
+
+`MSA` (--provider microsoft only) mints the personal Microsoft account,
+exported as MS_MSA_* (email: --email-msa, MS_MSA_EXPECTED_EMAIL, or the smoke
+config's [microsoft].msa). The smoke runner seeds it as slot microsoft:msa and
+delegation-smoke's M.MSA step reads MS_MSA_* as-is:
+
+  eval "$(bin/mu-smoke-login.py MSA --provider microsoft --url "$SCHEDULER_URL")"
+
+`A_DLG` mints account A again under the delegation client (default: the smoke
+config's [<provider>].delegation_client, else smoke-cli-delegation), exported
+as A_DLG_* (MS_A_DLG_* under --provider microsoft). The smoke runner seeds it
+as slot <provider>:a-dlg and projects it as delegation-smoke's A, so the gated
+client never lands on the plain A_* every other ladder reads:
+
+  eval "$(bin/mu-smoke-login.py A_DLG --url "$SCHEDULER_URL")"
 
 Pass all three account emails on every invocation (`--email-a/-b/-c`) — they are
 what the printed `*_EXPECTED_EMAIL` vars carry, and this script checks the
@@ -59,6 +74,20 @@ prompted between identities):
             --email-a a@x --email-b b@x --email-c c@x)"
   op run --env-file=.env -- bin/multiuser-smoke.py --dry-run
 
+Local e2e stack (internal design notes, card H3): under
+SMOKE_TARGET=local, `--local` mints every letter headlessly through
+`mint-token.py --local --login-hint <letter's email>` (the fake IdP signs in
+whoever the hint names: no browser, no account switching). The URL must be
+the local worker's loopback origin, the smoke config is not read (its cast
+is the live accounts), and the block exports D1_DATABASE_ID=local. --local
+is refused without SMOKE_TARGET=local. Without --local the run is refused
+(exit 2, before any mint, never a browser fallback) whenever the local stack
+shows: SMOKE_TARGET=local, SMOKE_LOCAL_UPSTREAM set, or a loopback --url or
+$SCHEDULER_URL (mint-token.py refuses the same way):
+
+  eval "$(bin/mu-smoke-login.py A B C --local --url http://127.0.0.1:<port> \
+            --email-a a@example.test --email-b b@example.test --email-c c@example.test)"
+
 No secrets are read, so this does NOT use `op` (secret injection stays external —
 the harness's own wrangler calls inject via `op run`).
 """
@@ -79,13 +108,26 @@ from pathlib import Path
 MINT = Path(__file__).resolve().parent / "mint-token.py"
 
 LETTERS = ("A", "B", "C")
+# The personal-Microsoft-account pseudo-letter (2026-11-03): Microsoft only,
+# exported as MS_MSA_* — the smoke runner's microsoft:msa slot
+# ([microsoft].msa in config.toml) and delegation-smoke's M.MSA read that
+# family as-is. Not one of LETTERS: it never joins the A/B/C cast's
+# "other letters" exports.
+MSA = "MSA"
+# Account A under the delegation client (2026-11-12): exported as A_DLG_*
+# (MS_A_DLG_*), the smoke runner's <provider>:a-dlg slot. Its email is A's.
+A_DLG = "A_DLG"
 DEFAULT_CLIENT_ID = "smoke-cli"
+DEFAULT_DELEGATION_CLIENT_ID = "smoke-cli-delegation"
 
 # Same constants the harnesses guard on (multiuser-smoke.py:46, meeting-smoke.py:88,
 # poll-smoke.py:134). PROD_DB_ID is here only so this script can never print it.
 DEV_DB_ID = "REPLACE_WITH_YOUR_DEV_D1_DATABASE_ID"   # scheduler-dev
 PROD_DB_ID = "REPLACE_WITH_YOUR_PROD_D1_DATABASE_ID"  # scheduler (prod) — NEVER
 DEV_HOST = "scheduler-dev.example.com"
+# _smoke_lib.LOCAL_DB_ID: the D1_DATABASE_ID every harness expects under
+# SMOKE_TARGET=local (literal here: this script loads _smoke_lib lazily).
+LOCAL_DB_ID = "local"
 
 # Host -> D1 database id for every smoke deployment this script may mint
 # against. A host missing here gets no D1_DATABASE_ID at all (d1_for_url).
@@ -118,19 +160,12 @@ def prompt(label: str) -> str:
 def email_for_letter(letter: str, emails: dict[str, str]) -> str | None:
     """The account email supplied for `letter`, or None if it wasn't given (a
     blank/whitespace value counts as not given — an empty *_EXPECTED_EMAIL
-    would make every harness's whoami preflight vacuous)."""
+    would make every harness's whoami preflight vacuous). A_DLG is account A,
+    so it falls back to A's email."""
     value = (emails.get(letter) or "").strip()
+    if not value and letter == A_DLG:
+        value = (emails.get("A") or "").strip()
     return value or None
-
-
-def whoami_matches(got: str, expected: str) -> bool:
-    """Does `GET /v1/whoami`'s email identify the account the operator claimed?
-    Case-insensitive: Google echoes the account's own casing, and a case-only
-    difference is the same mailbox, not a wrong-account mint. Empty `got` (a
-    whoami that returned no email) is never a match."""
-    g = (got or "").strip().casefold()
-    e = (expected or "").strip().casefold()
-    return bool(g) and bool(e) and g == e
 
 
 def d1_for_url(url: str) -> str | None:
@@ -151,6 +186,7 @@ def build_exports(
     emails: dict[str, str],
     client_id: str,
     provider: str = "google",
+    local: bool = False,
 ) -> list[str]:
     """The full `export K=V` block for this run. Raises ValueError if the minted
     letter has no email — there would be nothing to check whoami against.
@@ -159,6 +195,8 @@ def build_exports(
     (Decision 3, internal design notes) and never emits
     poll-smoke's INVITEE_A/B_EMAIL — those stay the Gmail smoke mailboxes
     from [poll], not Microsoft letters."""
+    if letter == MSA and provider != "microsoft":
+        raise ValueError("identity MSA is a personal Microsoft account: mint it with --provider microsoft")
     mine = email_for_letter(letter, emails)
     if not mine:
         raise ValueError(
@@ -167,7 +205,7 @@ def build_exports(
         )
 
     prefix = "MS_" if provider == "microsoft" else ""
-    d1 = d1_for_url(url)
+    d1 = LOCAL_DB_ID if local else d1_for_url(url)
 
     lines = [f"export SCHEDULER_URL={url}"]
     # NIT (Opus review): an unrecognised host actively `unset`s
@@ -181,8 +219,15 @@ def build_exports(
         f"export {prefix}{letter}_EXPECTED_EMAIL={mine}",
         f"export {prefix}{letter}_MINTED_AT={minted_at}",
     ]
-    if client_id != DEFAULT_CLIENT_ID:
+    # A_DLG always names its client: its own default is the delegation
+    # client, so a smoke-cli A_DLG must say so.
+    if client_id != DEFAULT_CLIENT_ID or letter == A_DLG:
         lines.append(f"export {prefix}{letter}_CLIENT_ID={client_id}")
+    else:
+        # A default-client mint clears a stale non-default client the shell
+        # may still hold (e.g. A_CLIENT_ID=smoke-cli-delegation), which
+        # would otherwise move this smoke-cli token onto the a-dlg slot.
+        lines.append(f"unset {prefix}{letter}_CLIENT_ID")
 
     # The other accounts' expected emails, so a later mint of those letters only
     # has to add their bearer/refresh, and so a three-account harness preflight
@@ -254,10 +299,12 @@ class MintFailure(Exception):
         self.returncode = returncode
 
 
-def run_mint(url: str, client_id: str, port: int, provider: str = "google") -> tuple[str, str]:
+def run_mint(url: str, client_id: str, port: int, provider: str = "google", *,
+             login_hint: str | None = None, local: bool = False) -> tuple[str, str]:
     """Run mint-token.py; pass its stderr (browser prompts) straight through and
     capture its stdout (the `export SCHEDULER_*` lines — BEARER/REFRESH_TOKEN
-    are the two it needs; MINTED_AT is ignored here)."""
+    are the two it needs; MINTED_AT is ignored here). `local` adds
+    `--local --login-hint <email>` (headless, SMOKE_TARGET=local only)."""
     # --no-config: this script owns the letter→email cast and does its own
     # whoami verification; mint-token must not check B/C mints against the
     # smoke config's primary account (or re-resolve the URL from it).
@@ -265,6 +312,8 @@ def run_mint(url: str, client_id: str, port: int, provider: str = "google") -> t
         str(MINT), "--url", url, "--client-id", client_id, "--port", str(port),
         "--provider", provider, "--no-config",
     ]
+    if local:
+        cmd += ["--local", "--login-hint", login_hint or ""]
     eprint(f"# launching mint-token: {' '.join(cmd)}")
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
     if proc.returncode != 0:
@@ -277,7 +326,10 @@ def run_mint(url: str, client_id: str, port: int, provider: str = "google") -> t
         elif line.startswith("export SCHEDULER_REFRESH_TOKEN="):
             refresh = line.split("=", 1)[1]
     if not bearer or not refresh:
-        eprint(f"could not parse bearer/refresh from mint-token output:\n{proc.stdout}")
+        # Name the missing key(s) only: stdout carries the tokens, and
+        # stderr is the operator's terminal (and the smoke runner's).
+        missing = [k for k, v in (("SCHEDULER_BEARER", bearer), ("SCHEDULER_REFRESH_TOKEN", refresh)) if not v]
+        eprint(f"could not parse mint-token output: missing {', '.join(missing)}")
         raise MintFailure(1)
     return bearer, refresh
 
@@ -285,7 +337,7 @@ def run_mint(url: str, client_id: str, port: int, provider: str = "google") -> t
 # =============================================================================
 # Smoke-runner config — default per-letter emails when --email-<l> is omitted
 # (bin/_smoke_identity.py owns the schema; loaded via importlib, like
-# mint-token.py does, so this script stays stdlib-only)
+# mint-token.py does)
 # =============================================================================
 
 _IDENTITY_MODULE = None
@@ -370,52 +422,106 @@ def resolve_emails(args, environ: dict[str, str], cfg) -> dict[str, str]:
         env_value = (environ.get(f"{prefix}{L}_EXPECTED_EMAIL") or "").strip()
         cfg_value = config_email_for_letter(cfg, args.provider, L) or ""
         emails[L] = flag_value or env_value or cfg_value
+    if args.provider == "microsoft":
+        # The MSA: --email-msa > MS_MSA_EXPECTED_EMAIL > [microsoft].msa.
+        emails[MSA] = ((getattr(args, "email_msa", None) or "").strip()
+                       or (environ.get("MS_MSA_EXPECTED_EMAIL") or "").strip()
+                       or ((getattr(cfg, "microsoft_msa", "") or "").strip() if cfg is not None else ""))
     if args.email:
         emails[args.letters[0]] = args.email
     return emails
 
 
-def fetch_whoami_email(url: str, bearer: str, timeout: float = 15.0) -> str | None:
-    """`GET /v1/whoami`'s email for `bearer`, or None if the call itself failed
-    (network error, non-JSON body, missing scope). None means "could not check"
-    — the caller warns rather than aborting, so a whoami hiccup can never block
-    an otherwise good mint. Stdlib urllib on purpose: this script has no
-    third-party dependencies."""
+def fetch_whoami(url: str, bearer: str, timeout: float = 15.0) -> dict | None:
+    """`GET /v1/whoami`'s JSON body for `bearer`.
+
+    None only when the call never got a response (DNS, connection, timeout):
+    "could not check", so the caller notes it rather than aborting. A
+    response that came back wrong (a non-2xx such as 401 invalid_token, a
+    non-JSON body, or a body without a string `email`) is a MintFailure: the
+    bearer is not a verified identity and must not be exported as one.
+    Stdlib urllib on purpose: the request path needs no third-party code."""
     req = urllib.request.Request(
         f"{url}/v1/whoami",
-        headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
+        # A real UA: the ms host's Cloudflare answers urllib's default
+        # (Python-urllib/x) with a 1010 block (403), which is a MintFailure here.
+        headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json",
+                 "User-Agent": "optical-mu-smoke-login/1"},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as e:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            error = json.loads(e.read().decode("utf-8")).get("error")
+        except Exception:
+            error = None
+        eprint(f"error: /v1/whoami answered {e.code} (error: {error!r}) for the minted bearer — "
+               "it does not authenticate; nothing exported for this identity.")
+        raise MintFailure(1) from None
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
         eprint(f"# NOTE: /v1/whoami check could not run ({e}) — skipping identity verification")
         return None
-    email = body.get("email")
-    return email if isinstance(email, str) else None
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        eprint(f"error: /v1/whoami answered a non-JSON body: {raw[:120]!r}")
+        raise MintFailure(1) from None
+    if not isinstance(body, dict) or not isinstance(body.get("email"), str):
+        eprint(f"error: /v1/whoami body carries no email: {body!r}")
+        raise MintFailure(1)
+    return body
+
+
+_SMOKE_LIB = None
+
+
+def _smoke_lib_module():
+    """bin/_smoke_lib.py, loaded on first use (it imports httpx)."""
+    global _SMOKE_LIB
+    if _SMOKE_LIB is None:
+        mod = sys.modules.get("_smoke_lib")
+        if mod is None:
+            path = Path(__file__).resolve().parent / "_smoke_lib.py"
+            spec = importlib.util.spec_from_file_location("_smoke_lib", str(path))
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["_smoke_lib"] = mod
+            spec.loader.exec_module(mod)
+        _SMOKE_LIB = mod
+    return _SMOKE_LIB
 
 
 def verify_identity(
     url: str, bearer: str, letter: str, expected: str, provider: str = "google"
 ) -> None:
-    """Abort (exit 1) if the minted bearer belongs to a different account than
-    the one claimed for `letter` — the wrong-account mistake this script has
-    always warned about in prose, now caught before any harness runs."""
-    got = fetch_whoami_email(url, bearer)
-    if got is None:
+    """Abort (MintFailure) unless the minted bearer's whoami is exactly the
+    identity claimed for `letter` under `provider`: the same
+    _smoke_lib.check_whoami_body every harness preflight runs (exact-case
+    email, provider when the worker reports one), so the wrong-account
+    mistake is caught here rather than in a harness."""
+    body = fetch_whoami(url, bearer)
+    if body is None:
         return
-    if not whoami_matches(got, expected):
-        provider_name = "Microsoft" if provider == "microsoft" else "Google"
-        switch_hint = (
-            "an InPrivate window" if provider == "microsoft" else "the Google chooser or an incognito window"
-        )
-        eprint(
-            f"error: identity {letter} minted as {got!r}, but --email-{letter.lower()} "
-            f"says {expected!r}. You logged in as the wrong {provider_name} account — re-run and "
-            f"switch accounts ({switch_hint})."
-        )
+    err, warning = _smoke_lib_module().check_whoami_body(body, expected, provider, letter)
+    if err:
+        got = body["email"]
+        if got.casefold() != expected.casefold():
+            provider_name = "Microsoft" if provider == "microsoft" else "Google"
+            switch_hint = (
+                "an InPrivate window" if provider == "microsoft" else "the Google chooser or an incognito window"
+            )
+            eprint(
+                f"error: identity {letter} minted as {got!r}, but "
+                f"--email-{'a' if letter == A_DLG else letter.lower()} "
+                f"says {expected!r}. You logged in as the wrong {provider_name} account — re-run and "
+                f"switch accounts ({switch_hint})."
+            )
+        else:
+            eprint(f"error: identity {letter}: {err}")
         raise MintFailure(1)
-    eprint(f"# verified: identity {letter} authenticates as {got}")
+    if warning:
+        eprint(f"# NOTE: identity {letter}: {warning}")
+    eprint(f"# verified: identity {letter} authenticates as {body['email']}")
 
 
 def next_hint(provider: str, letters: list[str], minted: list[str]) -> str:
@@ -451,11 +557,21 @@ def next_hint(provider: str, letters: list[str], minted: list[str]) -> str:
         f"Now mint {', '.join(not_run_this_time)}{provider_reminder}, then:"
         if not_run_this_time else "Next:"
     )
+    if minted == [A_DLG]:
+        stem = "MS_A_DLG" if provider == "microsoft" else "A_DLG"
+        return (f"# identity A_DLG ready ({stem}_*, the smoke runner's {provider}:a-dlg slot: "
+                f"delegation-smoke's A). Run delegation-smoke via bin/smoke-runner.py, or map by "
+                f"hand: A_BEARER=${stem}_BEARER A_REFRESH=${stem}_REFRESH "
+                f"A_EXPECTED_EMAIL=${stem}_EXPECTED_EMAIL A_CLIENT_ID=${stem}_CLIENT_ID")
+    if provider == "microsoft" and minted == [MSA]:
+        return ("# identity MSA ready (MS_MSA_*, the smoke runner's microsoft:msa slot). "
+                "bin/delegation-smoke.py --provider microsoft reads MS_MSA_* as-is: run it via "
+                "bin/smoke-runner.py, or directly.")
     if provider == "microsoft":
         mapping = " ".join(
             f"{L}_BEARER=$MS_{L}_BEARER {L}_REFRESH=$MS_{L}_REFRESH "
             f"{L}_EXPECTED_EMAIL=$MS_{L}_EXPECTED_EMAIL"
-            for L in minted
+            for L in minted if L != MSA
         )
         return (
             f"{lead} run via bin/smoke-runner.py (it projects MS_<L>_* onto "
@@ -474,10 +590,14 @@ def main() -> int:
         description="Mint one or more smoke identities (A, B, C) and print the combined "
                      "harness env block."
     )
-    p.add_argument("letters", nargs="+", choices=list(LETTERS),
+    p.add_argument("letters", nargs="+", choices=[*LETTERS, MSA, A_DLG],
                    help="Which identities to mint now, in order (e.g. `A` or `A B C`). "
                         "A/B for mu-smoke; B/C (and A) for meeting-smoke; A is poll-smoke's "
-                        "organiser. Each letter may appear at most once.")
+                        "organiser. MSA (--provider microsoft only) is a personal Microsoft "
+                        "account, exported as MS_MSA_* (delegation-smoke's M.MSA). A_DLG is "
+                        "account A under the delegation client, exported as A_DLG_* "
+                        "(delegation-smoke's A in the smoke runner). Each "
+                        "letter may appear at most once.")
     p.add_argument("--url", default=os.environ.get("SCHEDULER_URL"),
                    help="Scheduler base URL (default: $SCHEDULER_URL). Use the DEV host.")
     p.add_argument("--provider", choices=["google", "microsoft"], default="google",
@@ -495,12 +615,18 @@ def main() -> int:
     p.add_argument("--email-c", default=None,
                    help="Account C's email (poll-smoke's INVITEE_B_EMAIL). Same "
                         "provider-scoped env/config/prompt default as --email-a.")
+    p.add_argument("--email-msa", default=None,
+                   help="The personal Microsoft account's email (letter MSA). Default: "
+                        "MS_MSA_EXPECTED_EMAIL, else the smoke config's [microsoft].msa, "
+                        "else a prompt.")
     p.add_argument("--email", default=None,
                    help="Deprecated alias for the minted letter's own email "
                         "(--email-a/-b/-c is preferred; this sets only that one). Only "
                         "valid when minting a single letter.")
-    p.add_argument("--client-id", default=DEFAULT_CLIENT_ID,
-                   help=f"PKCE client_id (default: {DEFAULT_CLIENT_ID}).")
+    p.add_argument("--client-id", default=None,
+                   help=f"PKCE client_id for every letter minted (default: {DEFAULT_CLIENT_ID}; "
+                        f"A_DLG: the smoke config's [<provider>].delegation_client, else "
+                        f"{DEFAULT_DELEGATION_CLIENT_ID}).")
     p.add_argument("--port", type=int, default=8976,
                    help="Localhost callback port (default: 8976; reuse across letters, "
                         "they run sequentially).")
@@ -512,6 +638,10 @@ def main() -> int:
     p.add_argument("--no-config", action="store_true",
                    help="Don't look up default emails from the smoke-runner config — "
                         "prompt instead when --email-<l> is omitted.")
+    p.add_argument("--local", action="store_true",
+                   help="SMOKE_TARGET=local only: mint headlessly against the local e2e "
+                        "stack (mint-token.py --local), each letter as its own email; "
+                        "implies --no-config.")
     args = p.parse_args()
 
     letters = args.letters
@@ -526,23 +656,50 @@ def main() -> int:
         )
         return 2
 
+    if MSA in letters and args.provider != "microsoft":
+        eprint("error: identity MSA is a personal Microsoft account — pass --provider microsoft.")
+        return 2
+
     if not args.url:
         eprint("error: --url (or $SCHEDULER_URL) is required — point it at the DEV host.")
         return 2
     url = args.url.rstrip("/")
+    if args.local:
+        lib = _smoke_lib_module()
+        if not lib.is_local_target():
+            eprint("error: --local needs SMOKE_TARGET=local (the local e2e stack).")
+            return 2
+        url = lib.local_worker_origin({"SCHEDULER_URL": url})
+    else:
+        # Never the browser path against the local e2e stack: a D5 re-mint
+        # without --local sent a real browser to a local worker, whose 302
+        # named the real IdP (2026-11-18). Refuse before minting, no fallback.
+        refusal = _smoke_identity_module().local_browser_refusal("mu-smoke-login.py", os.environ, urls=(url,))
+        if refusal:
+            eprint(refusal)
+            return 2
 
     try:
-        smoke_cfg = load_smoke_config(args.config, args.no_config, os.environ)
+        smoke_cfg = load_smoke_config(args.config, args.no_config or args.local, os.environ)
     except ValueError as e:
         eprint(f"error: {e}")
         return 2
 
     emails = resolve_emails(args, os.environ, smoke_cfg)
 
+    def client_for(letter: str) -> str:
+        if args.client_id:
+            return args.client_id
+        if letter == A_DLG:
+            cfg_client = getattr(smoke_cfg, f"{args.provider}_delegation_client", "") if smoke_cfg else ""
+            return (cfg_client or "").strip() or DEFAULT_DELEGATION_CLIENT_ID
+        return DEFAULT_CLIENT_ID
+
     for L in letters:
         if not email_for_letter(L, emails):
-            emails[L] = prompt(
-                f"Expected email for identity {L} (pass --email-{L.lower()} to skip this prompt):"
+            flag_letter = "a" if L == A_DLG else L.lower()
+            emails["A" if L == A_DLG else L] = prompt(
+                f"Expected email for identity {L} (pass --email-{flag_letter} to skip this prompt):"
             )
         if not email_for_letter(L, emails):
             eprint(f"error: identity {L}'s email is required.")
@@ -565,20 +722,25 @@ def main() -> int:
         else "use the Google chooser or an incognito window"
     )
     for L in letters:  # `letters` is never empty (nargs="+"), so L is always bound below
-        eprint(f"# === identity {L} ({emails[L]}) against {url} ===")
+        eprint(f"# === identity {L} ({email_for_letter(L, emails)}) against {url} ===")
         eprint(f"# Log in as identity {L}'s {provider_name} account. For B/C, switch accounts "
                f"({switch_hint}) so you don't reuse A's session.")
 
         try:
-            bearer, refresh = run_mint(url, args.client_id, args.port, args.provider)
+            if args.local:
+                bearer, refresh = run_mint(url, client_for(L), args.port, args.provider,
+                                           login_hint=email_for_letter(L, emails), local=True)
+            else:
+                bearer, refresh = run_mint(url, client_for(L), args.port, args.provider)
             # Stamped here, not parsed out of mint-token's stdout: decoupled
             # from that script's own export format, and correct within a
             # second regardless.
             minted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             if not args.no_verify:
-                verify_identity(url, bearer, L, emails[L], args.provider)
+                verify_identity(url, bearer, L, email_for_letter(L, emails), args.provider)
             blocks.append(
-                build_exports(L, url, bearer, refresh, minted_at, emails, args.client_id, args.provider)
+                build_exports(L, url, bearer, refresh, minted_at, emails, client_for(L), args.provider,
+                              local=args.local)
             )
         except MintFailure as e:
             failure = e

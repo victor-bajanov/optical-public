@@ -1,5 +1,5 @@
 import type { Env } from "../env";
-import { getUser } from "../db/users";
+import { getUser, type UserRow } from "../db/users";
 
 export function csv(value: string | undefined): string[] {
   return (value ?? "")
@@ -20,6 +20,12 @@ function matchesAllowlist(email: string, allowlist: string[]): boolean {
     }
   }
   return false;
+}
+
+/** Is a MEMBERSHIP_ALLOWLIST configured (at least one entry)? Then it is
+ *  authoritative for membership (isMember, isActiveMember). */
+export function allowListConfigured(env: Pick<Env, "MEMBERSHIP_ALLOWLIST">): boolean {
+  return csv(env.MEMBERSHIP_ALLOWLIST).length > 0;
 }
 
 // Membership gate (Plan 4 brief B; tightened by hosted-trial O5). An email is
@@ -58,7 +64,9 @@ export type DelistedSkipPath =
   | "poll_guest_join"
   | "calendar_feed"
   | "confirm_action"
-  | "accept_link";
+  | "accept_link"
+  | "delegated_transport"
+  | "meeting_find_leaf";
 
 // Card C (decision C, O14b #3): may Optical act FOR `subject` on a background
 // or public path (cron fan-outs, webhook replans, public booking/poll/feed
@@ -71,8 +79,24 @@ export type DelistedSkipPath =
 // calling isMember directly; offboard and the retention sweep never call
 // this (they must still run for a delisted user).
 export async function isActiveMember(env: Env, subject: string, path: DelistedSkipPath): Promise<boolean> {
-  if (csv(env.MEMBERSHIP_ALLOWLIST).length === 0) return true;
+  if (!allowListConfigured(env)) return true;
   if (await isMember(subject, env)) return true;
   console.info("delisted_skip", { path });
   return false;
+}
+
+/** Delegated access: may Optical act for or as `subject` right now (an owner
+ *  or an actor)? A member where an allow-list is set (isActiveMember, which
+ *  logs delisted_skip {path}), then an active users row (a missing row is not
+ *  active). Returns that users row, or null. The row check matters even with
+ *  an allow-list: isActiveMember never reads users.is_active. */
+export async function activeParty(env: Env, subject: string, path: DelistedSkipPath): Promise<UserRow | null> {
+  if (!(await isActiveMember(env, subject, path))) return null;
+  const user = await getUser(env.DB, subject);
+  return user?.is_active === 1 ? user : null;
+}
+
+/** activeParty as a yes/no. */
+export async function isActiveParty(env: Env, subject: string, path: DelistedSkipPath): Promise<boolean> {
+  return (await activeParty(env, subject, path)) !== null;
 }

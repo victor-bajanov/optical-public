@@ -4,6 +4,14 @@ import {
   retentionDeletedEmail,
   accountDeletedEmail,
   formatDeletionDate,
+  delegationDiscoveredEmail,
+  delegationAccessLostToPrincipalEmail,
+  delegationAccessLostToDelegateEmail,
+  delegationSentViaFooter,
+  delegationDelegateOffboardedEmail,
+  delegationProviderMismatchEmail,
+  delegationSignInNoticeEmail,
+  lifecycleMailHtml,
 } from "../../src/mail/lifecycle-templates";
 
 // Hosted-trial O10b: lifecycle mail sent through the first-party SystemMailer.
@@ -109,5 +117,109 @@ describe("lifecycle templates", () => {
   it("the deletion confirmation names the deployment when labelled", () => {
     expect(accountDeletedEmail({ deploymentLabel: "trial" }).text).toContain("Optical (trial)");
     expect(accountDeletedEmail({ deploymentLabel: " " }).text).not.toContain("()");
+  });
+});
+
+// Delegated access (plan internal design notes §4.7):
+// the provider's sharing is the delegation (decision 1), so the notices say
+// who can act, what that covers, and that ending it happens where the
+// calendar was shared. Link-free plain text, like every lifecycle mail.
+describe("delegation notices", () => {
+  const DELEGATE = "asst@org.test";
+  const PRINCIPAL = "exec@org.test";
+  const all = () => [
+    delegationDiscoveredEmail({ delegate: DELEGATE }),
+    delegationAccessLostToPrincipalEmail({ delegate: DELEGATE }),
+    delegationAccessLostToDelegateEmail({ principal: PRINCIPAL }),
+    delegationDelegateOffboardedEmail({ delegate: DELEGATE }),
+    delegationProviderMismatchEmail({ principal: PRINCIPAL }),
+    delegationSignInNoticeEmail({ delegates: [DELEGATE, "second@org.test"] }),
+  ];
+
+  it("the discovery notice names the delegate, what they can do, and how to stop it", () => {
+    const m = delegationDiscoveredEmail({ delegate: DELEGATE });
+    expect(m.text).toContain(`${DELEGATE} can now run your week in Optical through the calendar you shared`);
+    expect(m.text).toMatch(/remove them from the calendar's sharing to stop/i);
+    // What it covers (decision 1's accepted trade-off): mail goes from the
+    // principal's mailbox without a further click.
+    expect(m.text).toMatch(/your calendar/);
+    expect(m.text).toMatch(/mail/i);
+    expect(m.text).toMatch(/Google Calendar or Outlook/);
+  });
+
+  it("the access-lost notices say who lost access and how to restore it", () => {
+    const p = delegationAccessLostToPrincipalEmail({ delegate: DELEGATE });
+    expect(p.text).toContain(`${DELEGATE} can no longer act for you in Optical`);
+    const d = delegationAccessLostToDelegateEmail({ principal: PRINCIPAL });
+    expect(d.text).toContain(`You can no longer act for ${PRINCIPAL} in Optical`);
+    expect(d.text).toMatch(/share (it|the calendar) with you again/);
+  });
+
+  it("card T8: the delegate-offboarded notice tells the principal their assistant left and their sharing is unchanged", () => {
+    const m = delegationDelegateOffboardedEmail({ delegate: DELEGATE });
+    expect(m.text).toContain(`${DELEGATE} no longer uses Optical`);
+    expect(m.text).toMatch(/sharing settings are exactly as you left them/);
+    expect(m.text).toMatch(/Google Calendar or Outlook/);
+  });
+
+  it("card T8: the provider-mismatch notice tells the delegate the principal moved provider", () => {
+    const m = delegationProviderMismatchEmail({ principal: PRINCIPAL });
+    expect(m.text).toContain(`You can no longer act for ${PRINCIPAL} in Optical`);
+    expect(m.text).toMatch(/different calendar provider/);
+  });
+
+  // Invariant 9 / decision 1: every sign-in of a principal with an active
+  // pair reminds them who can act for them, and how to stop it.
+  it("the sign-in notice lists every active delegate, what they can do, and how to stop it", () => {
+    const m = delegationSignInNoticeEmail({ delegates: [DELEGATE, "second@org.test"] });
+    expect(m.subject).toBe("Who can act for you in Optical");
+    const lines = m.text.split("\n");
+    expect(lines).toContain(`- ${DELEGATE}`);
+    expect(lines).toContain("- second@org.test");
+    expect(lines.indexOf(`- ${DELEGATE}`)).toBeLessThan(lines.indexOf("- second@org.test"));
+    expect(m.text).toMatch(/can act for you in Optical/);
+    expect(m.text).toMatch(/your calendar/);
+    expect(m.text).toMatch(/mail/i);
+    expect(m.text).toMatch(/remove them from your calendar's sharing in Google Calendar or Outlook/);
+    expect(m.text).toMatch(/each time you sign in/);
+  });
+
+  it("the sign-in notice flattens control characters in each listed address", () => {
+    const m = delegationSignInNoticeEmail({ delegates: ["evil@x.test\r\nBcc: victim@y.test"] });
+    expect(m.text).not.toContain("\r");
+    expect(m.text).not.toContain("evil@x.test\nBcc");
+  });
+
+  it("subjects carry no address and no line breaks; bodies have no links or markup", () => {
+    for (const m of all()) {
+      expect(m.subject).not.toContain("@");
+      expect(m.subject).not.toMatch(/[\r\n]/);
+      expect(m.text).not.toMatch(/https?:\/\//i);
+      expect(m.text).not.toMatch(/<[a-z]/i);
+    }
+  });
+
+  it("control characters in an address can't break the body's lines", () => {
+    const m = delegationDiscoveredEmail({ delegate: "evil@x.test\r\nBcc: victim@y.test" });
+    expect(m.text).not.toContain("\r");
+    expect(m.text).not.toContain("evil@x.test\nBcc");
+  });
+
+  it("names the deployment when labelled", () => {
+    expect(delegationDiscoveredEmail({ delegate: DELEGATE, deploymentLabel: "dev" }).text).toContain("Optical (dev)");
+  });
+
+  it("the footer for mail sent through a delegate's credential names both", () => {
+    expect(delegationSentViaFooter({ principal: PRINCIPAL, delegate: DELEGATE }))
+      .toBe(`Sent by Optical for ${PRINCIPAL} via ${DELEGATE}`);
+  });
+
+  it("lifecycleMailHtml escapes the text into paragraphs", () => {
+    const html = lifecycleMailHtml({ subject: "s", text: "a <b>\n\nc & d" });
+    expect(html).toBe("<p>a &lt;b&gt;</p><p>c &amp; d</p>");
+  });
+
+  it("lifecycleMailHtml uses the repo's one escaping policy (escText): ' and \" are escaped too", () => {
+    expect(lifecycleMailHtml({ subject: "s", text: `O'Brien "x"` })).toBe("<p>O&#39;Brien &quot;x&quot;</p>");
   });
 });

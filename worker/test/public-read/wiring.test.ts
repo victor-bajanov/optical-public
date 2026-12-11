@@ -96,7 +96,7 @@ function limiters(toml: string): Limiter[] {
     }));
 }
 
-describe("public read limiter bindings in wrangler.toml", () => {
+describe("limiter bindings in wrangler.toml", () => {
   const toml = wranglerToml();
   const envs = ["", ...[...toml.matchAll(/^\[env\.([a-z0-9_-]+)\]\s*$/gm)].map((m) => m[1]!)];
   const all = limiters(toml);
@@ -108,13 +108,16 @@ describe("public read limiter bindings in wrangler.toml", () => {
 
   for (const env of envs) {
     const label = env === "" ? "top level (prod)" : `[env.${env}]`;
-    it(`${label} declares both limiters at the documented defaults`, () => {
+    it(`${label} declares the three limiters at the documented defaults`, () => {
       const mine = all.filter((l) => l.env === env);
-      expect(mine.map((l) => l.name).sort()).toEqual(["PUBLIC_READ_IP_LIMITER", "PUBLIC_READ_TARGET_LIMITER"]);
+      expect(mine.map((l) => l.name).sort()).toEqual(["PUBLIC_READ_IP_LIMITER", "PUBLIC_READ_TARGET_LIMITER", "V1_WRITE_LIMITER"]);
       const ip = mine.find((l) => l.name === "PUBLIC_READ_IP_LIMITER")!;
       const target = mine.find((l) => l.name === "PUBLIC_READ_TARGET_LIMITER")!;
+      const write = mine.find((l) => l.name === "V1_WRITE_LIMITER")!;
       expect([ip.limit, ip.period]).toEqual([30, 60]);
       expect([target.limit, target.period]).toEqual([120, 60]);
+      // SR-02: the per-subject /v1 write budget (middleware/write-limit.ts).
+      expect([write.limit, write.period]).toEqual([600, 60]);
     });
   }
 
@@ -123,10 +126,10 @@ describe("public read limiter bindings in wrangler.toml", () => {
     expect(toml).not.toMatch(/^\s*unsafe\s*=/m);
   });
 
-  it("the vitest pool's miniflare limiters match the top-level (prod) declaration", () => {
+  it("the vitest pool's miniflare limiters match the top-level (prod) public-read declarations", () => {
     // The pool's bundled wrangler 3 does not read [[ratelimits]], so
-    // vitest.workspace.ts declares the same two bindings by hand.
-    const top = all.filter((l) => l.env === "");
+    // vitest.workspace.ts declares the two public-read bindings by hand.
+    const top = all.filter((l) => l.env === "" && l.name !== "V1_WRITE_LIMITER");
     expect(top).toHaveLength(2);
     for (const l of top) {
       const m = vitestWorkspace().match(
@@ -135,6 +138,19 @@ describe("public read limiter bindings in wrangler.toml", () => {
       expect(m, `${l.name} missing from vitest.workspace.ts miniflare ratelimits`).not.toBeNull();
       expect([Number(m![1]), Number(m![2])]).toEqual([l.limit, l.period]);
     }
+  });
+
+  it("the write limiter is declared everywhere and mirrored nowhere", () => {
+    // Deliberately absent from vitest.workspace.ts: the suite writes hundreds
+    // of times a minute as the same fixture subjects (user0@org), which any
+    // realistic budget would refuse. The limiter's own tests inject a fake
+    // binding through v1.request's env (test/auth/sr-02-request-limits.test.ts).
+    for (const env of envs) {
+      expect(all.filter((l) => l.env === env && l.name === "V1_WRITE_LIMITER"), env || "top level").toHaveLength(1);
+    }
+    expect(vitestWorkspace()).not.toMatch(/V1_WRITE_LIMITER\s*:/);
+    const mirrored = [...vitestWorkspace().matchAll(/^\s*([A-Z0-9_]+_LIMITER):\s*\{\s*simple:/gm)].map((m) => m[1]).sort();
+    expect(mirrored).toEqual(["PUBLIC_READ_IP_LIMITER", "PUBLIC_READ_TARGET_LIMITER"]);
   });
 
   it("every limiter has its own positive-integer namespace_id, so no two deployments share counters", () => {

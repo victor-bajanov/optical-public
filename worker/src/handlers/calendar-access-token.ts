@@ -3,8 +3,9 @@ import { OpenAPIHono, createRoute, z } from "@hono/zod-openapi";
 import type { Env } from "../env";
 import type { AppVariables } from "../index-providers";
 import { requireOwner } from "../middleware/owner-gate";
-import { getAccessToken, getSubjectProvider } from "../auth/identity-store";
+import { getAccessToken, IdentityCredentialMissingError } from "../auth/identity-store";
 import { defaultIdentityProvider } from "../index-providers";
+import { resolveCredentialRoute } from "../auth/credential-route";
 
 /** Card C5: the raw-credential route exists only where this is exactly "true". */
 export function calendarRawTokenEnabled(env: Pick<Env, "CALENDAR_RAW_TOKEN_ENABLED">): boolean {
@@ -37,6 +38,8 @@ export function mountCalendarAccessTokenRoute(
       "PRIVILEGED: requires the calendar:raw-token scope. That scope is checked against the OAuth client's allowlist only, not the user's role, " +
       "so grant it only to operator/automation clients. " +
       "Deployment-gated: the route exists only where CALENDAR_RAW_TOKEN_ENABLED is \"true\" (the smoke deployments); elsewhere it answers 404 not_found before any auth check. " +
+      "Only ever the caller's OWN credential: the route refuses to act for another account (an Optical-On-Behalf-Of header naming anyone but the caller is 403 act_as_not_allowed), " +
+      "and an account whose calendar Optical reaches only through an assistant's delegated access, or that holds no credential at all, gets 409 identity_credential_missing. " +
       "Distinct from the per-endpoint busy-feed secrets managed at /v1/calendar-feeds.",
     security: [{ BearerAuth: [] }],
     responses: {
@@ -54,7 +57,21 @@ export function mountCalendarAccessTokenRoute(
             schema: z.object({ error: z.string(), required: z.string().optional().describe("The scope that was required but missing (present on insufficient_scope errors).") }),
           },
         },
-        description: "Token carries no subject, or lacks calendar:raw-token scope",
+        description:
+          "Token carries no subject; lacks the calendar:raw-token scope (insufficient_scope); or act_as_not_allowed: " +
+          "the request carried an Optical-On-Behalf-Of header naming another account. A raw provider token is never handed out for anyone but its own holder.",
+      },
+      409: {
+        content: {
+          "application/json": {
+            schema: z.object({ error: z.literal("identity_credential_missing") }).describe(
+              "identity_credential_missing: the caller holds no provider credential of their own. Either an operator's admin rebind wiped it " +
+              "(the account is idle until its owner signs in again), or Optical reaches this account's calendar only through an assistant's " +
+              "delegated access, whose credential is never handed out. Sign in again as this account, then retry.",
+            ),
+          },
+        },
+        description: "identity_credential_missing: no credential of the caller's own to hand out",
       },
       404: {
         content: { "application/json": { schema: z.object({ error: z.literal("not_found") }) } },
@@ -64,14 +81,26 @@ export function mountCalendarAccessTokenRoute(
   });
 
   v1.openapi(route, async (c) => {
-    const owner = await requireOwner(c);
+    // Delegated access §4.12 invariant 2: a raw token never crosses accounts.
+    // A header naming anyone but the caller (subject or current sign-in
+    // address) is 403 act_as_not_allowed, flag on or off; exempt from
+    // owner_required.
+    const owner = await requireOwner(c, { selfOnly: "act_as_not_allowed" });
     if (owner instanceof Response) return owner as any;
     const scopes = (c.get("scopes" as never) as string[] | undefined) ?? [];
     if (!scopes.includes("calendar:raw-token")) {
       return c.json({ error: "insufficient_scope", required: "calendar:raw-token" }, 403);
     }
-    const provider = await getSubjectProvider(c.env, owner);
-    const access_token = await getAccessToken(c.env, defaultIdentityProvider(c.env, provider), owner);
-    return c.json({ access_token }, 200);
+    try {
+      // Only an own route is served: a delegated route's credential is the
+      // delegate's, never the principal's to take away.
+      const route = await resolveCredentialRoute(c.env, owner);
+      if (route.kind !== "own") throw new IdentityCredentialMissingError();
+      const access_token = await getAccessToken(c.env, defaultIdentityProvider(c.env, route.provider), route.credentialSubject);
+      return c.json({ access_token }, 200);
+    } catch (e) {
+      if (e instanceof IdentityCredentialMissingError) return c.json({ error: "identity_credential_missing" as const }, 409);
+      throw e;
+    }
   });
 }

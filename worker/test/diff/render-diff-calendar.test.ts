@@ -87,12 +87,13 @@ describe("renderDiffCalendar", () => {
       expect(html.indexOf("Before you accept")).toBeLessThan(html.indexOf("Standup"));
     });
 
-    it("warnings render even on an empty (no-change) plan", () => {
+    it("warnings render even on an empty (no-change) plan, headed for a plan with nothing to accept (G-D18)", () => {
       const emptyWithWarnings: ReplanEmailModel = {
         ...model, isEmpty: true, days: [], dropped: [], warnings: ["heads up"],
       };
       const html = renderDiffCalendarHtml(emptyWithWarnings);
-      expect(html).toContain("Before you accept");
+      expect(html).toContain("Needs your attention");
+      expect(html).not.toContain("Before you accept");
       expect(html).toContain("heads up");
     });
 

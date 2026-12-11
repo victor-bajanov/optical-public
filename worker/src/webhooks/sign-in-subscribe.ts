@@ -1,9 +1,6 @@
 import type { Env } from "../env";
-import type { CalendarProvider } from "../providers/calendar-provider";
 import type { ProviderName } from "../providers/provider-name";
-import { ensureSubscription } from "./subscription-manager";
-import { webhookCallbackUrl } from "./callback-url";
-import { defaultCalendarProvider } from "../index-providers";
+import { ensurePrincipalSubscription, type PrincipalCalendarFactory, type ViaCredentialFactory } from "./principal-subscription";
 import { logErrorText, logPseudonym } from "../util/log-redact";
 
 /**
@@ -19,21 +16,22 @@ import { logErrorText, logPseudonym } from "../util/log-redact";
  * renewal sweep, which creates missing channels too. Neither log line carries
  * the subject: in the failure line's error text it is replaced by its log
  * pseudonym, and the text is whitespace-collapsed and capped.
+ *
+ * Delegated access (plan §4.2 scenario B, §4.6): the subject's own route now
+ * wins, so a channel a delegate armed for them before their first sign-in
+ * is handed over here with no special case: the stored credential differs,
+ * so ensureSubscription stops the delegate's channel with the DELEGATE's
+ * credential, arms one with the subject's own, and nulls the sync token.
  */
 export async function ensureSubscriptionOnSignIn(
   env: Env,
   subject: string,
   provider: ProviderName,
-  makeCalendar: (subject: string, provider: ProviderName) => CalendarProvider | Promise<CalendarProvider> =
-    (s, p) => defaultCalendarProvider(env, s, p),
+  makeCalendar?: PrincipalCalendarFactory,
+  viaCredential?: ViaCredentialFactory,
 ): Promise<void> {
   try {
-    const result = await ensureSubscription({
-      db: env.DB,
-      ownerSubject: subject,
-      calendar: await makeCalendar(subject, provider),
-      callbackUrl: webhookCallbackUrl(env, provider),
-    });
+    const result = await ensurePrincipalSubscription(env, subject, { provider, makeCalendar, viaCredential });
     console.info("sign_in_subscribe", { provider, subscribed: result.subscribed });
   } catch (e) {
     const pseudonym = await logPseudonym(env, subject);

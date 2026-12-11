@@ -508,6 +508,42 @@ export async function getPendingPlansForSubject(
 }
 
 /**
+ * The windows of the subject's LIVE plans whose window hasn't ended by `now`,
+ * as UTC ISO instants, distinct, latest end first; [] when there are none.
+ * Live = pending and unexpired (an accept link is out for that week), or
+ * committed (the week holds committed chunks; committed rows never expire).
+ * Either way a missed calendar change in that week leaves Optical's view of it
+ * stale, so the webhook's full fetch (token invalidated, or none yet) reaches
+ * the latest end and replans the weeks these windows cover.
+ *
+ * One query: julianday() normalises the mixed Z / +HH:MM forms stored in the
+ * window columns (string comparison would order them wrongly), and strftime
+ * turns each back into a UTC instant. COALESCE covers a row without the 0027
+ * columns; a window that won't parse is skipped.
+ */
+export async function getLivePlanWindows(
+  db: D1Database,
+  subject: string,
+  now: Date,
+): Promise<{ start: string; end: string }[]> {
+  const nowIso = now.toISOString();
+  const rs = await db
+    .prepare(
+      `SELECT DISTINCT strftime('%Y-%m-%dT%H:%M:%fZ', sjd) AS start, strftime('%Y-%m-%dT%H:%M:%fZ', ejd) AS end, ejd
+         FROM (SELECT julianday(COALESCE(window_start, json_extract(body, '$.window.start'))) AS sjd,
+                      julianday(COALESCE(window_end, json_extract(body, '$.window.end'))) AS ejd
+                 FROM proposed_plans
+                WHERE subject = ?
+                  AND (committed_at IS NOT NULL OR expires_at >= ?))
+        WHERE sjd IS NOT NULL AND ejd > julianday(?)
+        ORDER BY ejd DESC`,
+    )
+    .bind(subject, nowIso, nowIso)
+    .all<{ start: string; end: string }>();
+  return (rs.results ?? []).map((r) => ({ start: r.start, end: r.end }));
+}
+
+/**
  * The newest non-committed, non-expired plan for the subject whose window
  * COVERS the given instant. Unlike getLatestProposedPlanForSubject (which is a
  * pure recency query and thus a moving target while other weeks resolve), this

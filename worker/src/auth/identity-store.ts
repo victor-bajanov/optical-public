@@ -1,11 +1,15 @@
 import type { Env } from "../env";
-import type { IdentityProvider, UpstreamTokens } from "./identity-provider";
+import { RefreshGrantRejectedError, type IdentityProvider, type UpstreamTokens } from "./identity-provider";
 import { encryptionKey, hashingKey } from "./crypto-keys";
 import { upsertUser, listActiveSubjects } from "../db/users";
 import type { ProviderName } from "../providers/provider-name";
 import { isProviderName } from "../providers/provider-name";
+import { ANCHORING_PROVIDERS_SQL, providerTraits } from "../providers/provider-traits";
 import { encryptString, decryptString } from "./encryption";
 import { hashToken } from "./tokens";
+import type { DelegationNotice } from "../delegations/notices";
+import { findOwnerByPrincipalAnchor } from "../db/delegations";
+import { delegationEnabled } from "./delegation-flag";
 
 // ---------------------------------------------------------------------------
 // IdP access-token cache (GOOGLE_TOKEN_CACHE KV, provider-agnostic despite the
@@ -72,7 +76,7 @@ const HAS_CREDENTIAL = "(length(refresh_token_encrypted) > 0)";
 
 /** Stored provider → ProviderName. NULL / unknown (pre-0036 rows) read as
  *  google everywhere, so a legacy row rewritten as 'google' is not a switch. */
-function coerceProvider(v: string | null | undefined): ProviderName {
+export function coerceProvider(v: string | null | undefined): ProviderName {
   return v && isProviderName(v) ? v : "google";
 }
 
@@ -211,7 +215,23 @@ export async function storeIdentityTokens(
   const switchingOrAnchoring =
     `EXISTS (SELECT 1 FROM identity_tokens WHERE account_email = ?
        AND (COALESCE(provider, 'google') <> ? OR (provider_subject IS NULL AND ? IS NOT NULL))${onlyIfApplies})`;
-  const [, , res] = await env.DB.batch([
+  // Delegated access (plan internal design notes §4.2
+  // scenario H, §4.9): one account, one provider. A delegations row of the
+  // OTHER provider naming this subject (as principal: a Google assistant
+  // can't reach an Outlook mailbox; as delegate: their credential can no
+  // longer reach that calendar) is deleted in the same transaction as the
+  // credential flip, including at a never-signed-in principal's FIRST
+  // sign-in (no prior row: nothing else here resets). Only when the upsert
+  // applies (under REFUSE_PROVIDER_REBIND its WHERE, mirrored here), so a
+  // refused sign-in deletes nothing. Not flag-gated: a stale row could never
+  // route again, and act-as must not keep honouring it. RETURNING says which
+  // principals' delegates to tell (below, flag on only).
+  const upsertApplies = refuse
+    ? `NOT EXISTS (SELECT 1 FROM identity_tokens WHERE account_email = ? AND provider_subject IS NOT NULL
+         AND (COALESCE(provider, 'google') <> ? OR provider_subject IS NOT ?))`
+    : `1 = 1`;
+  const appliesArgs = refuse ? [subject, provider, providerSubject ?? null] : [];
+  const results = await env.DB.batch([
     env.DB.prepare(
       `UPDATE calendar_sync SET next_sync_token = NULL, channel_id = NULL, channel_token = NULL,
          channel_expires_at = NULL, channel_resource_id = NULL, channel_callback_url = NULL
@@ -219,8 +239,35 @@ export async function storeIdentityTokens(
     ).bind(subject, subject, provider, providerSubject ?? null),
     env.DB.prepare(`UPDATE users SET done_color_id = NULL WHERE subject = ? AND ${switching}`)
       .bind(subject, subject, provider),
+    env.DB.prepare(
+      `DELETE FROM delegations WHERE (owner_subject = ? OR delegate_subject = ?) AND provider <> ? AND ${upsertApplies}
+       RETURNING owner_subject, delegate_subject`,
+    ).bind(subject, subject, provider, ...appliesArgs),
+    // Decision 19 / card T12: a Microsoft sign-in proves which directory
+    // object owns this subject. A Microsoft delegation row on it anchored on
+    // ANOTHER tid:oid was paired against a different mailbox object (a
+    // squatted or reassigned address): delete it, only when the upsert
+    // applies. No notice (the pairing was never this person's); one count.
+    env.DB.prepare(
+      `DELETE FROM delegations WHERE owner_subject = ? AND ? IN (${ANCHORING_PROVIDERS_SQL}) AND provider = ?
+         AND principal_anchor IS NOT NULL AND principal_anchor <> ? AND ${upsertApplies}
+       RETURNING delegate_subject`,
+    ).bind(subject, provider, provider, providerSubject ?? null, ...appliesArgs),
+    // A channel (and sync token) this account's credential armed on a
+    // principal's calendar as a delegate belongs to the old provider's
+    // credential: forget it, as an admin rebind does, so the next renewal
+    // arms afresh through the principal's route. Only on a switch that
+    // applies; the provider channel itself dies at its expiry.
+    env.DB.prepare(
+      `UPDATE calendar_sync SET next_sync_token = NULL, channel_id = NULL, channel_token = NULL,
+         channel_expires_at = NULL, channel_resource_id = NULL, channel_callback_url = NULL, credential_subject = NULL
+       WHERE credential_subject = ? AND owner_subject <> ? AND ${switching} AND ${upsertApplies}`,
+    ).bind(subject, subject, subject, provider, ...appliesArgs),
     upsert,
   ]);
+  const res = results[results.length - 1];
+  const dropped = (results[2]?.results ?? []) as Array<{ owner_subject: string; delegate_subject: string }>;
+  const misanchored = (results[3]?.results ?? []).length;
   if (refuse && (res?.meta?.changes ?? 0) === 0) {
     const now = await env.DB.prepare(
       `SELECT provider, provider_subject FROM identity_tokens WHERE account_email = ?`,
@@ -231,6 +278,36 @@ export async function storeIdentityTokens(
   // pre-existing admin (upsertUser without a role keeps the existing role).
   await upsertUser(env.DB, subject);
   await cacheAccessToken(env, subject, t.accessToken, t.expiresIn);
+  // Scenario H's notice: each delegate who could act for this principal is
+  // told the pairing is gone (DELEGATION_ENABLED only; best-effort, never
+  // fails the sign-in). A delegate switching provider themselves needs no
+  // mail: they did it.
+  if (delegationEnabled(env)) {
+    for (const row of dropped) {
+      if (row.owner_subject !== subject) continue;
+      try {
+        await providerSwitchNotice(env, { kind: "provider_mismatch", to: "delegate", principal: subject, delegate: row.delegate_subject });
+      } catch (e) {
+        console.warn("delegation_provider_mismatch_notice_failed", { error: e instanceof Error ? e.name : "unknown" });
+      }
+    }
+  }
+  if (dropped.length > 0) console.info("delegation_provider_mismatch", { deleted: dropped.length, provider });
+  if (misanchored > 0) console.info("delegation_anchor_mismatch", { deleted: misanchored });
+}
+
+type ProviderSwitchNotice = (env: Env, notice: DelegationNotice) => Promise<unknown>;
+let injectedSwitchNotice: ProviderSwitchNotice | null = null;
+/** Test seam for the provider-switch notice (storeIdentityTokens). */
+export function __setProviderSwitchNoticeForTests(fn: ProviderSwitchNotice | null): void {
+  injectedSwitchNotice = fn;
+}
+async function providerSwitchNotice(env: Env, notice: DelegationNotice): Promise<unknown> {
+  if (injectedSwitchNotice) return injectedSwitchNotice(env, notice);
+  // Lazy: notices builds mail providers through index-providers, which
+  // imports this module.
+  const { sendDelegationNotice } = await import("../delegations/notices");
+  return sendDelegationNotice(env, notice);
 }
 
 /**
@@ -265,6 +342,27 @@ export async function resolveSubject(
       );
     }
     return bySubject.account_email;
+  }
+  // Delegated access (plan internal design notes §4.9,
+  // decision 19): a Microsoft principal discovery pre-created is anchored on
+  // the tid:oid Graph reported for the mailbox the assistant named
+  // (delegations.principal_anchor). Their FIRST sign-in binds to that
+  // subject even when the token's email differs, so their state isn't
+  // stranded under a second, empty account. Only the id_token's immutable
+  // tid:oid binds (never a mail attribute: the nOAuth class), only an anchor
+  // exactly one principal carries, and only a subject that has never signed
+  // in (no identity_tokens row): an account that holds one is resolved by
+  // the rules above, never re-bound by a delegation row. DELEGATION_ENABLED
+  // only; the log line names no address and no identity.
+  if (providerTraits(provider).anchorsPrincipals && delegationEnabled(env)) {
+    const owner = await findOwnerByPrincipalAnchor(env.DB, providerSubject);
+    if (owner) {
+      const held = await env.DB.prepare(`SELECT 1 FROM identity_tokens WHERE account_email = ?`).bind(owner).first();
+      if (!held) {
+        console.info("identity_bound_by_delegation_anchor", { provider, email_differs: owner !== email });
+        return owner;
+      }
+    }
   }
   return email;
 }
@@ -340,11 +438,39 @@ export function logCredentialMissingSkip(path: string, extra: Record<string, unk
  *  credential an admin rebind has not wiped). For callers that must decide
  *  before doing anything irreversible, e.g. rotating a poll invitee's link
  *  ahead of a send that can't happen. */
-export async function hasRefreshCredential(env: Env, subject: string): Promise<boolean> {
+export async function hasRefreshCredential(env: Pick<Env, "DB">, subject: string): Promise<boolean> {
   const row = await env.DB.prepare(
     `SELECT ${HAS_CREDENTIAL} AS has_credential FROM identity_tokens WHERE account_email = ?`,
   ).bind(subject).first<{ has_credential: number }>();
   return row?.has_credential === 1;
+}
+
+/** A subject's stored grant as delegated access reads it: the provider
+ *  (coerceProvider), the granted scopes, whether a refresh credential is held
+ *  (HAS_CREDENTIAL: a wiped one is not), the sign-in address (0046) and the
+ *  provider subject (0037). */
+export interface StoredGrant {
+  provider: ProviderName;
+  scopes: string | null;
+  hasCredential: boolean;
+  loginEmail: string | null;
+  providerSubject: string | null;
+}
+
+/** `subject`'s identity_tokens row as a StoredGrant, or null when there is no
+ *  row. One read. */
+export async function readStoredGrant(env: Pick<Env, "DB">, subject: string): Promise<StoredGrant | null> {
+  const row = await env.DB.prepare(
+    `SELECT provider, scopes, ${HAS_CREDENTIAL} AS has_credential, login_email, provider_subject
+       FROM identity_tokens WHERE account_email = ?`,
+  ).bind(subject).first<{
+    provider: string | null; scopes: string | null; has_credential: number; login_email: string | null; provider_subject: string | null;
+  }>();
+  if (!row) return null;
+  return {
+    provider: coerceProvider(row.provider), scopes: row.scopes, hasCredential: row.has_credential === 1,
+    loginEmail: row.login_email, providerSubject: row.provider_subject,
+  };
 }
 
 export async function getAccessToken(
@@ -360,7 +486,13 @@ export async function getAccessToken(
   ).bind(subject).first<{ refresh_token_encrypted: ArrayBuffer } & Anchor>();
   if (!row || row.has_credential !== 1) throw new IdentityCredentialMissingError();
   const refresh = await decryptString(row.refresh_token_encrypted, encryptionKey(env), "identity-refresh");
-  const t = await idp.refreshAccessToken(refresh);
+  let t: Awaited<ReturnType<IdentityProvider["refreshAccessToken"]>>;
+  try {
+    t = await idp.refreshAccessToken(refresh);
+  } catch (err) {
+    if (err instanceof RefreshGrantRejectedError) await wipeRejectedGrant(env, subject, row, err);
+    throw err;
+  }
   // Re-read the provider after the upstream round-trip: if it changed, the
   // subject switched IdP mid-flight and this token belongs to the OLD provider
   // — hand it to the caller (their request was made on the old provider) but
@@ -422,6 +554,27 @@ export async function getAccessToken(
 }
 
 type Anchor = { provider: string | null; provider_subject: string | null; has_credential: number };
+
+/** SR-50: the IdP refused `subject`'s stored refresh token for good
+ *  (RefreshGrantRejectedError). Wipe it the way the admin rebind does (a
+ *  zero-length blob; provider_subject is kept, so the same person's next
+ *  sign-in binds normally), so every consumer sees the known "wiped
+ *  credential" state from now on instead of refreshing a dead grant on every
+ *  call. Guarded by the ciphertext just read: a sign-in or a Microsoft
+ *  rotation that replaced the token in the meantime is never wiped. The log
+ *  line names no subject. */
+async function wipeRejectedGrant(
+  env: Env, subject: string, row: { refresh_token_encrypted: ArrayBuffer; provider: string | null },
+  err: RefreshGrantRejectedError,
+): Promise<void> {
+  const res = await env.DB.prepare(
+    `UPDATE identity_tokens SET refresh_token_encrypted = X'', updated_at = ?
+      WHERE account_email = ? AND refresh_token_encrypted = ?`,
+  ).bind(new Date().toISOString(), subject, row.refresh_token_encrypted).run();
+  const wiped = (res.meta?.changes ?? 0) > 0;
+  if (wiped) await dropCachedAccessToken(env, subject);
+  console.warn("identity_grant_rejected", { provider: coerceProvider(row.provider), code: err.oauthError, wiped });
+}
 
 function readAnchor(env: Env, subject: string): Promise<Anchor | null> {
   return env.DB.prepare(

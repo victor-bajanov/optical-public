@@ -36,3 +36,24 @@ export async function writeAudit(
     console.error("writeAudit failed", { action: entry.action, source: entry.source, error: String(e) });
   }
 }
+
+/** countAuditSince's filter: exactly one of `subject` or `actor`. */
+export type AuditCountFilter =
+  | { subject: string; actor?: never; action: string; sinceMs: number }
+  | { actor: string; subject?: never; action: string; sinceMs: number };
+
+/** Rows of `action` for one subject or one actor whose created_at is at or
+ *  after `sinceMs` (epoch ms; created_at is ISO-Z, so the string compare is a
+ *  time compare). Row counts are what limits count (meeting find writes one
+ *  row per provider call). Unlike writeAudit this never swallows a failure:
+ *  a limit must not read an outage as zero. */
+export async function countAuditSince(db: D1Database, f: AuditCountFilter): Promise<number> {
+  const bySubject = typeof f.subject === "string";
+  if (bySubject === (typeof f.actor === "string")) throw new Error("countAuditSince: exactly one of subject or actor");
+  const column = bySubject ? "subject" : "actor";
+  const row = await db
+    .prepare(`SELECT COUNT(*) AS n FROM audit_log WHERE ${column} = ? AND action = ? AND created_at >= ?`)
+    .bind(bySubject ? f.subject : f.actor, f.action, new Date(f.sinceMs).toISOString())
+    .first<{ n: number }>();
+  return row?.n ?? 0;
+}

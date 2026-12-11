@@ -3,7 +3,7 @@
 // card; the expiry is in the user's own timezone; an op's preview is shown in
 // a sandboxed srcdoc iframe ahead of the details and the Confirm button.
 import { describe, it, expect } from "vitest";
-import { renderConfirmActionPage, renderConfirmNoticePage } from "../../src/confirm/page";
+import { confirmActionEmail, renderConfirmActionPage, renderConfirmNoticePage } from "../../src/confirm/page";
 
 const LONG = "https://scheduler.example.com/poll/p1?t=" + "a".repeat(300);
 
@@ -77,5 +77,29 @@ describe("renderConfirmActionPage", () => {
 
   it("has no iframe when the op has no preview", () => {
     expect(renderConfirmActionPage(base)).not.toContain("<iframe");
+  });
+});
+
+// "Your assistant" read as the human assistant once delegation existed: the
+// asker is an AI agent (Victor, 2026-11-05).
+describe("confirm wording names an AI agent, never 'your assistant'", () => {
+  const page = { label: "Do it", view: { heading: "H", text: [], notes: [] }, actionId: "id-1", token: "tok",
+    expiresAt: "2026-10-16T02:30:00.000Z", tz: "Australia/Sydney" };
+
+  it("the page, own and act-as", () => {
+    expect(renderConfirmActionPage(page)).toContain(
+      "An AI agent connected to your Optical account asked to do this on your behalf. Nothing has happened yet.");
+    const actAs = renderConfirmActionPage({ ...page, forOwner: "bob@org.test" });
+    expect(actAs).toContain("An AI agent connected to your Optical account asked to do this for <strong>bob@org.test</strong>, whose calendar you manage.");
+    expect(actAs).not.toMatch(/assistant/i);
+  });
+
+  it("the email, own and act-as", () => {
+    const own = confirmActionEmail({ label: "Do it", url: "https://x.example/c" });
+    expect(own.text.startsWith("An AI agent connected to your Optical account asked to do this on your behalf: Do it.")).toBe(true);
+    expect(own.text).toContain("If you didn't ask an AI agent for this");
+    const actAs = confirmActionEmail({ label: "Do it", url: "https://x.example/c", forOwner: "bob@org.test" });
+    expect(actAs.text.startsWith("An AI agent connected to your Optical account asked to do this for bob@org.test, whose calendar you manage: Do it.")).toBe(true);
+    expect(actAs.text + actAs.html).not.toMatch(/assistant/i);
   });
 });

@@ -1,12 +1,19 @@
-import { describe, it, expect, beforeEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { env } from "cloudflare:test";
 import { runRenewSubscriptions } from "../../src/cron/renew-subscriptions";
 import { MockCalendarProvider } from "../../src/providers/mock-calendar-provider";
 import { getCalendarSync } from "../../src/db/calendar-sync";
-import { storeIdentityTokens } from "../../src/auth/identity-store";
+import { storeIdentityTokens, IdentityCredentialMissingError } from "../../src/auth/identity-store";
 import { ProviderDisabledError } from "../../src/index-providers";
 import { logPseudonym } from "../../src/util/log-redact";
 import type { Env } from "../../src/env";
+import type { CredentialRoute } from "../../src/auth/credential-route";
+import { DELEGATION_SCOPES } from "../../src/auth/delegation-scopes";
+import { upsertUser } from "../../src/db/users";
+import { upsertDiscovered, getDelegation } from "../../src/db/delegations";
+import { __setDiscoveryDepsForTests } from "../../src/delegations/discover";
+import { CalendarAccessDeniedError } from "../../src/providers/calendar-provider";
+import { DELEGATION_TEST_ALLOWLIST } from "../fixtures/delegation-env";
 
 const TEST_ENV = { ...env, OAUTH_ISSUER: "https://scheduler.test" };
 
@@ -350,5 +357,204 @@ describe("runRenewSubscriptions — creates missing channels (trial finding 1)",
     await runRenewSubscriptions(TEST_ENV, new Date(), () => new MockCalendarProvider());
     expect(info).toHaveBeenCalledWith("subscription_renewal", { checked: 1, renewed: 0, created: 1, create_failed: 0, failed: 0 });
     info.mockRestore();
+  });
+});
+
+// Delegated access, card T5 test 4 (plan §4.6, §4.8, decision 27): the RENEW
+// pass resolves each row's credential route instead of joining identity_tokens
+// on the owner (which read "google" for a credential-less principal); the
+// CREATE pass also picks up active principals with an active delegation and
+// no channel, Microsoft included (push first). A delisted delegate is never
+// used (delisted_skip {path: "delegated_transport"}) and the principal is
+// skipped, not failed. A subscription the provider refuses puts the principal
+// in poll mode (delegation_poll_fallback, not a failure); an access denial is
+// re-verified before anything flips.
+describe("runRenewSubscriptions — delegated transport (card T5)", () => {
+  const P = "exec@org";
+  const D = "asst@org";
+  const G_DELEGATION = ["https://www.googleapis.com/auth/calendar.events", ...DELEGATION_SCOPES.google].join(" ");
+  const MS_DELEGATION = ["Calendars.ReadWrite", ...DELEGATION_SCOPES.microsoft].join(" ");
+  const ON = { ...TEST_ENV, DELEGATION_ENABLED: "true", MEMBERSHIP_ALLOWLIST: DELEGATION_TEST_ALLOWLIST } as Env;
+  const MS_ON = { ...ON, MS_PROVIDER_ENABLED: "true", MICROSOFT_OAUTH_CLIENT_ID: "x", MICROSOFT_OAUTH_CLIENT_SECRET: "y" } as Env;
+
+  beforeEach(async () => {
+    for (const t of ["calendar_sync", "identity_tokens", "delegations", "users", "audit_log"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+  });
+  afterEach(() => {
+    __setDiscoveryDepsForTests(null);
+    vi.restoreAllMocks();
+  });
+
+  async function seedPair(provider: "google" | "microsoft" = "google") {
+    const e = provider === "microsoft" ? MS_ON : ON;
+    await upsertUser(env.DB, P);
+    await upsertUser(env.DB, D);
+    await storeIdentityTokens(e, D, { refreshToken: "r", accessToken: "a", expiresIn: 3600, scope: provider === "microsoft" ? MS_DELEGATION : G_DELEGATION }, provider, `sub-${D}`);
+    await upsertDiscovered(env.DB, { owner: P, delegate: D, provider, calendarTarget: P, accessRole: provider === "microsoft" ? "write" : "writer" });
+    // D's OWN calendar already has a fresh channel: D is in the RENEW pass
+    // (checked, left alone), so the counts below are about P.
+    await env.DB.prepare(
+      "INSERT INTO calendar_sync (owner_subject, calendar_id, channel_id, channel_token, channel_expires_at, channel_resource_id, channel_callback_url) VALUES (?, 'primary', 'ch-own-d', 's', ?, 'r', ?)",
+    ).bind(D, new Date(Date.now() + 6 * 24 * 3600 * 1000).toISOString(),
+      `https://scheduler.test/v1/webhook/${provider === "microsoft" ? "microsoft" : "google"}-calendar`).run();
+  }
+  async function seedDelegatedChannel(expiresAt: string, callback = "https://scheduler.test/v1/webhook/google-calendar") {
+    await env.DB.prepare(
+      "INSERT INTO calendar_sync (owner_subject, calendar_id, next_sync_token, channel_id, channel_token, channel_expires_at, channel_resource_id, channel_callback_url, credential_subject) VALUES (?, 'primary', 'tok', 'ch-d', 'secret', ?, 'res-d', ?, ?)",
+    ).bind(P, expiresAt, callback, D).run();
+  }
+
+  it("RENEW: a credential-less principal's delegate-armed channel renews through the delegate's route", async () => {
+    await seedPair();
+    await seedDelegatedChannel(new Date(Date.now() - 3600 * 1000).toISOString());
+    const routes: CredentialRoute[] = [];
+    const result = await runRenewSubscriptions(ON, new Date(), (_s, _p, route) => {
+      routes.push(route!);
+      return new MockCalendarProvider();
+    });
+    expect(result).toEqual({ checked: 2, renewed: 1, created: 0, create_failed: 0, failed: 0 });
+    expect(routes).toContainEqual({ kind: "delegated", credentialSubject: D, provider: "google", calendarTarget: P });
+    const row = await getCalendarSync(env.DB, P, "primary");
+    expect(row?.channel_id).not.toBe("ch-d");
+    expect(row?.credential_subject).toBe(D);
+  });
+
+  it("CREATE: an active principal with an active Google delegation and no channel gets one armed by the delegate", async () => {
+    await seedPair();
+    const result = await runRenewSubscriptions(ON, new Date(), () => new MockCalendarProvider());
+    expect(result).toEqual({ checked: 2, renewed: 0, created: 1, create_failed: 0, failed: 0 });
+    const row = await getCalendarSync(env.DB, P, "primary");
+    expect(row?.credential_subject).toBe(D);
+    expect(row?.channel_callback_url).toBe("https://scheduler.test/v1/webhook/google-calendar");
+  });
+
+  it("CREATE: a Microsoft delegated principal subscribes too (decision 27), on the Microsoft webhook", async () => {
+    await seedPair("microsoft");
+    const providers: string[] = [];
+    const result = await runRenewSubscriptions(MS_ON, new Date(), (_s, provider) => {
+      providers.push(provider);
+      return new MockCalendarProvider();
+    });
+    expect(result.created).toBe(1);
+    expect(providers).toEqual(["microsoft", "microsoft"]); // D's own (fresh) + P's through D
+    expect((await getCalendarSync(env.DB, P, "primary"))?.channel_callback_url).toBe("https://scheduler.test/v1/webhook/microsoft-calendar");
+  });
+
+  it("flag off: a delegated principal is neither renewed through the delegate nor created", async () => {
+    await seedPair();
+    const built = vi.fn((s: string) => { expect(s).toBe(D); return new MockCalendarProvider(); });
+    const result = await runRenewSubscriptions({ ...TEST_ENV, DELEGATION_ENABLED: "false" } as Env, new Date(), built);
+    expect(result).toEqual({ checked: 1, renewed: 0, created: 0, create_failed: 0, failed: 0 });
+    expect(await getCalendarSync(env.DB, P, "primary")).toBeNull();
+  });
+
+  it("kill switch: with the flag off, a delegate-armed channel of a principal holding no grant is a credential-missing skip, not a failure", async () => {
+    await seedPair();
+    await seedDelegatedChannel(new Date(Date.now() - 3600 * 1000).toISOString());
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await runRenewSubscriptions({ ...TEST_ENV, DELEGATION_ENABLED: "false" } as Env, new Date(), (s) => {
+      const cal = new MockCalendarProvider();
+      if (s === P) cal.subscribeToChanges = async () => { throw new IdentityCredentialMissingError(); };
+      return cal;
+    });
+    expect(result.failed).toBe(0);
+    expect(error).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith("credential_missing_skip", { path: "subscription_renewal", reason: "identity_credential_missing" });
+  });
+
+  it.each(["RENEW", "CREATE"] as const)("%s: a delisted delegate is skipped with delisted_skip {path: delegated_transport}, not failed", async (pass) => {
+    await seedPair();
+    if (pass === "RENEW") await seedDelegatedChannel(new Date(Date.now() - 3600 * 1000).toISOString());
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const built = vi.fn(() => new MockCalendarProvider());
+    const result = await runRenewSubscriptions({ ...ON, MEMBERSHIP_ALLOWLIST: P } as Env, new Date(), built);
+    expect(built).not.toHaveBeenCalled(); // D's own is skipped as delisted too
+    expect(result.failed).toBe(0);
+    expect(result.create_failed).toBe(0);
+    expect(info.mock.calls).toContainEqual(["delisted_skip", { path: "delegated_transport" }]);
+    if (pass === "RENEW") expect((await getCalendarSync(env.DB, P, "primary"))?.channel_id).toBe("ch-d");
+  });
+
+  it("a refused Microsoft subscription is poll mode: logged without the address, not a failure", async () => {
+    await seedPair("microsoft");
+    const info = vi.spyOn(console, "info").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    const result = await runRenewSubscriptions(MS_ON, new Date(), () => {
+      const cal = new MockCalendarProvider();
+      cal.subscribeToChanges = async () => { throw new Error(`Graph subscribe failed: 403 {"error":{"code":"ExtensionError","message":"${P}"}}`); };
+      return cal;
+    });
+    expect(result).toEqual({ checked: 2, renewed: 0, created: 0, create_failed: 0, failed: 0 });
+    expect(info.mock.calls).toContainEqual(["delegation_poll_fallback", { provider: "microsoft", reason: "http_403" }]);
+    expect(JSON.stringify(info.mock.calls)).not.toContain(P);
+    expect(error).not.toHaveBeenCalled();
+  });
+
+  it("an access denial on the delegated subscribe is re-verified first; a lost share flips the row access_lost", async () => {
+    await seedPair();
+    __setDiscoveryDepsForTests({
+      verifierFor: () => ({ provider: "google", verify: async () => ({ kind: "not_found" }), list: async () => [] }),
+      notify: async () => {},
+    });
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const result = await runRenewSubscriptions(ON, new Date(), () => {
+      const cal = new MockCalendarProvider();
+      cal.subscribeToChanges = async () => { throw new CalendarAccessDeniedError(403, "forbidden", { principal: P, delegate: D }); };
+      return cal;
+    });
+    expect(result.create_failed).toBe(0);
+    expect((await getDelegation(env.DB, P, D))?.status).toBe("access_lost");
+  });
+
+  it("an access denial whose re-verify still finds write access leaves the delegation active", async () => {
+    await seedPair();
+    __setDiscoveryDepsForTests({
+      verifierFor: () => ({ provider: "google", verify: async () => ({ kind: "writable", accessRole: "writer", calendarTarget: P, timeZone: null }), list: async () => [] }),
+      notify: async () => {},
+    });
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    await runRenewSubscriptions(ON, new Date(), () => {
+      const cal = new MockCalendarProvider();
+      cal.subscribeToChanges = async () => { throw new CalendarAccessDeniedError(403, "forbidden", { principal: P, delegate: D }); };
+      return cal;
+    });
+    expect((await getDelegation(env.DB, P, D))?.status).toBe("active");
+  });
+});
+
+// Simplify W2 item 1: with DELEGATION_ENABLED off, the renew pass reads each
+// owner's provider off the listing (as before delegated access) and builds the
+// calendar for the route it already has, so a fresh channel costs no
+// identity_tokens read per owner. The real factories run (no seam): a fresh
+// channel makes no provider call.
+describe("runRenewSubscriptions: no per-owner provider read with the flag off", () => {
+  beforeEach(async () => {
+    await env.DB.prepare("DELETE FROM calendar_sync").run();
+    await env.DB.prepare("DELETE FROM identity_tokens").run();
+    await env.DB.prepare("DELETE FROM users").run();
+  });
+
+  it("renews two fresh channels with identity_tokens read only by the two listings", async () => {
+    const fresh = new Date(Date.now() + 6 * 24 * 3600 * 1000).toISOString();
+    await seedChannelRow("a@org", fresh);
+    await seedChannelRow("b@org", fresh);
+    const sql: string[] = [];
+    const db = new Proxy(env.DB, {
+      get(target, prop) {
+        if (prop === "prepare") return (q: string) => { sql.push(q); return target.prepare(q); };
+        const v = Reflect.get(target, prop);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+    });
+    vi.spyOn(console, "info").mockImplementation(() => {});
+    const result = await runRenewSubscriptions({ ...TEST_ENV, DB: db } as Env, new Date());
+    expect(result).toEqual({ checked: 2, renewed: 0, created: 0, create_failed: 0, failed: 0 });
+    expect(sql.filter((q) => q.includes("identity_tokens"))).toHaveLength(2);
   });
 });
